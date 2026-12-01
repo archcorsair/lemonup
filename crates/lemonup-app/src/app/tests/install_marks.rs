@@ -1428,3 +1428,28 @@ fn stopping_after_stays_in_the_header_while_the_curseforge_question_is_open() {
         "{text}"
     );
 }
+
+#[test]
+fn a_rule_sits_under_the_results_header() {
+    let mut app = install_app();
+    let names: Vec<String> = (1..=30).map(|n| format!("Addon {n:02}")).collect();
+    search(
+        &mut app,
+        "addon",
+        names
+            .iter()
+            .map(|name| result(&name.to_lowercase(), name))
+            .collect(),
+    );
+    mark(&mut app, "Addon 01");
+    for (width, height) in [(80, 24), (140, 40)] {
+        let rows = render_rows(&mut app, width, height);
+        let text = rows.join("\n");
+        let header = rows
+            .iter()
+            .position(|line| line.contains("Addon ") && line.contains("Version"))
+            .unwrap_or_else(|| panic!("no header:\n{text}"));
+        assert!(rows[header + 1].contains("──────────"), "{text}");
+        assert!(rows[header + 2].contains("Addon 01"), "{text}");
+    }
+}

@@ -609,11 +609,20 @@ impl App {
             Rect::new(area.x, area.y, area.width, 1),
             buffer,
         );
+        // A rule under the header, as under the search results' header.
+        if area.height > 1 {
+            buffer.set_string(
+                area.x,
+                area.y + 1,
+                "─".repeat(usize::from(area.width.saturating_sub(2))),
+                Style::default().fg(self.ui_theme.roles.border),
+            );
+        }
         let body = Rect::new(
             area.x,
-            area.y + 1,
+            area.y + 2,
             area.width,
-            area.height.saturating_sub(1),
+            area.height.saturating_sub(2),
         );
         // The spinner takes the room under the Picks while the sources are
         // asked: the whole list when the game has no Picks.
