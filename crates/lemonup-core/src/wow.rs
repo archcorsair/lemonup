@@ -92,7 +92,8 @@ pub fn detect_known_addons_paths() -> Vec<PathBuf> {
     dedupe_paths(
         candidates
             .into_iter()
-            .filter(|candidate| validate_addons_path(candidate).is_ok())
+            .map(|candidate| spelled_as_on_disk(&candidate))
+            .filter(|candidate| validate_addons_location(candidate).is_ok())
             .collect(),
     )
 }
@@ -115,7 +116,38 @@ pub fn validate_addons_path(path: &Path) -> std::result::Result<(), String> {
     if !path.is_dir() {
         return Err(format!("path is not a directory: {}", path.display()));
     }
+    validate_install_layout(path)
+}
 
+/// Like [`validate_addons_path`], but the AddOns folder may not exist yet: a game
+/// version that was never started has no `Interface/AddOns`. Its own folder
+/// (`_retail_`, `_forever_`) must exist. Setup creates the AddOns folder with
+/// [`create_missing_addons_dir`] when the user picks it.
+pub fn validate_addons_location(path: &Path) -> std::result::Result<(), String> {
+    if path.exists() {
+        return validate_addons_path(path);
+    }
+    let client_dir = path.parent().and_then(Path::parent);
+    if !client_dir.is_some_and(Path::is_dir) {
+        return Err(format!("path does not exist: {}", path.display()));
+    }
+    validate_install_layout(path)
+}
+
+/// Creates the AddOns folder of a game version that was never started, when
+/// `path` is missing and [`validate_addons_location`] accepts it. Returns
+/// whether it created the folder; any other path is left alone.
+pub fn create_missing_addons_dir(path: &Path) -> std::result::Result<bool, String> {
+    if path.exists() || validate_addons_location(path).is_err() {
+        return Ok(false);
+    }
+    fs::create_dir_all(path).map_err(|error| error.to_string())?;
+    Ok(true)
+}
+
+/// The checks on where an AddOns folder sits in a WoW install, without the
+/// folder itself having to exist.
+fn validate_install_layout(path: &Path) -> std::result::Result<(), String> {
     let parts = path
         .components()
         .map(|component| component.as_os_str().to_string_lossy().to_string())
@@ -275,8 +307,8 @@ where
                     .iter()
                     .find(|(name, _)| name.eq_ignore_ascii_case(client))
             })
-            .map(|(_, client_dir)| client_dir.join("Interface").join("AddOns"))
-            .filter(|addons_path| validate_addons_path(addons_path).is_ok())
+            .map(|(_, client_dir)| client_addons_dir(client_dir))
+            .filter(|addons_path| validate_addons_location(addons_path).is_ok())
             .collect::<Vec<_>>();
         if !found.is_empty() {
             return Ok(found);
@@ -303,8 +335,9 @@ pub fn addon_count(addons_dir: &Path) -> usize {
 /// `Interface`, `AddOns`, or a folder inside one of them. A folder inside one
 /// game version gives that version's AddOns folder; the game folder (or a
 /// folder beside the versions, such as `Data`) gives every version it has,
-/// retail first. Each folder returned passes [`validate_addons_path`], so the
-/// flavor is detected from it as usual. Empty when `path` is in no install.
+/// retail first. Each folder returned passes [`validate_addons_location`], so
+/// the flavor is detected from it as usual; it doesn't exist yet when that game
+/// version was never started. Empty when `path` is in no install.
 pub fn resolve_install_addons_paths(path: &Path) -> Vec<PathBuf> {
     for folder in path.ancestors() {
         let is_client = folder.file_name().is_some_and(|name| {
@@ -315,7 +348,7 @@ pub fn resolve_install_addons_paths(path: &Path) -> Vec<PathBuf> {
         });
         if is_client {
             let addons = client_addons_dir(folder);
-            if validate_addons_path(&addons).is_ok() {
+            if validate_addons_location(&addons).is_ok() {
                 return vec![addons];
             }
             continue;
@@ -324,13 +357,28 @@ pub fn resolve_install_addons_paths(path: &Path) -> Vec<PathBuf> {
             .iter()
             .filter_map(|client| child_dir_ignore_case(folder, client))
             .map(|client_dir| client_addons_dir(&client_dir))
-            .filter(|addons| validate_addons_path(addons).is_ok())
+            .filter(|addons| validate_addons_location(addons).is_ok())
             .collect::<Vec<_>>();
         if !found.is_empty() {
             return found;
         }
     }
     Vec::new()
+}
+
+/// `<root>/<client>/Interface/AddOns` with the client, Interface and AddOns
+/// folders spelled the way they are on disk, so a missing AddOns folder is
+/// never created beside one spelled differently.
+fn spelled_as_on_disk(addons: &Path) -> PathBuf {
+    let (Some(client_dir), Some(root)) = (addons.ancestors().nth(2), addons.ancestors().nth(3))
+    else {
+        return addons.to_path_buf();
+    };
+    let client_dir = client_dir
+        .file_name()
+        .and_then(|name| child_dir_ignore_case(root, &name.to_string_lossy()))
+        .unwrap_or_else(|| client_dir.to_path_buf());
+    client_addons_dir(&client_dir)
 }
 
 /// `<client>/Interface/AddOns`, using the folders' own spelling on disk.
@@ -455,9 +503,22 @@ mod tests {
     use tempfile::tempdir;
 
     use super::{
-        addon_count, quick_check_common_paths, resolve_install_addons_paths, search_for_wow,
-        search_for_wow_installs, suggested_scan_roots, validate_addons_path,
+        addon_count, create_missing_addons_dir, quick_check_common_paths,
+        resolve_install_addons_paths, search_for_wow, search_for_wow_installs, spelled_as_on_disk,
+        suggested_scan_roots, validate_addons_location, validate_addons_path,
     };
+
+    /// A Mac install whose `client` folder was never started: the game made no
+    /// `Interface` or `WTF` folder yet. Returns where its AddOns folder goes.
+    fn create_never_started_client(root: &Path, client: &str) -> PathBuf {
+        let wow_root = root.join("World of Warcraft");
+        let client_dir = wow_root.join(client);
+        fs::create_dir_all(wow_root.join("Data")).expect("create Data");
+        fs::write(wow_root.join(".build.info"), "build").expect("write .build.info");
+        fs::create_dir_all(client_dir.join("World of Warcraft.app/Contents")).expect("app");
+        fs::write(client_dir.join(".flavor.info"), "flavor").expect("write .flavor.info");
+        client_dir.join("Interface").join("AddOns")
+    }
 
     fn create_wow_install(root: &Path) -> PathBuf {
         create_wow_client(root, "_retail_")
@@ -711,5 +772,83 @@ mod tests {
     #[test]
     fn suggestions_are_never_empty() {
         assert!(!suggested_scan_roots().is_empty());
+    }
+
+    #[test]
+    fn a_never_started_game_version_is_a_valid_addons_location() {
+        let temp = tempdir().expect("tempdir");
+        let addons = create_never_started_client(temp.path(), "_forever_");
+
+        assert!(validate_addons_path(&addons).is_err());
+        assert_eq!(validate_addons_location(&addons), Ok(()));
+    }
+
+    #[test]
+    fn addons_location_still_needs_the_game_version_and_install_files() {
+        let temp = tempdir().expect("tempdir");
+        let addons = create_never_started_client(temp.path(), "_forever_");
+        let game = temp.path().join("World of Warcraft");
+
+        let no_client = game.join("_retail_").join("Interface").join("AddOns");
+        assert!(validate_addons_location(&no_client).is_err());
+
+        let unknown = game.join("_classic_").join("Interface").join("AddOns");
+        fs::create_dir_all(game.join("_classic_")).expect("classic");
+        assert!(validate_addons_location(&unknown).is_err());
+
+        fs::remove_dir_all(game.join("Data")).expect("remove Data");
+        fs::remove_file(game.join(".build.info")).expect("remove .build.info");
+        assert!(validate_addons_location(&addons).is_err());
+    }
+
+    #[test]
+    fn a_never_started_game_version_is_found_from_the_game_folder_and_by_search() {
+        let temp = tempdir().expect("tempdir");
+        let addons = create_never_started_client(temp.path(), "_forever_");
+        let game = temp.path().join("World of Warcraft");
+
+        assert_eq!(resolve_install_addons_paths(&game), vec![addons.clone()]);
+        assert_eq!(
+            resolve_install_addons_paths(&game.join("_forever_")),
+            vec![addons.clone()]
+        );
+        let found = search_for_wow_installs(temp.path(), || false, |_| {}).expect("search");
+        assert_eq!(found, vec![addons]);
+    }
+
+    #[test]
+    fn an_existing_interface_folder_keeps_its_own_spelling() {
+        let temp = tempdir().expect("tempdir");
+        let addons = create_never_started_client(temp.path(), "_forever_");
+        let client_dir = addons.parent().and_then(Path::parent).expect("client");
+        let interface = client_dir.join("interface");
+        fs::create_dir_all(&interface).expect("interface");
+        let game = temp.path().join("World of Warcraft");
+
+        let expected = if client_dir.join("Interface").exists() {
+            // The file system ignores case: both spellings are the same folder.
+            vec![addons.clone()]
+        } else {
+            vec![interface.join("AddOns")]
+        };
+        assert_eq!(resolve_install_addons_paths(&game), expected);
+        let found = search_for_wow_installs(temp.path(), || false, |_| {}).expect("search");
+        assert_eq!(found, expected);
+        assert_eq!(vec![spelled_as_on_disk(&addons)], expected);
+    }
+
+    #[test]
+    fn creates_the_addons_folder_only_for_a_never_started_game_version() {
+        let temp = tempdir().expect("tempdir");
+        let addons = create_never_started_client(temp.path(), "_forever_");
+
+        assert_eq!(create_missing_addons_dir(&addons), Ok(true));
+        assert!(addons.is_dir());
+        assert_eq!(validate_addons_path(&addons), Ok(()));
+        assert_eq!(create_missing_addons_dir(&addons), Ok(false));
+
+        let elsewhere = temp.path().join("Games/_retail_/Interface/AddOns");
+        assert_eq!(create_missing_addons_dir(&elsewhere), Ok(false));
+        assert!(!temp.path().join("Games").exists());
     }
 }

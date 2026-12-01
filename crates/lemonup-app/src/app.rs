@@ -23,9 +23,10 @@ use lemonup_core::known_addons::{KnownAddon, KnownSource};
 use lemonup_core::{
     AddonKind, AddonRecord, AppConfig, AppPaths, ConfigLoad, ConfigStore, DEFAULT_PROFILE,
     GameFlavor, ImportAnalysis, ScanSummary, SourceKind, StateDatabase, ThemeMode, UpdateStatus,
-    addon_count, analyze_import, default_transfer_path, detect_known_addons_paths, export_addons,
-    parse_import_file, paths_match, resolve_install_addons_paths, scan_addons_dir_report,
-    search_for_wow_installs, validate_addons_path,
+    addon_count, analyze_import, create_missing_addons_dir, default_transfer_path,
+    detect_known_addons_paths, export_addons, parse_import_file, paths_match,
+    resolve_install_addons_paths, scan_addons_dir_report, search_for_wow_installs,
+    validate_addons_path,
 };
 use tokio::sync::mpsc;
 
@@ -7170,6 +7171,19 @@ impl App {
                     self.status_line = self.with_base_status(
                         StatusKind::Problem,
                         "refused to save the main AddOns folder into a non-default profile",
+                    );
+                    self.shell_mode = ShellMode::Onboarding;
+                    return;
+                }
+
+                // A game that was never started has no AddOns folder yet.
+                if let Err(error) = create_missing_addons_dir(&path) {
+                    self.onboarding = self.onboarding.with_problem(format!(
+                        "LemonUp couldn't create the AddOns folder: {error}"
+                    ));
+                    self.status_line = self.with_base_status(
+                        StatusKind::Problem,
+                        &format!("failed to create {}: {error}", path.display()),
                     );
                     self.shell_mode = ShellMode::Onboarding;
                     return;
@@ -16719,6 +16733,39 @@ games = ["forever"]
         assert_eq!(app.shell_mode, ShellMode::Dashboard);
         let next = lemonup_core::tui_profile(&roots, None).expect("profile");
         assert_eq!(next.name, "forever");
+    }
+
+    #[test]
+    fn setup_creates_the_addons_folder_of_a_game_never_started() {
+        let temp = tempdir().expect("tempdir");
+        let roots = lemonup_core::ProfileRoots::new(
+            temp.path().join("config"),
+            temp.path().join("data"),
+            temp.path().join("cache"),
+        );
+        // A fresh Mac install of WoW Forever before its first start: no Interface folder.
+        let game = temp.path().join("World of Warcraft");
+        std::fs::create_dir_all(game.join("Data")).expect("Data");
+        std::fs::write(game.join(".build.info"), "build").expect(".build.info");
+        std::fs::create_dir_all(game.join("_forever_/World of Warcraft.app")).expect("app");
+        let addons = game.join("_forever_/Interface/AddOns");
+        let found = lemonup_core::resolve_install_addons_paths(&game);
+        assert_eq!(found, vec![addons.clone()]);
+
+        let paths = roots.paths(DEFAULT_PROFILE).expect("paths");
+        let mut app = App::bootstrap(
+            paths,
+            AppRuntime::new(DEFAULT_PROFILE.to_string(), None, Vec::new()),
+        )
+        .expect("bootstrap");
+        let mut config = app.config_pane.draft.clone();
+        config.addon_dir = Some(addons.clone());
+        app.apply(AppAction::SaveOnboardingConfig(config));
+
+        assert!(addons.is_dir());
+        assert_eq!(lemonup_core::validate_addons_path(&addons), Ok(()));
+        assert_eq!(app.shell_mode, ShellMode::Dashboard);
+        assert_eq!(app.effective_addon_dir.as_deref(), Some(addons.as_path()));
     }
 
     #[test]
