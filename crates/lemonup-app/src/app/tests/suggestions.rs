@@ -489,11 +489,14 @@ fn opening_install_again_while_it_works_shows_the_new_rows() {
     answer.tukui = Ok(Vec::new());
     loaded(&mut app, answer);
     assert_eq!(app.search_pane.results.len(), 3);
-    // Install reopens while something runs, and the sources are asked again
-    // because they failed: the rows are the new Picks, all four of them.
-    app.search_pane.in_progress = true;
+    // Install reopens while a Pick installs, and the sources are asked
+    // again because they failed: the rows are the new Picks, all four.
+    app.search_pane.install_state = SearchInstallState::Installing {
+        addon_id: "BagPick1".to_string(),
+        addon_name: "Bag Pick".to_string(),
+    };
     assert_eq!(open_install(&mut app).len(), 1);
-    app.search_pane.in_progress = false;
+    app.search_pane.install_state = SearchInstallState::Idle;
     assert_eq!(app.search_pane.results.len(), 4);
     let text = screen(&mut app, 80, 24);
     assert!(text.contains("ElvUI"), "{text}");
@@ -618,4 +621,74 @@ fn a_selected_wowinterface_pick_installs_from_wowinterface() {
             "25031"
         )
     );
+}
+
+/// Install with no key, the lists still loading, and a key saved from the
+/// key box after typing `typed` (nothing, or a search).
+fn save_a_key_while_loading(typed: &str) -> (App, Vec<AppAction>) {
+    let mut app = suggestions_app();
+    app.wago_api_key = None;
+    let config = tempfile::tempdir().expect("tempdir");
+    app.config_store = ConfigStore::new(config.path().join("config.toml"));
+    open_install(&mut app);
+    if typed.is_empty() {
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Down);
+    } else {
+        for character in typed.chars() {
+            press(&mut app, KeyCode::Char(character));
+        }
+    }
+    press(&mut app, KeyCode::Enter);
+    assert!(app.search_pane.key_box.is_some());
+    for character in "abc".chars() {
+        press(&mut app, KeyCode::Char(character));
+    }
+    let actions = app.update(AppMessage::SearchSaveKey);
+    (app, actions)
+}
+
+#[test]
+fn a_key_saved_while_the_lists_load_asks_again_and_drops_the_keyless_answer() {
+    for typed in ["", "zzz"] {
+        let (mut app, actions) = save_a_key_while_loading(typed);
+        assert!(
+            actions.contains(&AppAction::StartSuggestions {
+                flavor: GameFlavor::Retail,
+                api_key: Some("abc".to_string()),
+            }),
+            "{typed:?}: {actions:?}"
+        );
+        for action in actions {
+            if !matches!(
+                action,
+                AppAction::StartSuggestions { .. } | AppAction::StartWagoSearch { .. }
+            ) {
+                app.apply(action);
+            }
+        }
+        // The answer to the keyless ask arrives late, and is dropped.
+        loaded(
+            &mut app,
+            answer(
+                WagoPopular::NoKey,
+                Ok(WowiSuggestions {
+                    popular: Vec::new(),
+                    picks: Vec::new(),
+                }),
+            ),
+        );
+        assert!(
+            app.search_pane
+                .suggestions
+                .as_deref()
+                .is_some_and(|suggestions| suggestions.loading()),
+            "{typed:?}"
+        );
+        app.search_pane.query = TextInput::default();
+        app.search_pane.in_progress = false;
+        app.apply(AppAction::SetSearchPaneState(app.search_pane.clone()));
+        let text = screen(&mut app, 80, 24);
+        assert!(!text.contains("Add your Wago.io key"), "{typed:?}: {text}");
+    }
 }

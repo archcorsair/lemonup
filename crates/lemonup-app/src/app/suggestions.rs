@@ -30,6 +30,8 @@ pub(crate) struct Suggestions {
     pub(super) load: SuggestionsLoad,
     /// The row the cursor was on, kept while a search shows instead.
     pub(super) selected: Option<usize>,
+    /// The sources were asked with a Wago.io key.
+    pub(super) asked_with_key: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -158,6 +160,7 @@ impl Suggestions {
             picks: picks(list, flavor).into_iter().cloned().collect(),
             load: SuggestionsLoad::Loading,
             selected: None,
+            asked_with_key: false,
         }
     }
 
@@ -175,7 +178,8 @@ impl Suggestions {
     /// Whether opening Install asks the sources again: for another game, after a source
     /// failed, or once a key lets Wago.io be asked.
     pub(super) fn needs_asking(&self, flavor: GameFlavor, has_key: bool) -> bool {
-        if self.flavor != flavor {
+        // Asked without a key, and one is saved now: even while loading.
+        if self.flavor != flavor || (has_key && !self.asked_with_key) {
             return true;
         }
         match self.answer() {
@@ -341,7 +345,11 @@ impl SearchPaneState {
         let Some(suggestions) = next.suggestions.as_mut() else {
             return next;
         };
-        if suggestions.flavor != answer.flavor {
+        // An answer for another game, or from before a key was saved, is
+        // dropped: a newer one is on its way.
+        if suggestions.flavor != answer.flavor
+            || (suggestions.asked_with_key && answer.wago == WagoPopular::NoKey)
+        {
             return next;
         }
         suggestions.load = SuggestionsLoad::Loaded(Box::new(answer));
@@ -466,6 +474,7 @@ impl App {
             return (pane, None);
         }
         let mut suggestions = Suggestions::new(flavor, &self.known_addons);
+        suggestions.asked_with_key = has_key;
         // The cursor stays where it was when the same game's lists are asked again.
         if let Some(current) = pane.suggestions.as_deref()
             && current.flavor == flavor
