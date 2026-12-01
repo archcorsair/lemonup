@@ -509,6 +509,35 @@ impl App {
             .unwrap_or_default()
     }
 
+    /// Creates the AddOns folder of a game never started, once Setup has it
+    /// confirmed. The AddOns folder of a game LemonUp already set up is never
+    /// made again: it went missing (moved, renamed, or reset), and an empty
+    /// one in its place would empty that game's addon list.
+    pub(super) fn create_new_addons_dir(
+        &self,
+        addon_dir: &Path,
+    ) -> std::result::Result<(), String> {
+        if addon_dir.exists() {
+            return Ok(());
+        }
+        let bound = StateDatabase::read_bound_addon_dir(&self.state_db_file)
+            .ok()
+            .flatten();
+        let in_use = self
+            .set_up_addon_dirs()
+            .into_iter()
+            .chain(bound)
+            .any(|used| lemonup_core::paths::same_addons_folder(&used, addon_dir));
+        if in_use {
+            return Err(
+                "its AddOns folder is missing. If you moved or renamed it, put it back".to_string(),
+            );
+        }
+        lemonup_core::create_missing_addons_dir(addon_dir)
+            .map(|_| ())
+            .map_err(|error| format!("couldn't create its AddOns folder: {error}"))
+    }
+
     /// Setup's game step, without the welcome, to pick another install.
     fn start_adding_game(&mut self) {
         self.shell_mode = ShellMode::Onboarding;
@@ -535,6 +564,12 @@ impl App {
     /// Sets up the install at `addon_dir` as a new game and opens it. A
     /// second install of one version gets a numbered name.
     fn create_game(&mut self, addon_dir: &Path) {
+        if let Err(error) = self.create_new_addons_dir(addon_dir) {
+            self.onboarding = self
+                .onboarding
+                .with_problem(format!("LemonUp couldn't add this game: {error}"));
+            return;
+        }
         match create_numbered_profile(&self.roots, addon_dir) {
             Ok(profile) => {
                 self.games.adding = false;
@@ -605,7 +640,10 @@ impl App {
         let name = GameFlavor::detect_from_path(&addon_dir)
             .map(game_name)
             .unwrap_or("your other game");
-        let status: (StatusKind, String) = match create_numbered_profile(&self.roots, &addon_dir) {
+        let created = self.create_new_addons_dir(&addon_dir).and_then(|()| {
+            create_numbered_profile(&self.roots, &addon_dir).map_err(|error| error.to_string())
+        });
+        let status: (StatusKind, String) = match created {
             Ok(_) => {
                 self.reload_games();
                 (

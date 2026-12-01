@@ -51,6 +51,9 @@ pub fn suggested_scan_roots() -> Vec<PathBuf> {
 /// Client folders LemonUp manages: retail and WoW Forever.
 const CLIENT_FOLDERS: [&str; 2] = ["_retail_", "_forever_"];
 
+/// The game itself, in a client folder: Windows (and Wine) or macOS.
+const GAME_FILES: [&str; 3] = ["Wow.exe", "Wow-64.exe", "World of Warcraft.app"];
+
 pub fn detect_known_addons_path() -> Option<PathBuf> {
     detect_known_addons_paths().into_iter().next()
 }
@@ -121,15 +124,25 @@ pub fn validate_addons_path(path: &Path) -> std::result::Result<(), String> {
 
 /// Like [`validate_addons_path`], but the AddOns folder may not exist yet: a game
 /// version that was never started has no `Interface/AddOns`. Its own folder
-/// (`_retail_`, `_forever_`) must exist. Setup creates the AddOns folder with
-/// [`create_missing_addons_dir`] when the user picks it.
+/// (`_retail_`, `_forever_`) must exist and hold the game itself. Setup creates
+/// the AddOns folder with [`create_missing_addons_dir`] when the user picks it.
 pub fn validate_addons_location(path: &Path) -> std::result::Result<(), String> {
     if path.exists() {
         return validate_addons_path(path);
     }
-    let client_dir = path.parent().and_then(Path::parent);
-    if !client_dir.is_some_and(Path::is_dir) {
+    let (Some(interface), Some(client_dir)) = (path.parent(), path.parent().and_then(Path::parent))
+    else {
         return Err(format!("path does not exist: {}", path.display()));
+    };
+    if !client_dir.is_dir() {
+        return Err(format!("path does not exist: {}", path.display()));
+    }
+    if fs::symlink_metadata(interface).is_ok() && !interface.is_dir() {
+        return Err(format!("path is not a directory: {}", interface.display()));
+    }
+    // A version folder left behind by an uninstall (only Logs or Cache) is not a game.
+    if !GAME_FILES.iter().any(|game| client_dir.join(game).exists()) {
+        return Err("path is missing expected WoW install artifacts".to_string());
     }
     validate_install_layout(path)
 }
@@ -187,13 +200,11 @@ fn validate_install_layout(path: &Path) -> std::result::Result<(), String> {
             });
 
     let root_artifacts = ["Data", ".build.info"];
-    let flavor_artifacts = ["Wow.exe", "Wow-64.exe", "World of Warcraft.app"];
-
     let found_root = root_artifacts
         .iter()
         .filter(|artifact| wow_root.join(artifact).exists())
         .count();
-    let found_flavor = flavor_artifacts
+    let found_flavor = GAME_FILES
         .iter()
         .filter(|artifact| flavor_dir.join(artifact).exists())
         .count();
@@ -795,6 +806,19 @@ mod tests {
         let unknown = game.join("_classic_").join("Interface").join("AddOns");
         fs::create_dir_all(game.join("_classic_")).expect("classic");
         assert!(validate_addons_location(&unknown).is_err());
+
+        // A version folder an uninstall left behind holds no game.
+        let leftover = game.join("_retail_");
+        fs::create_dir_all(leftover.join("Logs")).expect("Logs");
+        assert!(validate_addons_location(&no_client).is_err());
+
+        // An `Interface` that is a file.
+        let windows = game.join("_retail_");
+        fs::write(windows.join("Wow.exe"), "wow").expect("Wow.exe");
+        assert_eq!(validate_addons_location(&no_client), Ok(()));
+        fs::write(windows.join("Interface"), "file").expect("Interface file");
+        assert!(validate_addons_location(&no_client).is_err());
+        assert_eq!(create_missing_addons_dir(&no_client), Ok(false));
 
         fs::remove_dir_all(game.join("Data")).expect("remove Data");
         fs::remove_file(game.join(".build.info")).expect("remove .build.info");
