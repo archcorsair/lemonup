@@ -1218,7 +1218,9 @@ impl App {
         let mut window_start = 0;
         let mut window_end = 0;
 
-        for _ in 0..2 {
+        // Each "more" line takes a row from the window, which can bring in
+        // the other: three passes always settle.
+        for _ in 0..3 {
             // The header and the rule under it.
             let reserved_rows = 2 + u16::from(show_above) + u16::from(show_below);
             let visible_rows = area.height.saturating_sub(reserved_rows).max(1) as usize;

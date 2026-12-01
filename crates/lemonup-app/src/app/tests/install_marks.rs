@@ -1546,3 +1546,29 @@ fn the_addon_a_question_is_about_has_its_name_in_bold() {
         "{name:?}"
     );
 }
+
+#[test]
+fn the_cursor_row_stays_in_view_as_it_moves_down_the_results() {
+    let mut app = install_app();
+    let names: Vec<String> = (1..=30).map(|n| format!("Addon {n:02}")).collect();
+    search(
+        &mut app,
+        "addon",
+        names
+            .iter()
+            .map(|name| result(&name.to_lowercase(), name))
+            .collect(),
+    );
+    mark(&mut app, "Addon 01");
+    for (width, height) in [(80, 24), (140, 40)] {
+        for (index, name) in names.iter().enumerate() {
+            app.search_pane.selected_result = Some(index);
+            let text = render_rows(&mut app, width, height).join("\n");
+            assert!(
+                text.lines()
+                    .any(|line| line.contains('▌') && line.contains(name.as_str())),
+                "{width}x{height}, cursor on {name}:\n{text}"
+            );
+        }
+    }
+}
