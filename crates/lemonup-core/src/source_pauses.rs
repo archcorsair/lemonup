@@ -8,6 +8,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
+use std::sync::{Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
 use time::{Duration, OffsetDateTime};
@@ -87,6 +88,33 @@ pub fn write_source_pauses(path: &Path, pauses: &SourcePauses) -> Result<()> {
     let mut json = serde_json::to_string_pretty(pauses)?;
     json.push('\n');
     write_private_file(path, &json)
+}
+
+/// Changes the pauses in `path` with `change`, which returns whether it changed anything, and
+/// writes them back when it did. One change at a time, across threads and LemonUp processes
+/// (a lock file beside it), so two sources noted at once both stay.
+pub fn update_source_pauses(
+    path: &Path,
+    change: impl FnOnce(&mut SourcePauses) -> bool,
+) -> Result<bool> {
+    static IN_PROCESS: Mutex<()> = Mutex::new(());
+    let _in_process = IN_PROCESS.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path.with_extension("lock"))?;
+    // Where the file system has no locks, the in-process lock still holds.
+    let _across_processes = lock.lock();
+    let mut pauses = read_source_pauses(path);
+    if !change(&mut pauses) {
+        return Ok(false);
+    }
+    write_source_pauses(path, &pauses)?;
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -169,6 +197,48 @@ mod tests {
         assert!(pauses.clear(SourceKind::GitHub));
         assert!(!pauses.clear(SourceKind::GitHub));
         assert!(pauses.active(SourceKind::GitHub, at(1_500), true).is_none());
+    }
+
+    #[test]
+    fn pauses_noted_at_once_all_stay() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("source-pauses.json");
+        let sources = [
+            SourceKind::GitHub,
+            SourceKind::Wago,
+            SourceKind::Tukui,
+            SourceKind::WowInterface,
+        ];
+        let now = OffsetDateTime::now_utc();
+        std::thread::scope(|scope| {
+            for source in sources {
+                let path = &path;
+                scope.spawn(move || {
+                    for _ in 0..20 {
+                        update_source_pauses(path, |pauses| {
+                            let until = now + Duration::minutes(5);
+                            pauses.record(
+                                source,
+                                SourcePause {
+                                    until,
+                                    with_token: false,
+                                },
+                                now,
+                            );
+                            true
+                        })
+                        .expect("update");
+                    }
+                });
+            }
+        });
+        let kept = read_source_pauses(&path);
+        for source in sources {
+            assert!(kept.pauses.contains_key(&source), "{source:?} lost");
+        }
+        // Nothing changed: nothing written.
+        let changed = update_source_pauses(&path, |_| false).expect("update");
+        assert!(!changed);
     }
 
     #[test]

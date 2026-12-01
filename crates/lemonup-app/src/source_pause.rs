@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 
 use lemonup_core::SourceKind;
-use lemonup_core::source_pauses::{SourcePause, read_source_pauses, write_source_pauses};
+use lemonup_core::source_pauses::{SourcePause, read_source_pauses, update_source_pauses};
 use time::{OffsetDateTime, UtcOffset};
 
 use crate::source_error::{RateLimit, SourceError, SourceErrorKind};
@@ -107,16 +107,15 @@ pub(crate) fn note(source: SourceKind, error: &SourceError) {
     let (Some(path), Some(until)) = (pauses_file(), error.retry_at) else {
         return;
     };
-    let mut pauses = read_source_pauses(&path);
-    pauses.record(
-        source,
-        SourcePause {
-            until,
-            with_token: sends_token(source),
-        },
-        OffsetDateTime::now_utc(),
-    );
-    if let Err(error) = write_source_pauses(&path, &pauses) {
+    let pause = SourcePause {
+        until,
+        with_token: sends_token(source),
+    };
+    let noted = update_source_pauses(&path, |pauses| {
+        pauses.record(source, pause, OffsetDateTime::now_utc());
+        true
+    });
+    if let Err(error) = noted {
         tracing::debug!(%error, "couldn't save a source's pause");
     }
 }
@@ -126,10 +125,7 @@ pub(crate) fn clear(source: SourceKind) {
     let Some(path) = pauses_file() else {
         return;
     };
-    let mut pauses = read_source_pauses(&path);
-    if pauses.clear(source)
-        && let Err(error) = write_source_pauses(&path, &pauses)
-    {
+    if let Err(error) = update_source_pauses(&path, |pauses| pauses.clear(source)) {
         tracing::debug!(%error, "couldn't end a source's pause");
     }
 }

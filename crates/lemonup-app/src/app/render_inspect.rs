@@ -256,12 +256,17 @@ impl App {
             )],
             RowStatus::CheckFailed => {
                 let failure = self.dashboard.check_failure(&item.folder);
+                let now = OffsetDateTime::now_utc();
                 check_failed_sentence(
                     failure.map(|failure| failure.kind),
                     item.source,
                     failure.and_then(|failure| failure.github_token),
-                    failure.and_then(|failure| failure.rate_limit),
-                    OffsetDateTime::now_utc(),
+                    self.rate_limit_holding(
+                        item.source,
+                        failure.and_then(|failure| failure.rate_limit),
+                        now,
+                    ),
+                    now,
                 )
                 .into_iter()
                 .map(|(part, is_key)| {

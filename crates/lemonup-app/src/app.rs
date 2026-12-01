@@ -643,8 +643,10 @@ struct DashboardUpdateOutcome {
     sync: AddonScanOutcome,
     /// Updates held because they would replace "Not linked" folders, with their packages kept.
     held: HeldUpdates,
-    /// The sources that asked LemonUp to slow down during the run.
+    /// The sources that asked LemonUp to slow down during the run, and the failed folders
+    /// they stopped (counted there, not as failed).
     rate_limited: Vec<crate::source_pause::LimitedSource>,
+    rate_limited_folders: Vec<String>,
 }
 
 /// Updates held for a yes, on their way from the update task to the question. Clones share one
@@ -6328,7 +6330,12 @@ impl App {
                 ],
                 AppTaskEvent::DashboardUpdateFinished(Ok(outcome)) => {
                     self.forget_paused_sources();
-                    let failed_names = self.dashboard_names(&outcome.failed_folders);
+                    // A source's rate limit is said once, not as failed addons.
+                    let failed: Vec<String> = (outcome.failed_folders.iter())
+                        .filter(|folder| !outcome.rate_limited_folders.contains(folder))
+                        .cloned()
+                        .collect();
+                    let failed_names = self.dashboard_names(&failed);
                     let status_message = dashboard_update_status_message(&outcome, &failed_names);
                     let mut actions = vec![
                         AppAction::ReplaceDashboardAddons(outcome.sync.addons),
@@ -8385,6 +8392,21 @@ impl App {
             .collect()
     }
 
+    /// The rate limit a failed check of `source` still has to say: none once the source's pause
+    /// is over or a new GitHub token ended it, so Details offers `c` again.
+    pub(super) fn rate_limit_holding(
+        &self,
+        source: SourceKind,
+        rate_limit: Option<crate::source_error::RateLimit>,
+        now: OffsetDateTime,
+    ) -> Option<crate::source_error::RateLimit> {
+        rate_limit.filter(|_| {
+            self.paused_sources(now)
+                .iter()
+                .any(|(paused, _)| *paused == source)
+        })
+    }
+
     /// Reads the sources' pauses again on the next look, after something may have changed them.
     fn forget_paused_sources(&self) {
         self.source_pauses.borrow_mut().read_at = None;
@@ -8937,6 +8959,12 @@ async fn run_dashboard_update_task(
             .iter()
             .filter_map(|result| result.rate_limit.map(|limit| (result.source, limit))),
     );
+    let rate_limited_folders = run
+        .results
+        .iter()
+        .filter(|result| result.status == LiveUpdateStatus::Error && result.rate_limit.is_some())
+        .map(|result| result.addon_name.clone())
+        .collect();
     let sync = sync_dashboard_state(state_db_file, addon_dir)?;
 
     Ok(DashboardUpdateOutcome {
@@ -8948,6 +8976,7 @@ async fn run_dashboard_update_task(
         sync,
         held,
         rate_limited,
+        rate_limited_folders,
     })
 }
 
@@ -9078,6 +9107,7 @@ fn run_held_updates_task(
         sync,
         held: HeldUpdates::default(),
         rate_limited: Vec::new(),
+        rate_limited_folders: Vec::new(),
     })
 }
 
@@ -9560,7 +9590,9 @@ fn dashboard_update_status_message(
     outcome: &DashboardUpdateOutcome,
     failed_names: &[String],
 ) -> String {
-    let summary = outcome.summary;
+    let mut summary = outcome.summary;
+    // Addons a source's rate limit stopped are said with the source, not as failed.
+    summary.errors = (summary.errors).saturating_sub(outcome.rate_limited_folders.len());
     let mut parts = Vec::new();
     if summary.updated_addons == 1 {
         parts.push(match outcome.updated_addon_name.as_deref() {
@@ -9720,8 +9752,14 @@ fn rate_limited_parts(
             } else {
                 ", "
             };
+            // "Skipped" only when LemonUp asked about none of them.
+            let skipped = if limited.skipped == limited.addons {
+                "skipped "
+            } else {
+                ""
+            };
             format!(
-                "skipped {} on {name}: rate limited{separator}{wait}",
+                "{skipped}{} on {name}: rate limited{separator}{wait}",
                 limited.addons
             )
         })
@@ -15117,6 +15155,7 @@ games = ["forever"]
             AppTaskEvent::DashboardUpdateFinished(Ok(DashboardUpdateOutcome {
                 held: HeldUpdates::default(),
                 rate_limited: Vec::new(),
+                rate_limited_folders: Vec::new(),
                 summary: refresh,
                 updated_folders: vec!["Second".to_string()],
                 failed_folders: Vec::new(),
@@ -15192,6 +15231,7 @@ games = ["forever"]
             AppTaskEvent::DashboardUpdateFinished(Ok(DashboardUpdateOutcome {
                 held: HeldUpdates::default(),
                 rate_limited: Vec::new(),
+                rate_limited_folders: Vec::new(),
                 summary: refresh,
                 updated_folders: Vec::new(),
                 failed_folders: Vec::new(),
@@ -15216,6 +15256,7 @@ games = ["forever"]
         let outcome = DashboardUpdateOutcome {
             held: HeldUpdates::default(),
             rate_limited: Vec::new(),
+            rate_limited_folders: Vec::new(),
             summary: LiveUpdateSummary {
                 held: 0,
                 target_addons: 1,
@@ -15264,6 +15305,7 @@ games = ["forever"]
         let outcome = |updated, errors| DashboardUpdateOutcome {
             held: HeldUpdates::default(),
             rate_limited: Vec::new(),
+            rate_limited_folders: Vec::new(),
             summary: summary(updated, errors),
             updated_folders: Vec::new(),
             failed_folders: Vec::new(),
@@ -15292,6 +15334,20 @@ games = ["forever"]
         assert_eq!(
             super::dashboard_update_status_message(&outcome(0, 2), &names(&["Pawn", "Hekili"])),
             "Couldn't update Pawn and Hekili"
+        );
+        // Addons a rate limit stopped are said with their source, not again as failed.
+        let mut limited = outcome(2, 4);
+        limited.rate_limited = vec![crate::source_pause::LimitedSource {
+            source: SourceKind::GitHub,
+            retry_at: None,
+            skipped: 3,
+            addons: 3,
+        }];
+        limited.rate_limited_folders = names(&["WeakAuras", "Hekili", "BigWigs"]);
+        assert_eq!(
+            super::dashboard_update_status_message(&limited, &names(&["Pawn"])),
+            "Updated 2 addons · 1 failed: Pawn · skipped 3 on GitHub: rate limited, try again \
+             in a few minutes"
         );
     }
 
@@ -26272,6 +26328,7 @@ games = ["forever"]
                     },
                     held: HeldUpdates::new(updates),
                     rate_limited: Vec::new(),
+                    rate_limited_folders: Vec::new(),
                 },
             )))
         }

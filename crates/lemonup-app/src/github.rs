@@ -574,18 +574,17 @@ fn classify_rate_limit(
     ))
 }
 
-/// When a rate limit GitHub sent ends, as a Unix time: `x-ratelimit-reset`, else `retry-after`
-/// seconds from `now_unix`.
+/// When a rate limit GitHub sent ends, as a Unix time: `retry-after` seconds from `now_unix`
+/// (a secondary limit, however much of the hourly quota is left), else `x-ratelimit-reset`
+/// when the hourly quota is used up.
 fn rate_limit_reset_unix(headers: &HeaderMap, now_unix: i64) -> Option<i64> {
-    let header_i64 = |name: &str| {
-        headers
-            .get(name)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.trim().parse::<i64>().ok())
-    };
-    header_i64("x-ratelimit-reset").or_else(|| {
-        header_i64("retry-after").map(|seconds| now_unix.saturating_add(seconds.max(0)))
-    })
+    let header_str = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
+    let header_i64 =
+        |name: &str| header_str(name).and_then(|value| value.trim().parse::<i64>().ok());
+    let used_up = header_str("x-ratelimit-remaining").is_some_and(|value| value.trim() == "0");
+    header_i64("retry-after")
+        .map(|seconds| now_unix.saturating_add(seconds.max(0)))
+        .or_else(|| header_i64("x-ratelimit-reset").filter(|_| used_up))
 }
 
 fn describe_reset(reset_unix: i64, now_unix: i64) -> String {
@@ -2061,6 +2060,32 @@ mod tests {
         .expect("rate limit error");
         assert!(message.contains("resets in 2 minutes"), "{message}");
         assert!(message.contains(HINT), "{message}");
+    }
+
+    #[test]
+    fn a_secondary_limit_ends_after_its_retry_after_not_at_the_hourly_reset() {
+        // Quota left, but GitHub asks for a short pause: the hourly reset doesn't apply.
+        let secondary = headers(&[
+            ("retry-after", "60"),
+            ("x-ratelimit-remaining", "4000"),
+            ("x-ratelimit-reset", "1700003000"),
+        ]);
+        assert_eq!(
+            super::rate_limit_reset_unix(&secondary, 1_700_000_000),
+            Some(1_700_000_060)
+        );
+        let message = classify_rate_limit(StatusCode::FORBIDDEN, &secondary, 1_700_000_000, true)
+            .expect("rate limit error");
+        assert!(message.contains("resets in 1 minute "), "{message}");
+        // The hourly reset only counts once the quota is used up.
+        let used_up = headers(&[
+            ("x-ratelimit-remaining", "0"),
+            ("x-ratelimit-reset", "1700003000"),
+        ]);
+        assert_eq!(
+            super::rate_limit_reset_unix(&used_up, 1_700_000_000),
+            Some(1_700_003_000)
+        );
     }
 
     #[test]

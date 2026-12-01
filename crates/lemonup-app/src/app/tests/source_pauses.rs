@@ -78,6 +78,30 @@ fn a_narrow_header_drops_the_checked_time_before_the_pause() {
 }
 
 #[test]
+fn details_stop_saying_rate_limited_once_a_new_token_ends_the_pause() {
+    let dir = tempdir().expect("tempdir");
+    let now = OffsetDateTime::now_utc();
+    pause_github(&dir, now);
+    let app = app_for_tests(ShellMode::Dashboard);
+    let limit = Some(RateLimit {
+        retry_at: Some(now + Duration::minutes(23)),
+        skipped: true,
+    });
+    assert_eq!(
+        app.rate_limit_holding(SourceKind::GitHub, limit, now),
+        limit
+    );
+    // Another source isn't paused.
+    assert_eq!(app.rate_limit_holding(SourceKind::Wago, limit, now), None);
+
+    let mut with_token = app.config_pane.draft.clone();
+    with_token.github_token = Some("ghp_new_token".to_string());
+    let mut app = app;
+    app.apply(AppAction::SetPersistedConfig(with_token));
+    assert_eq!(app.rate_limit_holding(SourceKind::GitHub, limit, now), None);
+}
+
+#[test]
 fn a_new_github_token_ends_githubs_pause() {
     let dir = tempdir().expect("tempdir");
     let file = pause_github(&dir, OffsetDateTime::now_utc());
@@ -205,7 +229,7 @@ fn a_check_ends_by_naming_each_source_that_asked_to_slow_down() {
         now,
     );
     assert!(
-        message.starts_with("Checked 5 addons · couldn't check 1: couldn't reach Wago.io · skipped 3 on GitHub: rate limited "),
+        message.starts_with("Checked 5 addons · couldn't check 1: couldn't reach Wago.io · 3 on GitHub: rate limited "),
         "{message}"
     );
     assert!(message.ends_with("(23 min)"), "{message}");
@@ -221,7 +245,7 @@ fn a_check_ends_by_naming_each_source_that_asked_to_slow_down() {
     );
     assert_eq!(
         dashboard_check_closing(&[], &outcome(0, vec![wago.clone(), wago]), now),
-        "Skipped 2 on Wago.io: rate limited, try again in a few minutes"
+        "2 on Wago.io: rate limited, try again in a few minutes"
     );
 
     // Without a rate limit the message is as before.
