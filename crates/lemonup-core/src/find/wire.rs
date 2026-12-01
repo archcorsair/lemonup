@@ -177,6 +177,29 @@ struct RawWowiFile {
     version: Option<Text>,
     author: Option<String>,
     addons: Option<Vec<Lenient<RawWowiAddon>>>,
+    downloads: Option<Text>,
+    #[serde(rename = "downloadsMonthly")]
+    downloads_monthly: Option<Text>,
+    library: Option<serde_json::Value>,
+}
+
+/// A count the list gives as a number or as text.
+fn count(value: Option<Text>) -> Option<u64> {
+    text(value)?.parse().ok()
+}
+
+/// Whether a value the list gives is set: `true`, a number other than 0, or text other than
+/// empty, `0` or `false`.
+fn truthy(value: Option<&serde_json::Value>) -> bool {
+    match value {
+        Some(serde_json::Value::Bool(set)) => *set,
+        Some(serde_json::Value::Number(number)) => number.as_f64().is_some_and(|n| n != 0.0),
+        Some(serde_json::Value::String(text)) => {
+            let text = text.trim();
+            !text.is_empty() && text != "0" && !text.eq_ignore_ascii_case("false")
+        }
+        _ => false,
+    }
 }
 
 #[derive(Deserialize)]
@@ -201,6 +224,9 @@ pub fn parse_wowi_filelist(bytes: &[u8]) -> Result<Vec<WowiFile>, String> {
                 title: raw.title,
                 version: text(raw.version)?,
                 author: raw.author,
+                downloads: count(raw.downloads),
+                downloads_monthly: count(raw.downloads_monthly),
+                library: truthy(raw.library.as_ref()),
                 folders: raw
                     .addons
                     .unwrap_or_default()
@@ -330,5 +356,30 @@ mod tests {
             files[1].folders[1].api_version.as_deref(),
             Some("n/a 40400 11503")
         );
+    }
+
+    #[test]
+    fn the_wowinterface_list_gives_downloads_and_libraries() {
+        let files = parse_wowi_filelist(
+            br#"[
+              {"id":7296,"title":"Pawn","version":"2.14.11","downloads":524547,
+               "downloadsMonthly":1015,"addons":[{"path":"Pawn","apiVersion":"120105 16001"}]},
+              {"id":5,"title":"LibOne","version":"1","downloads":"12","downloadsMonthly":"x",
+               "library":true,"addons":[{"path":"LibOne"}]},
+              {"id":6,"title":"LibTwo","version":"1","library":1},
+              {"id":7,"title":"Not a library","version":"1","library":false},
+              {"id":8,"title":"Also not","version":"1","library":"0"}
+            ]"#,
+        )
+        .expect("parse");
+
+        let pawn = &files[0];
+        assert_eq!(pawn.downloads, Some(524_547));
+        assert_eq!(pawn.downloads_monthly, Some(1015));
+        assert!(!pawn.library);
+        assert_eq!(files[1].downloads, Some(12));
+        assert_eq!(files[1].downloads_monthly, None);
+        let libraries: Vec<bool> = files.iter().map(|file| file.library).collect();
+        assert_eq!(libraries, [false, true, true, false, false]);
     }
 }

@@ -84,6 +84,32 @@ async fn the_wowinterface_list_is_reused_within_an_hour() {
 }
 
 #[tokio::test]
+async fn suggestions_take_a_wowinterface_list_up_to_a_day_old() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (path, modified) = cached_list(dir.path(), Duration::from_secs(2 * 60 * 60));
+
+    let files = load_wowi_files_within(
+        &path,
+        modified + Duration::from_secs(23 * 60 * 60),
+        WOWI_SUGGESTIONS_MAX_AGE,
+        || async { panic!("a list under a day old must not be downloaded again") },
+    )
+    .await
+    .expect("cached list");
+    assert_eq!(files[0].id, "1");
+
+    let files = load_wowi_files_within(
+        &path,
+        modified + WOWI_SUGGESTIONS_MAX_AGE,
+        WOWI_SUGGESTIONS_MAX_AGE,
+        || async { Ok(list_b().into_bytes()) },
+    )
+    .await
+    .expect("downloaded list");
+    assert_eq!(files[0].id, "5001");
+}
+
+#[tokio::test]
 async fn an_hour_old_wowinterface_list_is_downloaded_again_and_cached() {
     let dir = tempfile::tempdir().expect("tempdir");
     let (path, modified) = cached_list(dir.path(), Duration::from_secs(2 * 60 * 60));
@@ -381,6 +407,9 @@ fn find_link_reports_every_pick_the_database_holds_when_one_folder_moves_between
                 version: Some("2.0".to_string()),
                 api_version: Some("16001".to_string()),
             }],
+            downloads: None,
+            downloads_monthly: None,
+            library: false,
         }]),
         tukui: SourceAnswer::Found(Vec::new()),
     };

@@ -1392,12 +1392,14 @@ impl App {
             ];
         }
         if pane.key_box.is_some() {
-            let mut hints = vec![
+            // With nothing typed, saving the key searches nothing.
+            let save = if pane.query.is_empty() {
+                KeyHint::key(Id::Save, "enter", "save the key", ENTER).short("save")
+            } else {
                 KeyHint::key(Id::Save, "enter", "save the key and search", ENTER)
                     .short("save and search")
-                    .main(),
-                KeyHint::key(Id::Back, "esc", "back", ESC),
-            ];
+            };
+            let mut hints = vec![save.main(), KeyHint::key(Id::Back, "esc", "back", ESC)];
             hints.extend(self.text_box_hints());
             return hints;
         }

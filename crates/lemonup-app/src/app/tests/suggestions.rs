@@ -1,0 +1,478 @@
+//! What Install suggests before anything is typed. The sources are never
+//! asked: each test answers for them with the event the task sends.
+
+use super::*;
+use crate::app::suggestions::{SuggestionsAnswer, WagoPopular};
+use crate::app::{AppTaskEvent, WowiSuggestions};
+use lemonup_core::GameFlavor;
+use lemonup_core::find::{TukuiPackage, WowiFile};
+
+const ADDONS: &str = "C:\\Sandbox\\World of Warcraft\\_retail_\\Interface\\AddOns";
+
+fn picks_list() -> Vec<lemonup_core::known_addons::KnownAddon> {
+    lemonup_core::known_addons::parse_known_addons(
+        r#"
+[[addon]]
+name = "Map Pick"
+github = "MapOwner/MapPick"
+github_id = 101
+games = ["retail"]
+pick = "A map you can read."
+
+[[addon]]
+name = "Bag Pick"
+wago = "bag-pick"
+wago_id = "BagPick1"
+games = ["retail"]
+pick = "Bags that sort themselves."
+
+[[addon]]
+name = "Trainer Pick"
+wowinterface = 25031
+games = ["retail"]
+pick = "Shows what your trainer has."
+
+[[addon]]
+name = "ElvUI"
+tukui = "elvui"
+games = ["retail"]
+pick = "A whole new interface."
+
+[[addon]]
+name = "Forever Pick"
+github = "ForeverOwner/ForeverPick"
+github_id = 102
+games = ["forever"]
+pick = "Only for Forever."
+
+[[addon]]
+name = "Raid Tools"
+github = "RaidOwner/RaidTools"
+github_id = 103
+games = ["retail"]
+"#,
+    )
+    .expect("test list parses")
+}
+
+fn wago(id: &str, name: &str, downloads: u64) -> WagoSearchResult {
+    WagoSearchResult {
+        id: id.to_string(),
+        display_name: name.to_string(),
+        summary: Some(format!("{name} does things.")),
+        owner: Some("Owner".to_string()),
+        authors: Vec::new(),
+        website_url: Some(format!("https://addons.wago.io/addons/{id}")),
+        download_count: Some(downloads),
+        version: Some("1.0.0".to_string()),
+    }
+}
+
+fn wowi(id: &str, title: &str, monthly: u64) -> WowiFile {
+    WowiFile {
+        id: id.to_string(),
+        title: title.to_string(),
+        version: "2.0".to_string(),
+        author: Some("Author".to_string()),
+        folders: Vec::new(),
+        downloads: Some(monthly * 10),
+        downloads_monthly: Some(monthly),
+        library: false,
+    }
+}
+
+fn elvui() -> TukuiPackage {
+    TukuiPackage {
+        id: "elvui".to_string(),
+        name: "ElvUI".to_string(),
+        version: "16.02".to_string(),
+        web_url: "https://tukui.org/elvui".to_string(),
+        author: Some("Elv".to_string()),
+        directories: vec!["ElvUI".to_string()],
+    }
+}
+
+/// Install with suggestions on, and the actions opening it returned
+/// besides the ones it applied.
+fn open_install(app: &mut App) -> Vec<AppAction> {
+    let mut started = Vec::new();
+    for action in app.update(AppMessage::OpenSearch(SearchPresentationMode::ComposeFirst)) {
+        match action {
+            AppAction::StartSuggestions { .. } => started.push(action),
+            action => app.apply(action),
+        }
+    }
+    started
+}
+
+fn suggestions_app() -> App {
+    let mut app = app_for_tests(ShellMode::Dashboard);
+    app.effective_addon_dir = Some(PathBuf::from(ADDONS));
+    app.known_addons = picks_list();
+    app.config_pane.draft.show_addon_suggestions = true;
+    app
+}
+
+/// Wago.io's and WoWInterface's answer for Retail.
+fn answer(wago: WagoPopular, wowi: Result<WowiSuggestions, SourceErrorKind>) -> SuggestionsAnswer {
+    SuggestionsAnswer {
+        flavor: GameFlavor::Retail,
+        wago,
+        wowi,
+        tukui: Ok(vec![elvui()]),
+    }
+}
+
+fn loaded(app: &mut App, answer: SuggestionsAnswer) {
+    apply_all(
+        app,
+        AppMessage::BackgroundTask(AppTaskEvent::SuggestionsLoaded(Box::new(answer))),
+    );
+}
+
+fn usual_answer() -> SuggestionsAnswer {
+    answer(
+        WagoPopular::Addons(vec![
+            // The Wago.io Pick, with its popular-list data.
+            wago("BagPick1", "Bag Pick", 5_000_000),
+            wago("details", "Details", 9_000_000),
+            // The GitHub Pick by name: listed once, under Picks.
+            wago("map", "Map Pick", 100),
+        ]),
+        Ok(WowiSuggestions {
+            popular: vec![
+                // On Wago.io too: listed once, under Wago.io.
+                wowi("1", "Details!", 900),
+                wowi("2", "Pawn", 800),
+                // The WoWInterface Pick: listed once, under Picks.
+                wowi("25031", "Trainer Pick", 700),
+            ],
+            picks: vec![wowi("25031", "Trainer Pick", 700)],
+        }),
+    )
+}
+
+fn ids(app: &App) -> Vec<String> {
+    app.search_pane
+        .results
+        .iter()
+        .map(|result| result.id.clone())
+        .collect()
+}
+
+fn screen(app: &mut App, width: u16, height: u16) -> String {
+    render_rows(app, width, height).join("\n")
+}
+
+fn press(app: &mut App, code: KeyCode) {
+    for message in app.messages_for_key(KeyEvent::new(code, KeyModifiers::NONE)) {
+        for action in app.update(message) {
+            if !matches!(action, AppAction::StartSuggestions { .. }) {
+                app.apply(action);
+            }
+        }
+    }
+}
+
+#[test]
+fn with_the_setting_off_install_shows_the_examples_and_asks_nothing() {
+    let mut app = suggestions_app();
+    app.config_pane.draft.show_addon_suggestions = false;
+    assert!(open_install(&mut app).is_empty());
+    assert!(!app.search_pane.showing_suggestions);
+    let text = screen(&mut app, 80, 24);
+    assert!(
+        text.contains("You can type or paste any of these"),
+        "{text}"
+    );
+    assert!(!text.contains("Picks"), "{text}");
+}
+
+#[test]
+fn install_shows_the_picks_at_once_and_a_spinner_while_the_sources_answer() {
+    let mut app = suggestions_app();
+    let started = open_install(&mut app);
+    assert_eq!(
+        started,
+        [AppAction::StartSuggestions {
+            flavor: GameFlavor::Retail,
+            api_key: Some("test-wago-key".to_string()),
+        }]
+    );
+    // This game's Picks, in the list's order; not the Forever one, and not
+    // an addon that isn't a Pick.
+    assert_eq!(
+        ids(&app),
+        [
+            "known/Map Pick",
+            "BagPick1",
+            "known/wowinterface/25031",
+            "known/tukui/elvui",
+        ]
+    );
+    let text = screen(&mut app, 80, 24);
+    assert!(text.contains("Picks"), "{text}");
+    assert!(text.contains("Loading popular addons"), "{text}");
+    assert!(
+        text.contains("Type a name or paste a GitHub, WoWInterface or Wago.io link."),
+        "{text}"
+    );
+    assert!(
+        !text.contains("You can type or paste any of these"),
+        "{text}"
+    );
+    assert!(app.has_active_animation());
+}
+
+#[test]
+fn the_lists_list_an_addon_once_picks_first_then_wago_then_wowinterface() {
+    let mut app = suggestions_app();
+    open_install(&mut app);
+    loaded(&mut app, usual_answer());
+    assert_eq!(
+        ids(&app),
+        [
+            "known/Map Pick",
+            "BagPick1",
+            "known/wowinterface/25031",
+            "known/tukui/elvui",
+            "details",
+            "known/wowinterface/2",
+        ]
+    );
+    let results = &app.search_pane.results;
+    // The Wago.io Pick keeps its Pick name and takes Wago.io's numbers.
+    assert_eq!(results[1].display_name, "Bag Pick");
+    assert_eq!(results[1].download_count, Some(5_000_000));
+    // The WoWInterface Pick and ElvUI take their versions from the sources.
+    assert_eq!(results[2].version.as_deref(), Some("2.0"));
+    assert_eq!(results[3].version.as_deref(), Some("16.02"));
+    assert_eq!(results[3].owner.as_deref(), Some("Elv"));
+    assert!(!app.has_active_animation());
+
+    let text = screen(&mut app, 120, 40);
+    assert!(!text.contains("Loading popular addons"), "{text}");
+    let headings: Vec<&str> = text
+        .lines()
+        .map(|line| {
+            line.trim_matches(|character: char| character == '│' || character.is_whitespace())
+        })
+        .filter(|line| ["Picks", "Popular on Wago.io", "Popular on WoWInterface"].contains(line))
+        .collect();
+    assert_eq!(
+        headings,
+        ["Picks", "Popular on Wago.io", "Popular on WoWInterface"],
+        "{text}"
+    );
+}
+
+#[test]
+fn a_source_that_failed_says_why_under_its_heading() {
+    let mut app = suggestions_app();
+    open_install(&mut app);
+    loaded(
+        &mut app,
+        answer(
+            WagoPopular::Failed(SourceErrorKind::NoConnection),
+            Err(SourceErrorKind::SlowDown),
+        ),
+    );
+    let text = screen(&mut app, 100, 30);
+    assert!(text.contains("LemonUp couldn't reach Wago.io."), "{text}");
+    assert!(
+        text.contains("WoWInterface asked LemonUp to slow down."),
+        "{text}"
+    );
+    // The Picks are still there.
+    assert_eq!(app.search_pane.results.len(), 4);
+
+    // Opening Install again asks again, for the failed ones.
+    assert_eq!(open_install(&mut app).len(), 1);
+}
+
+#[test]
+fn without_a_key_the_wago_heading_says_how_to_add_one() {
+    let mut app = suggestions_app();
+    app.wago_api_key = None;
+    let started = open_install(&mut app);
+    assert_eq!(
+        started,
+        [AppAction::StartSuggestions {
+            flavor: GameFlavor::Retail,
+            api_key: None,
+        }]
+    );
+    loaded(
+        &mut app,
+        answer(
+            WagoPopular::NoKey,
+            Ok(WowiSuggestions {
+                popular: vec![wowi("2", "Pawn", 800)],
+                picks: Vec::new(),
+            }),
+        ),
+    );
+    let text = screen(&mut app, 100, 30);
+    assert!(
+        text.contains("Add your Wago.io key in Settings to see Wago.io's popular addons."),
+        "{text}"
+    );
+    assert!(text.contains("Pawn"), "{text}");
+
+    // Lists that answered aren't asked again; a key now lets Wago.io be asked.
+    assert!(open_install(&mut app).is_empty());
+    app.wago_api_key = Some("new-key".to_string());
+    assert_eq!(open_install(&mut app).len(), 1);
+}
+
+#[test]
+fn typing_searches_and_clearing_the_box_brings_the_lists_back_where_you_were() {
+    let mut app = suggestions_app();
+    open_install(&mut app);
+    loaded(&mut app, usual_answer());
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Down);
+    assert_eq!(app.search_pane.selected_result, Some(2));
+
+    press(&mut app, KeyCode::Char('p'));
+    assert!(!app.search_pane.showing_suggestions);
+    assert!(app.search_pane.results.is_empty());
+    let text = screen(&mut app, 80, 24);
+    assert!(!text.contains("Popular on"), "{text}");
+
+    press(&mut app, KeyCode::Backspace);
+    assert!(app.search_pane.showing_suggestions);
+    assert_eq!(app.search_pane.results.len(), 6);
+    assert_eq!(app.search_pane.selected_result, Some(2));
+}
+
+#[test]
+fn an_answer_for_another_game_is_dropped() {
+    let mut app = suggestions_app();
+    open_install(&mut app);
+    let mut forever = usual_answer();
+    forever.flavor = GameFlavor::Forever;
+    loaded(&mut app, forever);
+    assert!(app.has_active_animation());
+    assert_eq!(app.search_pane.results.len(), 4);
+}
+
+#[test]
+fn a_tukui_pick_tukui_doesnt_list_for_the_game_is_left_out() {
+    let mut app = suggestions_app();
+    open_install(&mut app);
+    let mut answer = usual_answer();
+    answer.tukui = Ok(Vec::new());
+    loaded(&mut app, answer);
+    assert!(!ids(&app).contains(&"known/tukui/elvui".to_string()));
+}
+
+#[test]
+fn a_picks_line_shows_under_the_list() {
+    let mut app = suggestions_app();
+    open_install(&mut app);
+    loaded(&mut app, usual_answer());
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Down);
+    let text = screen(&mut app, 80, 24);
+    // The Wago.io Pick's line and Wago.io's summary.
+    assert!(text.contains("Bags that sort themselves."), "{text}");
+    assert!(text.contains("Bag Pick does things."), "{text}");
+    press(&mut app, KeyCode::Down);
+    let text = screen(&mut app, 80, 24);
+    assert!(text.contains("Shows what your trainer has."), "{text}");
+    assert!(
+        text.contains("wowinterface.com/downloads/info25031"),
+        "{text}"
+    );
+}
+
+#[test]
+fn enter_on_a_wowinterface_pick_asks_to_install_it_from_wowinterface() {
+    let mut app = suggestions_app();
+    open_install(&mut app);
+    loaded(&mut app, usual_answer());
+    for _ in 0..3 {
+        press(&mut app, KeyCode::Down);
+    }
+    press(&mut app, KeyCode::Enter);
+    let text = screen(&mut app, 80, 24);
+    assert!(
+        text.contains("Install Trainer Pick from WoWInterface?"),
+        "{text}"
+    );
+    assert!(
+        text.contains("wowinterface.com/downloads/info25031"),
+        "{text}"
+    );
+    // Esc goes back to the lists, on the same row.
+    press(&mut app, KeyCode::Esc);
+    assert!(app.search_pane.showing_suggestions);
+    assert_eq!(app.search_pane.selected_result, Some(2));
+}
+
+#[test]
+fn enter_on_a_wago_pick_without_a_key_asks_for_one() {
+    let mut app = suggestions_app();
+    app.wago_api_key = None;
+    open_install(&mut app);
+    loaded(&mut app, usual_answer());
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Enter);
+    let text = screen(&mut app, 80, 24);
+    assert!(
+        text.contains("Installing from Wago.io needs your Wago.io key."),
+        "{text}"
+    );
+    assert!(text.contains("save the key"), "{text}");
+    assert!(!text.contains("save the key and search"), "{text}");
+}
+
+#[test]
+fn selected_picks_install_from_their_own_sources() {
+    let mut app = suggestions_app();
+    open_install(&mut app);
+    loaded(&mut app, usual_answer());
+    for row in [1, 2, 3] {
+        app.search_pane.focus = SearchFocus::Results;
+        app.search_pane.selected_result = Some(row);
+        press(&mut app, KeyCode::Char(' '));
+    }
+    let sources: Vec<&str> = app
+        .search_pane
+        .marks
+        .items()
+        .iter()
+        .map(|addon| addon.source())
+        .collect();
+    assert_eq!(sources, ["Wago.io", "WoWInterface", "TukUI"]);
+}
+
+#[test]
+fn the_lists_fit_at_80x24_and_say_how_many_rows_are_out_of_sight() {
+    let mut app = suggestions_app();
+    open_install(&mut app);
+    let mut many = usual_answer();
+    many.wago = WagoPopular::Addons(
+        (0..19)
+            .map(|index| wago(&format!("w{index}"), &format!("Wago Addon {index}"), 1_000))
+            .collect(),
+    );
+    loaded(&mut app, many);
+    let rows = render_rows(&mut app, 80, 24);
+    let text = rows.join("\n");
+    assert!(text.contains("more below"), "{text}");
+    // The cursor at the end keeps its row in sight.
+    let last = app.search_pane.results.len() - 1;
+    app.search_pane.focus = SearchFocus::Results;
+    app.search_pane.selected_result = Some(last);
+    let text = screen(&mut app, 80, 24);
+    assert!(text.contains("more above"), "{text}");
+    let name = app.search_pane.results[last].display_name.clone();
+    assert!(text.contains(&name), "{name}:\n{text}");
+    // And a wide window.
+    let text = screen(&mut app, 160, 50);
+    assert!(text.contains("Popular on WoWInterface"), "{text}");
+}

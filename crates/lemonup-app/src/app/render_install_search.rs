@@ -33,6 +33,16 @@ fn search_version_width(longest: usize, table_width: u16, show_author: bool) -> 
     wanted.min(room.max(SEARCH_VERSION_MIN_WIDTH))
 }
 
+/// The results' column widths.
+pub(super) fn search_table_widths(show_author: bool, version_width: u16) -> Vec<Constraint> {
+    let mut widths = vec![Constraint::Min(SEARCH_ADDON_MIN_WIDTH)];
+    if show_author {
+        widths.push(Constraint::Length(20));
+    }
+    widths.extend([Constraint::Length(9), Constraint::Length(version_width)]);
+    widths
+}
+
 /// Columns the selected addons' rail takes, with its gap and border.
 const SELECTED_RAIL_WIDTH: u16 = 28;
 /// The narrowest sheet that shows the rail; narrower ones show a line.
@@ -247,7 +257,15 @@ impl App {
             body.text(self.search_key_box_intro_lines())
                 .widget(3, |area, buffer| self.render_wago_key_box(area, buffer))
                 .text(vec![self.body_keys_line(&[
-                    ("enter", "save the key and search", true),
+                    (
+                        "enter",
+                        if pane.query.is_empty() {
+                            "save the key"
+                        } else {
+                            "save the key and search"
+                        },
+                        true,
+                    ),
                     ("esc", "back to the search box", false),
                 ])]);
             return body;
@@ -278,6 +296,23 @@ impl App {
         }
         if let Some(lines) = self.search_state_lines(width) {
             body.text(lines);
+            return body;
+        }
+        if pane.showing_suggestions {
+            let preview = self.search_selected_preview_lines(width);
+            // Box, hint, gap, the preview and the selected line. The list
+            // takes the rest, so the sheet doesn't move as the lists load.
+            let fixed = 5u16
+                .saturating_add(text_height(&preview, width))
+                .saturating_add(selected_rows);
+            let height = max_height.saturating_sub(fixed).max(4);
+            body.widget(height, |area, buffer| {
+                self.render_suggestions_list(area, buffer);
+            })
+            .focus_last();
+            if !preview.is_empty() {
+                body.text(preview);
+            }
             return body;
         }
         if pane.results.is_empty() {
@@ -524,6 +559,12 @@ impl App {
             return Line::from("");
         }
         match classify_search_input(pane.query.value()) {
+            SearchInputIntent::Empty if pane.showing_suggestions && pane.key_box.is_none() => {
+                Line::from(Span::styled(
+                    "Type a name or paste a GitHub, WoWInterface or Wago.io link.",
+                    muted,
+                ))
+            }
             SearchInputIntent::Empty => Line::from(""),
             SearchInputIntent::Direct(request) => Line::from(Span::styled(
                 match request.provider {
@@ -579,6 +620,9 @@ impl App {
         );
         let headline = if rejected {
             "Wago.io didn't accept that key. Check it and paste it again."
+        } else if self.search_pane.query.is_empty() {
+            // Enter on a suggested Wago.io addon, with nothing to search.
+            "Installing from Wago.io needs your Wago.io key."
         } else {
             "Searching Wago.io needs your Wago.io key."
         };
@@ -638,8 +682,14 @@ impl App {
     fn direct_install_card_lines(&self, request: &DirectInstallRequest) -> Vec<Line<'static>> {
         let link = match request.provider {
             DirectInstallProvider::Github => format!("github.com/{}", request.display),
-            DirectInstallProvider::Wowinterface => {
+            // A pasted link names the addon by its id; a Pick by its name.
+            DirectInstallProvider::Wowinterface
+                if request.display == format!("addon {}", request.target) =>
+            {
                 format!("wowinterface.com, {}", request.display)
+            }
+            DirectInstallProvider::Wowinterface => {
+                format!("wowinterface.com/downloads/info{}", request.target)
             }
             DirectInstallProvider::Tukui => "tukui.org".to_string(),
         };
@@ -1222,114 +1272,19 @@ impl App {
 
         // Narrow sheets drop the author before anything else.
         let show_author = table_area.width >= 72;
-        let heading = muted.add_modifier(Modifier::BOLD);
-        let mut header = vec![Cell::from(Span::styled("   Addon", heading))];
-        if show_author {
-            header.push(Cell::from(Span::styled("Author", heading)));
-        }
-        header.push(Cell::from(Span::styled("Downloads", heading)));
-        header.push(Cell::from(Span::styled("Version", heading)));
         // Every result, not just the visible window, so the column keeps
         // its width while the list scrolls.
-        let longest_version = pane
-            .results
+        let version_width = self.search_results_version_width(table_area.width, show_author);
+        let rows = pane.results[window_start..window_end]
             .iter()
-            .map(|result| result.version.as_deref().map_or(0, cells))
-            .max()
-            .unwrap_or(0);
-        let version_width = search_version_width(longest_version, table_area.width, show_author);
-        let mut rows = Vec::new();
-        for (index, result) in pane.results[window_start..window_end].iter().enumerate() {
-            let selected = focused && pane.selected_result == Some(window_start + index);
-            let author = result
-                .owner
-                .as_deref()
-                .or_else(|| result.authors.first().map(String::as_str))
-                .unwrap_or("");
-            // The cursor's bar, then the dot of a marked row, or a check for
-            // an addon you already have. A not linked copy can be marked,
-            // and then the dot wins; its preview says you have a copy.
-            let marked = pane.is_marked(&result.id);
-            let installed = match pane.known_entry(result) {
-                Some(addon) => self.linked_known_addon(addon),
-                None => self.installed_copy(result).is_some(),
-            };
-            let lemon = Style::default().fg(self.ui_theme.roles.lemon);
-            let mark = if marked {
-                Span::styled("●", lemon)
-            } else if installed {
-                Span::styled(
-                    // Simple symbols turn both ● and ✓ into *.
-                    if self.ui_theme.symbols.simple {
-                        "+"
-                    } else {
-                        "✓"
-                    },
-                    Style::default().fg(self.ui_theme.roles.green),
-                )
-            } else {
-                Span::raw(" ")
-            };
-            let mut cells = vec![Cell::from(Line::from(vec![
-                Span::styled(if selected { "▌" } else { " " }, lemon),
-                mark,
-                // A gap between the mark and the name, as in the addon list.
-                Span::raw(" "),
-                Span::styled(
-                    result.display_name.clone(),
-                    if selected {
-                        Style::default()
-                            .fg(self.ui_theme.roles.lemon)
-                            .add_modifier(Modifier::BOLD)
-                    } else {
-                        Style::default().fg(self.ui_theme.roles.text)
-                    },
-                ),
-            ]))];
-            // Muted text is too faint on the tint, so a selected row's other
-            // columns use the plain text color.
-            let muted = if marked {
-                Style::default().fg(self.ui_theme.roles.text)
-            } else {
-                muted
-            };
-            if show_author {
-                cells.push(Cell::from(Span::styled(author.to_string(), muted)));
-            }
-            cells.push(Cell::from(Span::styled(
-                format!(
-                    "{:>9}",
-                    result
-                        .download_count
-                        .map(format_download_count)
-                        .unwrap_or_default()
-                ),
-                muted,
-            )));
-            cells.push(Cell::from(Span::styled(
-                self.search_version_text(
-                    result.version.as_deref().unwrap_or_default(),
-                    usize::from(version_width),
-                    selected,
-                ),
-                muted,
-            )));
-            // Selected rows are tinted, as in the addon list, in a tint that
-            // reads on the sheet.
-            rows.push(Row::new(cells).style(if marked {
-                self.ui_theme.roles.sheet_selected_row_style()
-            } else {
-                Style::default()
-            }));
-        }
-
-        let mut widths = vec![Constraint::Min(SEARCH_ADDON_MIN_WIDTH)];
-        if show_author {
-            widths.push(Constraint::Length(20));
-        }
-        widths.extend([Constraint::Length(9), Constraint::Length(version_width)]);
-        let table = Table::new(rows, widths)
-            .header(Row::new(header))
+            .enumerate()
+            .map(|(index, result)| {
+                let selected = focused && pane.selected_result == Some(window_start + index);
+                self.search_result_row(result, selected, show_author, version_width)
+            })
+            .collect::<Vec<_>>();
+        let table = Table::new(rows, search_table_widths(show_author, version_width))
+            .header(self.search_header_row(show_author))
             .column_spacing(2);
         let mut state = TableState::default();
         render_stateful(table, table_area, buffer, &mut state);
@@ -1349,6 +1304,123 @@ impl App {
                 buffer,
             );
         }
+    }
+
+    /// The Version column's width for every result, so it keeps its width
+    /// while the list scrolls.
+    pub(super) fn search_results_version_width(&self, table_width: u16, show_author: bool) -> u16 {
+        let longest_version = self
+            .search_pane
+            .results
+            .iter()
+            .map(|result| result.version.as_deref().map_or(0, cells))
+            .max()
+            .unwrap_or(0);
+        search_version_width(longest_version, table_width, show_author)
+    }
+
+    /// The results' column headings.
+    pub(super) fn search_header_row(&self, show_author: bool) -> Row<'static> {
+        let heading = self.ui_theme.roles.muted.add_modifier(Modifier::BOLD);
+        let mut header = vec![Cell::from(Span::styled("   Addon", heading))];
+        if show_author {
+            header.push(Cell::from(Span::styled("Author", heading)));
+        }
+        header.push(Cell::from(Span::styled("Downloads", heading)));
+        header.push(Cell::from(Span::styled("Version", heading)));
+        Row::new(header)
+    }
+
+    /// One result's row: the cursor's bar, its mark, name, author,
+    /// downloads and version.
+    pub(super) fn search_result_row(
+        &self,
+        result: &WagoSearchResult,
+        selected: bool,
+        show_author: bool,
+        version_width: u16,
+    ) -> Row<'static> {
+        let pane = &self.search_pane;
+        let author = result
+            .owner
+            .as_deref()
+            .or_else(|| result.authors.first().map(String::as_str))
+            .unwrap_or("");
+        // The cursor's bar, then the dot of a marked row, or a check for
+        // an addon you already have. A not linked copy can be marked,
+        // and then the dot wins; its preview says you have a copy.
+        let marked = pane.is_marked(&result.id);
+        let installed = match pane.known_entry(result) {
+            Some(addon) => self.linked_known_addon(addon),
+            None => self.installed_copy(result).is_some(),
+        };
+        let lemon = Style::default().fg(self.ui_theme.roles.lemon);
+        let mark = if marked {
+            Span::styled("●", lemon)
+        } else if installed {
+            Span::styled(
+                // Simple symbols turn both ● and ✓ into *.
+                if self.ui_theme.symbols.simple {
+                    "+"
+                } else {
+                    "✓"
+                },
+                Style::default().fg(self.ui_theme.roles.green),
+            )
+        } else {
+            Span::raw(" ")
+        };
+        let mut cells = vec![Cell::from(Line::from(vec![
+            Span::styled(if selected { "▌" } else { " " }, lemon),
+            mark,
+            // A gap between the mark and the name, as in the addon list.
+            Span::raw(" "),
+            Span::styled(
+                result.display_name.clone(),
+                if selected {
+                    Style::default()
+                        .fg(self.ui_theme.roles.lemon)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(self.ui_theme.roles.text)
+                },
+            ),
+        ]))];
+        // Muted text is too faint on the tint, so a selected row's other
+        // columns use the plain text color.
+        let muted = if marked {
+            Style::default().fg(self.ui_theme.roles.text)
+        } else {
+            self.ui_theme.roles.muted
+        };
+        if show_author {
+            cells.push(Cell::from(Span::styled(author.to_string(), muted)));
+        }
+        cells.push(Cell::from(Span::styled(
+            format!(
+                "{:>9}",
+                result
+                    .download_count
+                    .map(format_download_count)
+                    .unwrap_or_default()
+            ),
+            muted,
+        )));
+        cells.push(Cell::from(Span::styled(
+            self.search_version_text(
+                result.version.as_deref().unwrap_or_default(),
+                usize::from(version_width),
+                selected,
+            ),
+            muted,
+        )));
+        // Selected rows are tinted, as in the addon list, in a tint that
+        // reads on the sheet.
+        Row::new(cells).style(if marked {
+            self.ui_theme.roles.sheet_selected_row_style()
+        } else {
+            Style::default()
+        })
     }
 
     /// A version as it shows in the Version column. One that does not fit
@@ -1404,6 +1476,9 @@ impl App {
             lines.extend(self.known_preview_lines(addon));
             return lines;
         }
+        if let Some(pick) = self.search_pane.wago_pick_line(result) {
+            lines.push(Line::from(pick.to_string()));
+        }
         if let Some(summary) = result.summary.as_deref().filter(|text| !text.is_empty()) {
             lines.push(Line::from(summary.to_string()));
         }
@@ -1431,30 +1506,30 @@ impl App {
             .then_some(InstalledCopy { linked: false })
     }
 
-    /// Under a known addon's name: its repository, and the line about a
-    /// copy that isn't linked when one has its name. A linked copy gets no
-    /// line, because a GitHub install won't replace a linked addon's folders.
+    /// Under a known addon's name: its Pick line, where it comes from, and
+    /// the line about a copy that isn't linked when one has its name. A
+    /// linked copy gets no line, because an install won't replace a linked
+    /// addon's folders.
     pub(super) fn known_preview_lines(&self, addon: &KnownAddon) -> Vec<Line<'static>> {
         let muted = self.ui_theme.roles.muted;
-        let (owner, repo) = match &addon.source {
-            KnownSource::GitHub { owner, repo, .. } => (owner, repo),
+        let link = match &addon.source {
+            KnownSource::GitHub { owner, repo, .. } => format!("github.com/{owner}/{repo}"),
+            KnownSource::WowInterface { id } => format!("wowinterface.com/downloads/info{id}"),
+            KnownSource::Tukui { slug } => format!("tukui.org/{slug}"),
             KnownSource::CurseForgeOnly => {
                 return vec![Line::from(Span::styled(
                     "Only on CurseForge. LemonUp can't install it.",
                     muted,
                 ))];
             }
-            // Search doesn't list Wago.io, WoWInterface or TukUI entries.
-            KnownSource::Wago { .. }
-            | KnownSource::WowInterface { .. }
-            | KnownSource::Tukui { .. } => {
-                return Vec::new();
-            }
+            // A Wago.io Pick shows as a Wago.io row, not a known one.
+            KnownSource::Wago { .. } => return Vec::new(),
         };
-        let mut lines = vec![Line::from(Span::styled(
-            format!("github.com/{owner}/{repo}"),
-            muted,
-        ))];
+        let mut lines = Vec::new();
+        if let Some(pick) = &addon.pick {
+            lines.push(Line::from(pick.clone()));
+        }
+        lines.push(Line::from(Span::styled(link, muted)));
         if !self.linked_known_addon(addon) && self.not_linked_named(&addon.name) {
             lines.push(Line::from(Span::styled(
                 "You have a copy that isn't linked. Enter replaces it with this one.",
@@ -1465,9 +1540,9 @@ impl App {
     }
 
     /// Whether the cursor is on a known addon LemonUp can't install from
-    /// here: anything but a GitHub entry, or one whose repository is already
-    /// linked, since a GitHub install won't replace a linked addon's folders.
-    /// Enter does nothing there.
+    /// here: a CurseForge-only entry, or one already linked, since an
+    /// install won't replace a linked addon's folders. Enter does nothing
+    /// there.
     pub(super) fn known_row_cannot_install(&self) -> bool {
         self.search_pane
             .selected_known_entry()
@@ -1475,22 +1550,37 @@ impl App {
     }
 
     pub(super) fn known_addon_installable(&self, addon: &KnownAddon) -> bool {
-        // Only GitHub entries install from a known row.
-        matches!(addon.source, KnownSource::GitHub { .. }) && !self.linked_known_addon(addon)
+        known_direct_request(addon).is_some() && !self.linked_known_addon(addon)
     }
 
     /// Whether an addon in the list is linked to the known addon's GitHub
-    /// repository.
+    /// repository, WoWInterface page or TukUI package.
     pub(super) fn linked_known_addon(&self, addon: &KnownAddon) -> bool {
-        let KnownSource::GitHub { owner, repo, .. } = &addon.source else {
-            return false;
-        };
         self.dashboard.items.iter().any(|item| {
-            item.source == SourceKind::GitHub
-                && item
-                    .source_url
-                    .as_deref()
-                    .is_some_and(|url| github_url_names_repo(url, owner, repo))
+            let url = item.source_url.as_deref();
+            match &addon.source {
+                KnownSource::GitHub { owner, repo, .. } => {
+                    item.source == SourceKind::GitHub
+                        && url.is_some_and(|url| github_url_names_repo(url, owner, repo))
+                }
+                KnownSource::WowInterface { id } => {
+                    item.source == SourceKind::WowInterface
+                        && url
+                            .and_then(|url| {
+                                crate::wowinterface::parse_wowinterface_target(url).ok()
+                            })
+                            .is_some_and(|linked| linked == id.to_string())
+                }
+                KnownSource::Tukui { slug } => {
+                    item.source == SourceKind::Tukui
+                        && [url, Some(item.folder.as_str())]
+                            .into_iter()
+                            .flatten()
+                            .find_map(|value| crate::tukui::parse_tukui_target(value).ok())
+                            .is_some_and(|linked| linked.eq_ignore_ascii_case(slug))
+                }
+                KnownSource::Wago { .. } | KnownSource::CurseForgeOnly => false,
+            }
         })
     }
 

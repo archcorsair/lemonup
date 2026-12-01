@@ -2226,6 +2226,9 @@ fn wowinterface_answer() -> SourceLookups {
         version: "1.0".to_string(),
         author: None,
         folders: vec![folder("Spy"), folder("Spy_Extra")],
+        downloads: None,
+        downloads_monthly: None,
+        library: false,
     }]);
     answer
 }

@@ -387,6 +387,95 @@ fn merge_search_results(
         .collect()
 }
 
+/// How long Wago.io's popular list for a game is kept on disk before it is asked again.
+pub(crate) const POPULAR_MAX_AGE: std::time::Duration =
+    std::time::Duration::from_secs(24 * 60 * 60);
+
+/// Where Wago.io's popular list for `flavor` is kept.
+fn popular_cache_file(cache_dir: &Path, flavor: GameFlavor) -> PathBuf {
+    cache_dir.join(format!("wago-popular-{}.json", wago_game_version(flavor)))
+}
+
+/// Wago.io's popular addons for `flavor`, in Wago's order, for Install's suggestions. A list
+/// kept on disk less than [`POPULAR_MAX_AGE`] ago is used without asking Wago.io.
+pub(crate) async fn popular_wago_addons(
+    api_key: &str,
+    flavor: GameFlavor,
+    cache_dir: &Path,
+) -> Result<Vec<WagoSearchResult>, SourceError> {
+    load_popular(
+        &popular_cache_file(cache_dir, flavor),
+        std::time::SystemTime::now(),
+        || download_popular(api_key, flavor),
+    )
+    .await
+}
+
+/// The popular list: the copy at `cache_file` when it is fresh and readable, else `download`'s,
+/// kept on disk once it reads.
+pub(crate) async fn load_popular<F, Fut>(
+    cache_file: &Path,
+    now: std::time::SystemTime,
+    download: F,
+) -> Result<Vec<WagoSearchResult>, SourceError>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<u8>, SourceError>>,
+{
+    if let Some(bytes) = crate::find::fresh_cache(cache_file, now, POPULAR_MAX_AGE)
+        && let Ok(results) = parse_popular(&bytes)
+    {
+        return Ok(results);
+    }
+    let bytes = download().await?;
+    let results = parse_popular(&bytes)
+        .map_err(|detail| SourceError::new(crate::source_error::SourceErrorKind::Other, detail))?;
+    if let Err(error) = crate::find::write_cache(cache_file, &bytes) {
+        tracing::warn!(%error, "could not keep Wago.io's popular list");
+    }
+    Ok(results)
+}
+
+/// Reads Wago.io's popular list: the shape of a search answer, with or without `data`.
+fn parse_popular(bytes: &[u8]) -> Result<Vec<WagoSearchResult>, String> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum PopularResponse {
+        Wrapped { data: Vec<WagoAddonSummaryRaw> },
+        Bare(Vec<WagoAddonSummaryRaw>),
+    }
+    let raw = match serde_json::from_slice::<PopularResponse>(bytes)
+        .map_err(|error| format!("Wago.io sent a popular list LemonUp can't read: {error}"))?
+    {
+        PopularResponse::Wrapped { data } | PopularResponse::Bare(data) => data,
+    };
+    Ok(raw
+        .into_iter()
+        .map(|raw| WagoAddonSummary::from_response(WagoAddonDetailsResponse::Direct(raw)).into())
+        .collect())
+}
+
+async fn download_popular(api_key: &str, flavor: GameFlavor) -> Result<Vec<u8>, SourceError> {
+    crate::source_pause::guard(SourceKind::Wago)?;
+    let client = build_wago_client()?;
+    let url = format!(
+        "{API_BASE}{EXTERNAL_PATH}/addons/popular?game_version={}",
+        wago_game_version(flavor)
+    );
+    let response = client
+        .get(url)
+        .bearer_auth(api_key)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .send()
+        .await
+        .map_err(SourceError::from_reqwest)?;
+    crate::http::ensure_success(response, SourceKind::Wago, SourceError::from_reqwest)?
+        .bytes()
+        .await
+        .map(|bytes| bytes.to_vec())
+        .map_err(SourceError::from_reqwest)
+}
+
 pub(crate) async fn inspect_wago_install_target(
     state_database: &StateDatabase,
     addon_dir: &Path,
@@ -1268,11 +1357,12 @@ mod tests {
     #[cfg(debug_assertions)]
     use super::repo_root_dotenv_path;
     use super::{
-        WagoAddonDetailsResponse, WagoAddonSummary, WagoAddonSummaryRaw, WagoRelease, WagoReleases,
-        WagoSearchResult, WagoStability, addon_details_url, addon_search_url,
-        determine_parent_folder, discover_extracted_folders, extract_zip_archive,
-        inspect_downloaded_wago_addon, install_downloaded_wago_addon, merge_search_results,
-        parse_wago_target, release_version, update_downloaded_wago_addon, versions_match,
+        POPULAR_MAX_AGE, SourceError, WagoAddonDetailsResponse, WagoAddonSummary,
+        WagoAddonSummaryRaw, WagoRelease, WagoReleases, WagoSearchResult, WagoStability,
+        addon_details_url, addon_search_url, determine_parent_folder, discover_extracted_folders,
+        extract_zip_archive, inspect_downloaded_wago_addon, install_downloaded_wago_addon,
+        load_popular, merge_search_results, parse_popular, parse_wago_target, release_version,
+        update_downloaded_wago_addon, versions_match,
     };
     use crate::source_error::SourceErrorKind;
     use lemonup_core::{AddonRecord, GameFlavor, OwnedFolder, SourceKind, StateDatabase};
@@ -1416,6 +1506,75 @@ mod tests {
         assert_eq!(
             query_of("WeakAuras", GameFlavor::Retail).as_deref(),
             Some("WeakAuras")
+        );
+    }
+
+    const POPULAR: &str = r#"{"data":[
+      {"id":"GTFOid01","display_name":"GTFO","summary":"Warns you","authors":["Zensunim"],
+       "website_url":"https://addons.wago.io/addons/gtfo","download_count":1600000,
+       "releases":{"stable":{"label":"5.21.1"}}},
+      {"id":"Detail01","display_name":"Details!","download_count":7800000}
+    ]}"#;
+
+    #[test]
+    fn the_popular_list_reads_with_or_without_data() {
+        let wrapped = parse_popular(POPULAR.as_bytes()).expect("wrapped");
+        assert_eq!(wrapped.len(), 2);
+        assert_eq!(wrapped[0].id, "GTFOid01");
+        assert_eq!(wrapped[0].version.as_deref(), Some("5.21.1"));
+        assert_eq!(wrapped[1].download_count, Some(7_800_000));
+        let bare = parse_popular(br#"[{"id":"A1","display_name":"A"}]"#).expect("bare");
+        assert_eq!(bare[0].display_name, "A");
+        assert!(parse_popular(b"{\"error\":\"no\"}").is_err());
+    }
+
+    #[tokio::test]
+    async fn the_popular_list_is_kept_a_day() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("cache").join("wago-popular-forever.json");
+        let now = std::time::SystemTime::now();
+        let first = load_popular(&path, now, || async { Ok(POPULAR.as_bytes().to_vec()) })
+            .await
+            .expect("downloaded");
+        assert_eq!(first.len(), 2);
+
+        let kept = load_popular(&path, now + POPULAR_MAX_AGE / 2, || async {
+            panic!("a list under a day old must not be asked for again")
+        })
+        .await
+        .expect("kept");
+        assert_eq!(kept, first);
+
+        let again = load_popular(&path, now + POPULAR_MAX_AGE * 2, || async {
+            Ok(br#"[{"id":"New1","display_name":"New"}]"#.to_vec())
+        })
+        .await
+        .expect("asked again");
+        assert_eq!(again[0].id, "New1");
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_popular_list_fails_and_is_not_kept() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("wago-popular-retail.json");
+        let error = load_popular(&path, std::time::SystemTime::now(), || async {
+            Ok(b"<html>".to_vec())
+        })
+        .await
+        .expect_err("unreadable");
+        assert_eq!(error.kind, crate::source_error::SourceErrorKind::Other);
+        assert!(!path.exists());
+        let offline = load_popular(&path, std::time::SystemTime::now(), || async {
+            Err(SourceError::new(
+                crate::source_error::SourceErrorKind::NoConnection,
+                "offline",
+            ))
+        })
+        .await
+        .expect_err("offline");
+        assert_eq!(
+            offline.kind,
+            crate::source_error::SourceErrorKind::NoConnection
         );
     }
 
