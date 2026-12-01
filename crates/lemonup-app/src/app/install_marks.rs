@@ -103,6 +103,9 @@ pub(crate) struct RunRow {
     pub(crate) name: String,
     /// Where it installs from.
     pub(crate) source: &'static str,
+    /// Already in the addon list when the run started: it installs again
+    /// over your copy.
+    pub(crate) reinstall: bool,
     pub(crate) state: RunState,
 }
 
@@ -160,7 +163,9 @@ pub(crate) struct InstallBatch {
 }
 
 impl InstallBatch {
-    pub(crate) fn new(marks: &InstallMarks) -> Self {
+    /// A run of the marked addons. Those with an id in `reinstalls` are
+    /// already in the addon list and install again over your copy.
+    pub(crate) fn new(marks: &InstallMarks, reinstalls: &[String]) -> Self {
         Self {
             queue: marks.items().iter().cloned().collect(),
             current: None,
@@ -180,6 +185,7 @@ impl InstallBatch {
                     } else {
                         "Wago.io"
                     },
+                    reinstall: reinstalls.iter().any(|id| id == addon.id()),
                     state: RunState::Waiting,
                 })
                 .collect(),
@@ -389,17 +395,25 @@ fn failure_reach(kind: SourceErrorKind) -> FailureReach {
 }
 
 impl App {
-    /// Whether a result can be marked: only one enter would install. Not a
-    /// CurseForge-only addon, and not one already installed and linked,
-    /// which enter reinstalls one at a time.
+    /// Whether a result can be marked: only one enter would install or
+    /// reinstall. Not a CurseForge-only addon, and not a known addon already
+    /// linked, which enter doesn't reinstall. A Wago.io addon already linked
+    /// can be: the run reinstalls it, asking first like enter does.
     pub(super) fn result_markable(&self, result: &WagoSearchResult) -> bool {
         match self.search_pane.known_entry(result) {
             Some(addon) => self.known_addon_installable(addon),
-            None => !matches!(
-                self.installed_copy(result),
-                Some(InstalledCopy { linked: true })
-            ),
+            None => true,
         }
+    }
+
+    /// Whether a marked addon is already in the addon list, linked to it on
+    /// Wago.io, so installing it again reinstalls it over your copy.
+    pub(super) fn marked_reinstall(&self, addon: &MarkedAddon) -> bool {
+        addon.known.is_none()
+            && matches!(
+                self.installed_copy(&addon.result),
+                Some(InstalledCopy { linked: true })
+            )
     }
 
     /// Whether the result the cursor is on can be marked.
@@ -431,20 +445,13 @@ impl App {
             return vec![];
         };
         if !self.cursor_space_works() {
+            // Only known addons can't be marked: Wago.io results always can.
             let why = match self.search_pane.known_entry(result) {
                 Some(addon) if addon.source == KnownSource::CurseForgeOnly => {
                     "Only on CurseForge. LemonUp can't install it.".to_string()
                 }
                 // Enter never reinstalls a linked known addon.
-                Some(_) => format!("{} is already in your addon list.", result.display_name),
-                // With addons selected, enter installs those instead.
-                None if !self.search_pane.marks.is_empty() => {
-                    format!("{} is already in your addon list.", result.display_name)
-                }
-                None => format!(
-                    "{} is already in your addon list. Enter reinstalls it on its own.",
-                    result.display_name
-                ),
+                _ => format!("{} is already in your addon list.", result.display_name),
             };
             return vec![AppAction::SetStatus(self.dashboard_status_for(
                 StatusKind::Note,
@@ -501,8 +508,16 @@ impl App {
                 "Wago.io installs need your Wago.io key",
             );
         }
+        let reinstalls: Vec<String> = self
+            .search_pane
+            .marks
+            .items()
+            .iter()
+            .filter(|addon| self.marked_reinstall(addon))
+            .map(|addon| addon.id().to_string())
+            .collect();
         vec![AppAction::SetSearchPaneState(
-            self.search_pane.start_batch(),
+            self.search_pane.start_batch(&reinstalls),
         )]
     }
 
@@ -619,6 +634,12 @@ impl App {
         let Some(addon) = pane.batch.as_mut().and_then(|batch| batch.start_next()) else {
             return vec![];
         };
+        let reinstall = pane.batch.as_ref().is_some_and(|batch| {
+            batch
+                .rows()
+                .iter()
+                .any(|row| row.id == addon.id() && row.reinstall)
+        });
         let Some(addon_dir) = self.effective_addon_dir.clone() else {
             return vec![AppAction::SetSearchPaneState(pane.batch_failed(
                 "LemonUp doesn't know your AddOns folder yet.".to_string(),
@@ -675,7 +696,15 @@ impl App {
                         },
                         replace_folders: None,
                     },
-                    working(format!("Installing {} from Wago.io", addon.name())),
+                    working(format!(
+                        "{} {} from Wago.io",
+                        if reinstall {
+                            "Reinstalling"
+                        } else {
+                            "Installing"
+                        },
+                        addon.name()
+                    )),
                 ]
             }
         }
@@ -721,7 +750,7 @@ mod tests {
         for id in ["a", "b", "c", "d"] {
             marks.toggle(addon(id));
         }
-        let mut batch = InstallBatch::new(&marks);
+        let mut batch = InstallBatch::new(&marks, &[]);
         assert_eq!(
             batch.start_next().map(|item| item.name().to_string()),
             Some("A".into())
@@ -767,7 +796,7 @@ mod tests {
                 .state
                 .clone()
         };
-        let mut batch = InstallBatch::new(&marks);
+        let mut batch = InstallBatch::new(&marks, &[]);
         batch.start_next();
         batch.installed(Some(note.clone()));
         // Marked: the note goes.
@@ -792,7 +821,7 @@ mod tests {
         for id in ["a", "b", "c"] {
             marks.toggle(addon(id));
         }
-        let mut batch = InstallBatch::new(&marks);
+        let mut batch = InstallBatch::new(&marks, &[]);
         batch.start_next();
         batch.stop();
         batch.failed("Offline.".to_string());

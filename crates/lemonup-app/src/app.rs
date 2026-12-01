@@ -3320,12 +3320,13 @@ impl SearchPaneState {
         self.marks.contains(id)
     }
 
-    /// The marked addons start installing, one at a time.
-    fn start_batch(&self) -> Self {
+    /// The marked addons start installing, one at a time. Those with an id
+    /// in `reinstalls` install again over your copy.
+    fn start_batch(&self, reinstalls: &[String]) -> Self {
         let mut next = self.clone();
         next.key_box = None;
         next.install_state = SearchInstallState::Idle;
-        next.batch = Some(Box::new(InstallBatch::new(&self.marks)));
+        next.batch = Some(Box::new(InstallBatch::new(&self.marks, reinstalls)));
         next
     }
 
@@ -21285,7 +21286,7 @@ pick = "A Pick from TukUI."
             }
             fn install_batch_running(app: &mut App) {
                 install_marked(app);
-                app.search_pane = app.search_pane.start_batch();
+                app.search_pane = app.search_pane.start_batch(&[]);
             }
             fn install_link(app: &mut App) {
                 install_typing(app);
