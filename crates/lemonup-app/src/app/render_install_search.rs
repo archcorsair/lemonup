@@ -801,6 +801,7 @@ impl App {
                 "install the rest".to_string()
             }
             SearchInstallState::BatchDone(_) => "try again".to_string(),
+            _ if marked == 1 => "install the selected one".to_string(),
             _ => format!("install the {marked} selected"),
         }
     }

@@ -150,7 +150,11 @@ impl InstallBatch {
     /// Which addon of the run the current one is, counted from 1.
     pub(crate) fn position(&self) -> usize {
         let summary = &self.summary;
-        summary.installed.len() + summary.skipped.len() + summary.failed.len() + 1
+        summary.installed.len()
+            + summary.skipped.len()
+            + summary.failed.len()
+            + self.dropped.len()
+            + 1
     }
 
     pub(crate) fn current(&self) -> Option<&MarkedAddon> {
@@ -337,6 +341,9 @@ impl App {
         if self.dashboard.pending_delete_folders().is_some() {
             return problem(StatusKind::Note, "Answer the delete question first");
         }
+        if self.curseforge_mark.is_some() {
+            return problem(StatusKind::Note, "Answer the CurseForge question first");
+        }
         if self.effective_addon_dir.is_none() {
             return problem(
                 StatusKind::Problem,
@@ -416,7 +423,14 @@ impl App {
             let summary = batch.summary();
             let all = summary.all_well();
             let installed = summary.installed.len();
-            let text = if installed == summary.total {
+            let kept_all = all && installed == 0;
+            let text = if kept_all {
+                if summary.skipped.len() == 1 {
+                    "Kept your copy".to_string()
+                } else {
+                    "Kept your copies".to_string()
+                }
+            } else if installed == summary.total {
                 format!("Installed {installed} addon{}", plural(installed))
             } else {
                 format!(
@@ -428,7 +442,9 @@ impl App {
             return vec![
                 AppAction::SetSearchPaneState(self.search_pane.finish_batch()),
                 AppAction::SetStatus(self.dashboard_status_for(
-                    if all {
+                    if kept_all {
+                        StatusKind::Note
+                    } else if all {
                         StatusKind::Done
                     } else {
                         StatusKind::Problem

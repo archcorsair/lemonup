@@ -3083,7 +3083,9 @@ impl SearchPaneState {
     }
 
     fn finish_install(&self, summary: &WagoInstallSummary) -> Self {
-        self.finished(SearchInstallState::Success {
+        let mut next = self.clone();
+        next.marks.remove(&summary.addon_id);
+        next.finished(SearchInstallState::Success {
             addon_id: summary.addon_id.clone(),
             addon_name: summary.addon_name.clone(),
             parent_folder: summary.parent_folder.clone(),
@@ -3167,7 +3169,25 @@ impl SearchPaneState {
         request: &DirectInstallRequest,
         outcome: &DirectInstallOutcome,
     ) -> Self {
-        self.finished(SearchInstallState::Success {
+        let mut next = self.clone();
+        // A known addon installed on its own is no longer waiting to install.
+        let installed: Vec<String> = next
+            .marks
+            .items()
+            .iter()
+            .filter(|addon| {
+                addon
+                    .known
+                    .as_ref()
+                    .and_then(known_direct_request)
+                    .is_some_and(|known| known.target == request.target)
+            })
+            .map(|addon| addon.id().to_string())
+            .collect();
+        for id in installed {
+            next.marks.remove(&id);
+        }
+        next.finished(SearchInstallState::Success {
             addon_id: request.target.clone(),
             addon_name: outcome.addon_name.clone(),
             parent_folder: outcome.parent_folder.clone(),
@@ -20966,6 +20986,10 @@ games = ["forever"]
                     known: None,
                 });
             }
+            fn install_batch_running(app: &mut App) {
+                install_marked(app);
+                app.search_pane = app.search_pane.start_batch();
+            }
             fn install_link(app: &mut App) {
                 install_typing(app);
                 app.search_pane.query = "https://github.com/WeakAuras/WeakAuras2".into();
@@ -21008,6 +21032,9 @@ games = ["forever"]
                 }
                 (HelpContext::InstallSearch, "Install from a link?") => install_link,
                 (HelpContext::InstallSearch, "With addons selected") => install_marked,
+                (HelpContext::InstallSearch, "While the selected ones install") => {
+                    install_batch_running
+                }
                 (HelpContext::InstallSearch, "Your Wago.io key") => install_key_box,
                 (HelpContext::InstallSearch, "Questions") => {
                     |app| questions_in(open_install_results, app)

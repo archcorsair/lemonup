@@ -542,8 +542,8 @@ fn after_a_link_installs_with_addons_selected_enter_says_it_installs_them() {
         warning: None,
     });
     let keys = key_line(&mut app);
-    assert!(keys.contains("enter install the 1 selected"), "{keys}");
-    assert!(screen(&mut app).contains("install the 1 selected"));
+    assert!(keys.contains("enter install the selected one"), "{keys}");
+    assert!(screen(&mut app).contains("install the selected one"));
     assert_eq!(
         app.messages_for_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
         vec![AppMessage::SearchInstallSelected]
@@ -674,6 +674,87 @@ fn saying_no_to_every_replace_only_keeps_your_copies() {
     let text = screen(&mut app);
     assert!(text.contains("Kept your copy."), "{text}");
     assert!(!text.contains("! "), "{text}");
+    // Nothing went wrong, so the status bar doesn't call it a problem or a win.
+    assert_eq!(app.status_line.kind, StatusKind::Note);
+    assert!(
+        app.status_line.text.contains("Kept your copy"),
+        "{:?}",
+        app.status_line
+    );
+}
+
+#[test]
+fn the_count_moves_past_addons_left_untried() {
+    let mut app = install_app();
+    search(
+        &mut app,
+        "known",
+        vec![result("bagnon", "Bagnon"), result("adi", "AdiBags")],
+    );
+    mark(&mut app, "Bagnon");
+    mark(&mut app, "AdiBags");
+    mark(&mut app, "Known Raid Tools");
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(started_wago_target(pump(&mut app)), "bagnon");
+    // Wago.io refusing the key leaves AdiBags untried, so the known addon is
+    // the third and last.
+    wago_failed(&mut app, SourceErrorKind::KeyRejected);
+    assert!(matches!(
+        pump(&mut app),
+        Some(AppAction::StartDirectInstall { .. })
+    ));
+    let batch = app.search_pane.batch.as_ref().expect("run");
+    assert_eq!((batch.position(), batch.total()), (3, 3));
+}
+
+#[test]
+fn enter_waits_while_the_curseforge_question_is_open() {
+    let mut app = install_app();
+    search(&mut app, "bags", vec![result("bagnon", "Bagnon")]);
+    mark(&mut app, "Bagnon");
+    app.curseforge_mark = Some(crate::app::CurseForgeMark {
+        names: vec!["Bagnon".to_string()],
+        folders: vec!["Bagnon".to_string()],
+    });
+    let actions = app.update(AppMessage::SearchInstallSelected);
+    assert!(app.search_pane.batch.is_none());
+    assert!(
+        actions
+            .iter()
+            .all(|action| !matches!(action, AppAction::SetSearchPaneState(_))),
+        "{actions:?}"
+    );
+}
+
+#[test]
+fn installing_a_selected_addon_on_its_own_unselects_it() {
+    let mut app = install_app();
+    search(
+        &mut app,
+        "bags",
+        vec![result("bagnon", "Bagnon"), result("adi", "AdiBags")],
+    );
+    mark(&mut app, "Bagnon");
+    mark(&mut app, "AdiBags");
+    app.search_pane = app.search_pane.finish_install(&summary("bagnon", "Bagnon"));
+    assert_eq!(marked_names(&app), ["AdiBags"]);
+
+    let mut app = install_app();
+    search(&mut app, "known", vec![result("bagnon", "Bagnon")]);
+    mark(&mut app, "Known Raid Tools");
+    mark(&mut app, "Bagnon");
+    let request =
+        crate::app::direct_install::known_direct_request(&app.known_addons[0]).expect("request");
+    app.search_pane = app.search_pane.finish_direct_install(
+        &request,
+        &DirectInstallOutcome {
+            addon_name: "Known Raid Tools".to_string(),
+            parent_folder: "KnownRaidTools".to_string(),
+            warning: None,
+            sync: scan(),
+        },
+    );
+    assert_eq!(marked_names(&app), ["Bagnon"]);
 }
 
 #[test]

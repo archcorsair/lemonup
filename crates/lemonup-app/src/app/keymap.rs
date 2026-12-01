@@ -621,6 +621,14 @@ static INSTALL_HELP: HelpPage = HelpPage {
                 HelpRow::key("esc", "clear the selection", K_ESC),
             ],
         },
+        HelpSection {
+            title: "While the selected ones install",
+            rows: &[HelpRow::key(
+                "esc",
+                "stop after the one installing now",
+                K_ESC,
+            )],
+        },
         QUESTIONS,
         HelpSection {
             title: "Everywhere",
