@@ -1410,7 +1410,7 @@ impl App {
             return vec![
                 KeyHint::text(format!(
                     "Installing {} of {}.",
-                    batch.position().min(batch.total()),
+                    batch.shown_position(),
                     batch.total()
                 )),
                 KeyHint::key(Id::Cancel, "esc", "stop after this one", ESC)

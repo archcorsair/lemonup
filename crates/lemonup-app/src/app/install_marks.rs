@@ -163,6 +163,8 @@ pub(crate) struct InstallBatch {
     dropped: Vec<String>,
     /// Every addon, in the order it was selected, and where it is.
     rows: Vec<RunRow>,
+    /// The id of the addon that finished last, whatever the outcome.
+    last_done: Option<String>,
 }
 
 impl InstallBatch {
@@ -173,6 +175,7 @@ impl InstallBatch {
             stopping: false,
             settled: Vec::new(),
             dropped: Vec::new(),
+            last_done: None,
             rows: marks
                 .items()
                 .iter()
@@ -196,9 +199,21 @@ impl InstallBatch {
     }
 
     fn set_state(&mut self, id: &str, state: RunState) {
+        if !matches!(state, RunState::Installing | RunState::NotTried) {
+            self.last_done = Some(id.to_string());
+        }
         if let Some(row) = self.rows.iter_mut().find(|row| row.id == id) {
             row.state = state;
         }
+    }
+
+    /// The addon the screen is about: the one installing now, else the one
+    /// that finished last (a question about it may still be open).
+    pub(crate) fn focus_id(&self) -> Option<&str> {
+        self.current
+            .as_ref()
+            .map(MarkedAddon::id)
+            .or(self.last_done.as_deref())
     }
 
     pub(crate) fn total(&self) -> usize {
@@ -213,6 +228,33 @@ impl InstallBatch {
             + summary.failed.len()
             + self.dropped.len()
             + 1
+    }
+
+    /// What the answer to the CurseForge question about the addon that just
+    /// installed says on its row: `None` once it's marked, else why not.
+    pub(crate) fn note_curseforge(&mut self, problem: Option<String>) {
+        if self.current.is_some() {
+            return;
+        }
+        let Some(id) = self.last_done.clone() else {
+            return;
+        };
+        if let Some(row) = self.rows.iter_mut().find(|row| row.id == id)
+            && matches!(row.state, RunState::Installed(_))
+        {
+            row.state = RunState::Installed(problem);
+        }
+    }
+
+    /// Which addon of the run the screen is about, counted from 1: the one
+    /// installing now, else the one that finished last.
+    pub(crate) fn shown_position(&self) -> usize {
+        let position = if self.current.is_some() {
+            self.position()
+        } else {
+            self.position().saturating_sub(1)
+        };
+        position.clamp(1, self.total().max(1))
     }
 
     pub(crate) fn current(&self) -> Option<&MarkedAddon> {
@@ -528,6 +570,11 @@ impl App {
         let Some(batch) = &self.search_pane.batch else {
             return vec![];
         };
+        // The CurseForge question about the addon that just installed is
+        // answered first, even when it was the last one.
+        if self.curseforge_mark.is_some() {
+            return vec![];
+        }
         if batch.is_over() {
             let summary = batch.summary();
             let all = summary.all_well();
@@ -565,7 +612,6 @@ impl App {
         }
         if batch.current().is_some()
             || self.pending_wago_install_confirmation.is_some()
-            || self.curseforge_mark.is_some()
             || self.install_busy_status().is_some()
             || self.dashboard.pending_delete_folders().is_some()
         {
