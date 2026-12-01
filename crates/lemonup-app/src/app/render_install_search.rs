@@ -1066,7 +1066,7 @@ impl App {
         // Narrow sheets drop the author before anything else.
         let show_author = table_area.width >= 72;
         let heading = muted.add_modifier(Modifier::BOLD);
-        let mut header = vec![Cell::from(Span::styled("  Addon", heading))];
+        let mut header = vec![Cell::from(Span::styled("   Addon", heading))];
         if show_author {
             header.push(Cell::from(Span::styled("Author", heading)));
         }
@@ -1116,6 +1116,8 @@ impl App {
             let mut cells = vec![Cell::from(Line::from(vec![
                 Span::styled(if selected { "▌" } else { " " }, lemon),
                 mark,
+                // A gap between the mark and the name, as in the addon list.
+                Span::raw(" "),
                 Span::styled(
                     result.display_name.clone(),
                     if selected {

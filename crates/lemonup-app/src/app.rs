@@ -19031,7 +19031,7 @@ games = ["forever"]
                 let raid = row_of(&rows, "Known Raid Tools");
                 assert!(raid.contains("GitHub"), "{context}:\n{screen}");
                 // The linked copy of its repository.
-                assert!(raid.contains("✓Known Raid Tools"), "{context}:\n{screen}");
+                assert!(raid.contains("✓ Known Raid Tools"), "{context}:\n{screen}");
                 // No downloads.
                 assert!(
                     !raid.chars().any(|character| character.is_ascii_digit()),
@@ -19885,7 +19885,7 @@ games = ["forever"]
                         "Known Bags",
                         "GitHub",
                         "CurseForge",
-                        "✓Known Raid Tools",
+                        "✓ Known Raid Tools",
                         "Result Addon 0",
                         "github.com/RaidOwner/KnownRaidTools",
                     ]),

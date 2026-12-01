@@ -157,7 +157,10 @@ fn space_marks_a_result_and_the_mark_stays_through_a_new_search() {
     mark(&mut app, "Bagnon");
     assert_eq!(marked_names(&app), ["Bagnon"]);
     let rows = render_rows(&mut app, 80, 24);
-    assert!(rows.iter().any(|row| row.contains("▌●Bagnon")), "{rows:#?}");
+    assert!(
+        rows.iter().any(|row| row.contains("▌● Bagnon")),
+        "{rows:#?}"
+    );
     let keys = rows.last().cloned().unwrap_or_default();
     assert!(keys.contains("1 selected:"), "{keys}");
     assert!(keys.contains("space unselect"), "{keys}");
@@ -175,9 +178,12 @@ fn space_marks_a_result_and_the_mark_stays_through_a_new_search() {
         vec![result("adi", "AdiBags"), result("bagnon", "Bagnon")],
     );
     let rows = render_rows(&mut app, 80, 24);
-    assert!(rows.iter().any(|row| row.contains(" ●Bagnon")), "{rows:#?}");
     assert!(
-        rows.iter().any(|row| row.contains("▌ AdiBags")),
+        rows.iter().any(|row| row.contains(" ● Bagnon")),
+        "{rows:#?}"
+    );
+    assert!(
+        rows.iter().any(|row| row.contains("▌  AdiBags")),
         "{rows:#?}"
     );
 
@@ -936,12 +942,15 @@ fn many_selected_addons_end_in_a_count_of_the_rest() {
     // The rail counts the ones past the sheet's height.
     let rows = render_rows(&mut app, 140, 30);
     assert!(
-        rows.iter().any(|row| row.contains("● Long Addon Name 1 ")),
+        rows.iter()
+            .any(|row| row.contains("│ ● Long Addon Name 1 ")),
         "{rows:#?}"
     );
     assert!(rows.iter().any(|row| row.contains("+21 more")), "{rows:#?}");
     assert!(
-        !rows.iter().any(|row| row.contains("● Long Addon Name 40")),
+        !rows
+            .iter()
+            .any(|row| row.contains("│ ● Long Addon Name 40")),
         "{rows:#?}"
     );
 }
@@ -1030,14 +1039,14 @@ fn a_check_marks_addons_you_have_and_the_dot_wins_once_selected() {
         vec![result("bagnon", "Bagnon"), result("adi", "AdiBags")],
     );
     let text = screen(&mut app);
-    assert!(text.contains("✓Bagnon"), "{text}");
+    assert!(text.contains("✓ Bagnon"), "{text}");
     assert!(!text.contains("Installed"), "{text}");
     app.ui_theme.symbols = crate::theme::Symbols::SIMPLE;
-    assert!(screen(&mut app).contains("+Bagnon"));
+    assert!(screen(&mut app).contains("+ Bagnon"));
     app.ui_theme.symbols = crate::theme::Symbols::FANCY;
     // A copy that isn't linked can be selected: then it shows the dot.
     mark(&mut app, "Bagnon");
     let text = screen(&mut app);
-    assert!(text.contains("●Bagnon"), "{text}");
-    assert!(!text.contains("✓Bagnon"), "{text}");
+    assert!(text.contains("● Bagnon"), "{text}");
+    assert!(!text.contains("✓ Bagnon"), "{text}");
 }
