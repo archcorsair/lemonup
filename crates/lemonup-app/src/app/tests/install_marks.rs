@@ -254,13 +254,32 @@ fn rows_enter_cannot_install_or_linked_known_ones_cannot_be_marked() {
     assert_eq!(marked_names(&app), ["Bagnon"]);
 }
 
+/// The preview under the results, one line per row, unwrapped.
+fn preview_text(app: &App) -> String {
+    app.search_selected_preview_lines(200)
+        .iter()
+        .map(|line| {
+            line.spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Install with Bagnon already in the addon list, linked to it on Wago.io,
 /// after a search that found it and AdiBags.
 fn install_app_with_bagnon_linked() -> App {
+    install_app_with_bagnon_linked_and(Vec::new())
+}
+
+/// `install_app_with_bagnon_linked`, with `others` in the addon list too.
+fn install_app_with_bagnon_linked_and(others: Vec<AddonRecord>) -> App {
     let mut app = install_app();
     let mut linked = AddonRecord::new("Bagnon", "Bagnon", SourceKind::Wago);
     linked.source_url = Some("https://addons.wago.io/addons/bagnon".to_string());
-    app.dashboard = DashboardState::from_addons(vec![linked]);
+    app.dashboard = DashboardState::from_addons([vec![linked], others].concat());
     app.apply(AppAction::SetDetailMode(DetailMode::Search));
     let mut bagnon = result("bagnon", "Bagnon");
     bagnon.website_url = Some("https://addons.wago.io/addons/bagnon".to_string());
@@ -271,7 +290,7 @@ fn install_app_with_bagnon_linked() -> App {
 #[test]
 fn an_addon_you_already_have_can_be_selected_and_says_it_reinstalls() {
     let mut app = install_app_with_bagnon_linked();
-    let wide = |app: &mut App| render_rows(app, 140, 30).join("\n");
+    let wide = |app: &mut App| preview_text(app);
     let on_bagnon = |app: &mut App| {
         app.search_pane.selected_result = app
             .search_pane
@@ -287,9 +306,17 @@ fn an_addon_you_already_have_can_be_selected_and_says_it_reinstalls() {
         "{text}"
     );
 
-    mark(&mut app, "Bagnon");
+    // With another addon selected, enter installs that, so the preview says
+    // what selecting it would do.
     mark(&mut app, "AdiBags");
-    assert_eq!(marked_names(&app), ["Bagnon", "AdiBags"]);
+    on_bagnon(&mut app);
+    let text = wide(&mut app);
+    assert!(
+        text.contains("You already have this one. If you select it, it reinstalls over your copy."),
+        "{text}"
+    );
+    mark(&mut app, "Bagnon");
+    assert_eq!(marked_names(&app), ["AdiBags", "Bagnon"]);
 
     // The rail says which one reinstalls.
     let rows = render_rows(&mut app, 140, 30);
@@ -306,12 +333,11 @@ fn an_addon_you_already_have_can_be_selected_and_says_it_reinstalls() {
     // So does the line on a narrow sheet.
     let text = screen(&mut app);
     assert!(
-        text.contains("Selected (2): Bagnon (reinstall), AdiBags"),
+        text.contains("Selected (2): AdiBags, Bagnon (reinstall)"),
         "{text}"
     );
 
-    // With addons selected, enter installs those, so the preview says what
-    // selecting it does.
+    // Selected, the preview says so.
     on_bagnon(&mut app);
     let text = wide(&mut app);
     assert!(
@@ -340,7 +366,7 @@ fn with_addons_selected_the_preview_of_a_copy_that_isnt_linked_doesnt_offer_ente
             .results
             .iter()
             .position(|result| result.display_name == name);
-        render_rows(app, 140, 30).join("\n")
+        preview_text(app)
     };
     for name in ["AdiBags", "Known Raid Tools"] {
         let text = preview_of(&mut app, name);
@@ -353,11 +379,138 @@ fn with_addons_selected_the_preview_of_a_copy_that_isnt_linked_doesnt_offer_ente
     for name in ["AdiBags", "Known Raid Tools"] {
         let text = preview_of(&mut app, name);
         assert!(
-            text.contains("You have a copy that isn't linked. Selected, this one replaces it."),
+            text.contains(
+                "You have a copy that isn't linked. If you select it, this one replaces it."
+            ),
             "{name}: {text}"
         );
         assert!(!text.contains("Enter replaces"), "{name}: {text}");
+        mark(&mut app, name);
+        let text = preview_of(&mut app, name);
+        assert!(
+            text.contains("You have a copy that isn't linked. Selected, this one replaces it."),
+            "{name}: {text}"
+        );
     }
+}
+
+#[test]
+fn a_long_name_on_the_selected_line_keeps_its_reinstall_label() {
+    let long = "Bagnon With A Very Long Name That Does Not Fit";
+    for simple in [false, true] {
+        let mut app = install_app();
+        if simple {
+            app.ui_theme.symbols = crate::theme::Symbols::SIMPLE;
+        }
+        let mut linked = AddonRecord::new(long, "Bagnon", SourceKind::Wago);
+        linked.source_url = Some("https://addons.wago.io/addons/bagnon".to_string());
+        app.dashboard = DashboardState::from_addons(vec![linked]);
+        app.apply(AppAction::SetDetailMode(DetailMode::Search));
+        let mut bagnon = result("bagnon", long);
+        bagnon.website_url = Some("https://addons.wago.io/addons/bagnon".to_string());
+        search(
+            &mut app,
+            "bags",
+            vec![bagnon, result("adi", "AdiBags"), result("dbm", "DBM")],
+        );
+        mark(&mut app, long);
+        mark(&mut app, "AdiBags");
+        mark(&mut app, "DBM");
+        let text = screen(&mut app);
+        let line = text
+            .lines()
+            .find(|line| line.contains("Selected (3): "))
+            .unwrap_or_else(|| panic!("{text}"));
+        assert!(line.contains(" (reinstall) +2 more"), "{line}");
+        // The rail keeps it too.
+        let rows = render_rows(&mut app, 140, 30);
+        assert!(
+            rows.iter().any(|row| row.contains(" (reinstall)")),
+            "{rows:#?}"
+        );
+    }
+}
+
+#[test]
+fn no_to_a_reinstall_in_a_run_keeps_your_copy_and_a_replaced_copy_says_installing() {
+    let mut app = install_app_with_bagnon_linked_and(vec![AddonRecord::new(
+        "AdiBags",
+        "AdiBags",
+        SourceKind::Manual,
+    )]);
+    mark(&mut app, "Bagnon");
+    mark(&mut app, "AdiBags");
+    press(&mut app, KeyCode::Enter);
+    let ask = |app: &mut App, id: &str, name: &str, tracked: bool| {
+        let request = PendingWagoInstallRequest {
+            target: started_wago_target(pump(app)),
+            source: WagoInstallSource::SearchResult,
+        };
+        assert_eq!(request.target, id);
+        apply_all(
+            app,
+            AppMessage::BackgroundTask(AppTaskEvent::WagoInstallFinished(Ok(
+                WagoInstallTaskOutcome::NeedsConfirmation {
+                    request,
+                    inspection: WagoInstallInspection {
+                        addon_id: id.to_string(),
+                        addon_name: name.to_string(),
+                        parent_folder: name.to_string(),
+                        installed_folders: vec![name.to_string()],
+                        stability: crate::wago::WagoStability::Stable,
+                        version: None,
+                        existing_folders: vec![name.to_string()],
+                        tracked_parent: tracked.then(|| name.to_string()),
+                    },
+                },
+            ))),
+        );
+        app.note_question_shown(Instant::now());
+    };
+
+    // No to the reinstall keeps your copy, and the run goes on.
+    ask(&mut app, "bagnon", "Bagnon", true);
+    press(&mut app, KeyCode::Char('n'));
+    let text = screen(&mut app);
+    assert!(
+        run_row(&text, "Bagnon").contains("Kept your copy"),
+        "{text}"
+    );
+
+    // Yes to replacing a copy that isn't linked is an install, not a reinstall.
+    ask(&mut app, "adi", "AdiBags", false);
+    let mut started = false;
+    for message in app.messages_for_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE)) {
+        for action in app.update(message) {
+            match action {
+                AppAction::StartWagoInstall { .. } => started = true,
+                action => app.apply(action),
+            }
+        }
+    }
+    assert!(started);
+    assert!(
+        app.status_line
+            .text
+            .contains("Installing AdiBags from Wago.io"),
+        "{:?}",
+        app.status_line
+    );
+    let text = screen(&mut app);
+    let adi = run_row(&text, "AdiBags");
+    assert!(
+        adi.contains("Installing") && !adi.contains("Reinstall"),
+        "{adi}"
+    );
+
+    wago_installed(&mut app, "adi", "AdiBags");
+    pump(&mut app);
+    let text = screen(&mut app);
+    assert!(text.contains("✓ Installed 1 of 2."), "{text}");
+    assert!(
+        run_row(&text, "Bagnon").contains("Kept your copy"),
+        "{text}"
+    );
 }
 
 #[test]

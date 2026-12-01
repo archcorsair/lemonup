@@ -44,6 +44,15 @@ const SELECTED_RAIL_MIN_SHEET_WIDTH: u16 = 90;
 /// over your copy.
 const REINSTALL_LABEL: &str = "(reinstall)";
 
+/// The preview line for a result you have a copy of that isn't linked:
+/// what enter does, or what selecting it does (`selecting`).
+fn not_linked_copy_line(selecting: Option<&str>) -> String {
+    match selecting {
+        None => "You have a copy that isn't linked. Enter replaces it with this one.".to_string(),
+        Some(when) => format!("You have a copy that isn't linked. {when}, this one replaces it."),
+    }
+}
+
 /// How many terminal cells `text` takes.
 fn cells(text: &str) -> usize {
     Span::raw(text).width()
@@ -325,15 +334,28 @@ impl App {
             return None;
         }
         // Addons you already have say they reinstall.
-        let names: Vec<String> = pane
+        let labels: Vec<&str> = pane
             .marks
             .items()
             .iter()
             .map(|addon| {
                 if self.marked_reinstall(addon) {
-                    format!("{} {REINSTALL_LABEL}", addon.name())
+                    REINSTALL_LABEL
                 } else {
+                    ""
+                }
+            })
+            .collect();
+        let names: Vec<String> = pane
+            .marks
+            .items()
+            .iter()
+            .zip(&labels)
+            .map(|(addon, label)| {
+                if label.is_empty() {
                     addon.name().to_string()
+                } else {
+                    format!("{} {label}", addon.name())
                 }
             })
             .collect();
@@ -359,13 +381,20 @@ impl App {
                 };
                 if cells(&next) + cells(&more(names.len() - index - 1)) > room {
                     if shown.is_empty() {
-                        // Even the first name is too long: cut it short.
+                        // Even the first name is too long: cut it short,
+                        // keeping its reinstall label.
                         let tail = more(names.len() - 1);
+                        let label = if labels[0].is_empty() {
+                            String::new()
+                        } else {
+                            format!(" {}", labels[0])
+                        };
                         shown = cut_with_ellipsis(
-                            name,
-                            room.saturating_sub(cells(&tail)),
+                            pane.marks.items()[0].name(),
+                            room.saturating_sub(cells(&tail) + cells(&label)),
                             self.ui_theme.symbols.ellipsis,
                         );
+                        shown.push_str(&label);
                         shown.push_str(&tail);
                     } else {
                         shown.push_str(&more(names.len() - index));
@@ -1330,8 +1359,10 @@ impl App {
                 .or_else(|| result.authors.first().map(String::as_str))
                 .unwrap_or("");
             // The cursor's bar, then the dot of a marked row, or a check for
-            // an addon you already have. A not linked copy can be marked,
-            // and then the dot wins; its preview says you have a copy.
+            // an addon you already have. Wago.io addons you have, linked or
+            // not, can be marked, and then the dot wins; the Selected rail or
+            // line says which ones reinstall, and the preview says you have
+            // a copy.
             let marked = pane.is_marked(&result.id);
             let installed = match pane.known_entry(result) {
                 Some(addon) => self.linked_known_addon(addon),
@@ -1501,27 +1532,36 @@ impl App {
         }
         // With addons selected, enter installs those, so the line says what
         // selecting this one does instead.
-        let selecting = !self.search_pane.marks.is_empty();
-        match (self.installed_copy(result), selecting) {
-            (Some(InstalledCopy { linked: true }), false) => lines.push(Line::from(Span::styled(
-                "You already have this one. Enter reinstalls it over your copy.",
-                muted,
-            ))),
-            (Some(InstalledCopy { linked: true }), true) => lines.push(Line::from(Span::styled(
-                "You already have this one. Selected, it reinstalls over your copy.",
-                muted,
-            ))),
-            (Some(InstalledCopy { linked: false }), false) => lines.push(Line::from(Span::styled(
-                "You have a copy that isn't linked. Enter replaces it with this one.",
-                muted,
-            ))),
-            (Some(InstalledCopy { linked: false }), true) => lines.push(Line::from(Span::styled(
-                "You have a copy that isn't linked. Selected, this one replaces it.",
-                muted,
-            ))),
-            (None, _) => {}
+        let selecting = self.selecting_says(result);
+        let text = match self.installed_copy(result) {
+            Some(InstalledCopy { linked: true }) => Some(format!(
+                "You already have this one. {}",
+                selecting.map_or_else(
+                    || "Enter reinstalls it over your copy.".to_string(),
+                    |when| format!("{when}, it reinstalls over your copy."),
+                )
+            )),
+            Some(InstalledCopy { linked: false }) => Some(not_linked_copy_line(selecting)),
+            None => None,
+        };
+        if let Some(text) = text {
+            lines.push(Line::from(Span::styled(text, muted)));
         }
         lines
+    }
+
+    /// With addons selected, enter installs those, so a preview says what
+    /// selecting `result` does: "Selected" when it is, "If you select it"
+    /// when it isn't. None when nothing is selected and enter acts on it.
+    fn selecting_says(&self, result: &WagoSearchResult) -> Option<&'static str> {
+        let pane = &self.search_pane;
+        if pane.marks.is_empty() {
+            None
+        } else if pane.is_marked(&result.id) {
+            Some("Selected")
+        } else {
+            Some("If you select it")
+        }
     }
 
     /// Whether a result is already in the addon list: linked to it on
@@ -1560,12 +1600,12 @@ impl App {
         ))];
         if !self.linked_known_addon(addon) && self.not_linked_named(&addon.name) {
             // With addons selected, enter installs those.
+            let selecting = self
+                .search_pane
+                .selected_result()
+                .and_then(|result| self.selecting_says(result));
             lines.push(Line::from(Span::styled(
-                if self.search_pane.marks.is_empty() {
-                    "You have a copy that isn't linked. Enter replaces it with this one."
-                } else {
-                    "You have a copy that isn't linked. Selected, this one replaces it."
-                },
+                not_linked_copy_line(selecting),
                 muted,
             )));
         }

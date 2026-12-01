@@ -5889,9 +5889,16 @@ impl App {
                                 self.search_pane.start_installing(&confirmation.inspection),
                             );
                         }
+                        // Only an addon already linked reinstalls; a not linked copy
+                        // is replaced by an install.
                         let status_message = if self.dashboard.detail_mode == DetailMode::Search {
                             format!(
-                                "Reinstalling {} from Wago.io",
+                                "{} {} from Wago.io",
+                                if confirmation.inspection.tracked_parent.is_some() {
+                                    "Reinstalling"
+                                } else {
+                                    "Installing"
+                                },
                                 confirmation.inspection.addon_name
                             )
                         } else {
