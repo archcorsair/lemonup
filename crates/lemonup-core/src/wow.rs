@@ -127,7 +127,8 @@ pub fn validate_addons_path(path: &Path) -> std::result::Result<(), String> {
 /// (`_retail_`, `_forever_`) must exist and hold the game itself. Setup creates
 /// the AddOns folder with [`create_missing_addons_dir`] when the user picks it.
 pub fn validate_addons_location(path: &Path) -> std::result::Result<(), String> {
-    if path.exists() {
+    // Something there that isn't a folder (a file, a broken link) is not missing.
+    if path.exists() || fs::symlink_metadata(path).is_ok() {
         return validate_addons_path(path);
     }
     let (Some(interface), Some(client_dir)) = (path.parent(), path.parent().and_then(Path::parent))
@@ -144,6 +145,13 @@ pub fn validate_addons_location(path: &Path) -> std::result::Result<(), String> 
     if !GAME_FILES.iter().any(|game| client_dir.join(game).exists()) {
         return Err("path is missing expected WoW install artifacts".to_string());
     }
+    // Never a second `Interface` or `AddOns` beside one spelled differently.
+    if spelled_as_on_disk(path) != path {
+        return Err(format!(
+            "path is spelled differently on disk: {}",
+            spelled_as_on_disk(path).display()
+        ));
+    }
     validate_install_layout(path)
 }
 
@@ -154,7 +162,14 @@ pub fn create_missing_addons_dir(path: &Path) -> std::result::Result<bool, Strin
     if path.exists() || validate_addons_location(path).is_err() {
         return Ok(false);
     }
-    fs::create_dir_all(path).map_err(|error| error.to_string())?;
+    // One level at a time, so a game folder that went away meanwhile is never made.
+    for folder in [path.parent(), Some(path)].into_iter().flatten() {
+        match fs::create_dir(folder) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && folder.is_dir() => {}
+            Err(error) => return Err(error.to_string()),
+        }
+    }
     Ok(true)
 }
 
@@ -859,6 +874,49 @@ mod tests {
         let found = search_for_wow_installs(temp.path(), || false, |_| {}).expect("search");
         assert_eq!(found, expected);
         assert_eq!(vec![spelled_as_on_disk(&addons)], expected);
+    }
+
+    #[test]
+    fn a_never_started_windows_game_version_is_found_too() {
+        let temp = tempdir().expect("tempdir");
+        let game = temp.path().join("World of Warcraft");
+        fs::create_dir_all(game.join("Data")).expect("Data");
+        fs::write(game.join(".build.info"), "build").expect(".build.info");
+        fs::create_dir_all(game.join("_retail_")).expect("_retail_");
+        fs::write(game.join("_retail_").join("Wow.exe"), "wow").expect("Wow.exe");
+        let addons = game.join("_retail_").join("Interface").join("AddOns");
+
+        assert_eq!(resolve_install_addons_paths(&game), vec![addons.clone()]);
+        assert_eq!(create_missing_addons_dir(&addons), Ok(true));
+        assert_eq!(validate_addons_path(&addons), Ok(()));
+    }
+
+    #[test]
+    fn never_creates_a_second_interface_spelled_another_way() {
+        let temp = tempdir().expect("tempdir");
+        let addons = create_never_started_client(temp.path(), "_forever_");
+        let client_dir = addons.parent().and_then(Path::parent).expect("client");
+        fs::create_dir_all(client_dir.join("interface")).expect("interface");
+        if client_dir.join("Interface").exists() {
+            // The file system ignores case: there is only one folder.
+            return;
+        }
+
+        assert!(validate_addons_location(&addons).is_err());
+        assert_eq!(create_missing_addons_dir(&addons), Ok(false));
+        assert!(!client_dir.join("Interface").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_broken_link_where_addons_goes_is_not_a_missing_folder() {
+        let temp = tempdir().expect("tempdir");
+        let addons = create_never_started_client(temp.path(), "_forever_");
+        fs::create_dir_all(addons.parent().expect("Interface")).expect("Interface");
+        std::os::unix::fs::symlink(temp.path().join("gone"), &addons).expect("link");
+
+        assert!(validate_addons_location(&addons).is_err());
+        assert_eq!(create_missing_addons_dir(&addons), Ok(false));
     }
 
     #[test]
