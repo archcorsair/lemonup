@@ -4,7 +4,9 @@
 
 use std::fmt;
 
+use lemonup_core::SourceKind;
 use reqwest::StatusCode;
+use time::OffsetDateTime;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SourceErrorKind {
@@ -35,8 +37,22 @@ pub(crate) enum SourceErrorKind {
 pub(crate) struct SourceError {
     pub(crate) kind: SourceErrorKind,
     pub(crate) detail: String,
-    /// The folders in the way, for `FoldersInTheWay` and `FoldersOfLinkedAddon`.
-    pub(crate) clash: Option<FolderClash>,
+    /// The folders in the way, for `FoldersInTheWay` and `FoldersOfLinkedAddon`. Boxed to keep
+    /// the error small.
+    pub(crate) clash: Option<Box<FolderClash>>,
+    /// For `SlowDown`: when the source said LemonUp may ask again, if it named a time.
+    pub(crate) retry_at: Option<OffsetDateTime>,
+    /// For `SlowDown`: LemonUp didn't ask, because the source asked it to slow down before.
+    pub(crate) skipped: bool,
+}
+
+/// A source that asked LemonUp to slow down, as the result of one addon tells it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RateLimit {
+    /// When the source said LemonUp may ask again, if it named a time.
+    pub(crate) retry_at: Option<OffsetDateTime>,
+    /// LemonUp didn't ask for this addon: the source had asked it to slow down before.
+    pub(crate) skipped: bool,
 }
 
 /// The package folders that are already in the AddOns folder or claimed by
@@ -75,6 +91,36 @@ impl SourceError {
             kind,
             detail: detail.into(),
             clash: None,
+            retry_at: None,
+            skipped: false,
+        }
+    }
+
+    /// The source asked LemonUp to slow down, until `retry_at` when it named a time.
+    /// A time further off than a pause is ever kept says the longest pause instead.
+    pub(crate) fn slow_down(detail: impl Into<String>, retry_at: Option<OffsetDateTime>) -> Self {
+        let longest = OffsetDateTime::now_utc() + lemonup_core::source_pauses::LONGEST_PAUSE;
+        Self {
+            retry_at: retry_at.map(|at| at.min(longest)),
+            ..Self::new(SourceErrorKind::SlowDown, detail)
+        }
+    }
+
+    /// LemonUp didn't ask `source`, because it asked LemonUp to slow down, until `retry_at`
+    /// when it named a time.
+    pub(crate) fn paused(source: SourceKind, retry_at: Option<OffsetDateTime>) -> Self {
+        let name = crate::output::source_label(source);
+        let detail = crate::source_pause::rate_limit_note(
+            name,
+            RateLimit {
+                retry_at,
+                skipped: true,
+            },
+            OffsetDateTime::now_utc(),
+        );
+        Self {
+            skipped: true,
+            ..Self::slow_down(detail, retry_at)
         }
     }
 
@@ -85,10 +131,17 @@ impl SourceError {
         clash: FolderClash,
     ) -> Self {
         Self {
-            kind,
-            detail: detail.into(),
-            clash: Some(clash),
+            clash: Some(Box::new(clash)),
+            ..Self::new(kind, detail)
         }
+    }
+
+    /// What a result says about the source asking LemonUp to slow down, for `SlowDown`.
+    pub(crate) fn rate_limit(&self) -> Option<RateLimit> {
+        (self.kind == SourceErrorKind::SlowDown).then_some(RateLimit {
+            retry_at: self.retry_at,
+            skipped: self.skipped,
+        })
     }
 
     /// The kind an HTTP status means, for sources that send a key (Wago.io):
@@ -167,6 +220,18 @@ impl From<SourceError> for String {
 mod tests {
     use super::{SourceError, SourceErrorKind};
     use reqwest::StatusCode;
+
+    #[test]
+    fn a_slow_down_never_names_a_time_further_off_than_a_pause_is_kept() {
+        let now = time::OffsetDateTime::now_utc();
+        let longest = lemonup_core::source_pauses::LONGEST_PAUSE;
+        let far = SourceError::slow_down("x", Some(now + time::Duration::days(2)));
+        let at = far.retry_at.expect("a time");
+        assert!(at <= time::OffsetDateTime::now_utc() + longest, "{at}");
+        assert!(at > now + longest - time::Duration::minutes(1), "{at}");
+        let soon = now + time::Duration::minutes(5);
+        assert_eq!(SourceError::slow_down("x", Some(soon)).retry_at, Some(soon));
+    }
 
     #[test]
     fn statuses_map_to_kinds() {

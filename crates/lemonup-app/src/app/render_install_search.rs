@@ -127,6 +127,27 @@ pub(crate) fn source_error_advice(
     }
 }
 
+/// What `provider` asking LemonUp to slow down means while its pause still holds at `now`:
+/// `GitHub is rate limited until 14:32 (23 min).`, with how to raise GitHub's limit when no
+/// token was sent. `None` for any other failure, or once the time has passed.
+pub(crate) fn rate_limited_advice(
+    kind: SourceErrorKind,
+    provider: &str,
+    retry_at: Option<OffsetDateTime>,
+    github_token: Option<GithubTokenSource>,
+    now: OffsetDateTime,
+) -> Option<String> {
+    let until = retry_at.filter(|until| kind == SourceErrorKind::SlowDown && *until > now)?;
+    let mut advice = format!(
+        "{provider} is rate limited {}.",
+        crate::source_pause::until_text(until, now)
+    );
+    if provider == "GitHub" && github_token.is_none() {
+        advice.push_str(" Add a GitHub token in Settings to raise the limit.");
+    }
+    Some(advice)
+}
+
 /// `source_error_advice`, naming the folder and the linked addon it belongs
 /// to when an install was refused for that.
 pub(crate) fn install_error_advice(
@@ -578,6 +599,7 @@ impl App {
                 detail,
                 clash,
                 github_token,
+                retry_at,
                 ..
             } => {
                 let headline = match addon_name {
@@ -600,7 +622,19 @@ impl App {
                     Line::from(""),
                     Line::from(format!(
                         "  {}",
-                        install_error_advice(*kind, provider, clash.as_ref(), *github_token)
+                        rate_limited_advice(
+                            *kind,
+                            provider,
+                            *retry_at,
+                            *github_token,
+                            OffsetDateTime::now_utc()
+                        )
+                        .unwrap_or_else(|| install_error_advice(
+                            *kind,
+                            provider,
+                            clash.as_ref(),
+                            *github_token
+                        ))
                     )),
                     Line::from(""),
                     keys,

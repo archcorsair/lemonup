@@ -621,6 +621,68 @@ pub(crate) fn source_key(source: SourceKind) -> &'static str {
     }
 }
 
+/// What an addon's row says when its source asked LemonUp to slow down: skipped or not, and
+/// until when, as of `now`. With `raise_hint`, for GitHub, how to raise the limit follows.
+pub(crate) fn rate_limit_note(
+    source: Option<SourceKind>,
+    skipped: bool,
+    retry_at: Option<time::OffsetDateTime>,
+    raise_hint: bool,
+    now: time::OffsetDateTime,
+) -> String {
+    let name = source.map_or("The source", source_label);
+    let mut note = crate::source_pause::rate_limit_note(
+        name,
+        crate::source_error::RateLimit { retry_at, skipped },
+        now,
+    );
+    if raise_hint && source == Some(SourceKind::GitHub) {
+        note.push(' ');
+        note.push_str(GITHUB_TOKEN_HINT);
+    }
+    note
+}
+
+/// How to raise GitHub's limit, on the command line.
+pub(crate) const GITHUB_TOKEN_HINT: &str =
+    "Add a GitHub token in Settings or set GITHUB_TOKEN to raise the limit.";
+
+/// The warning a run ends with for each source that asked LemonUp to slow down:
+/// `GitHub is rate limited until 14:32 (23 min). Skipped 5 addons. Add a GitHub token in
+/// Settings or set GITHUB_TOKEN to raise the limit.`
+pub(crate) fn rate_limit_warnings(
+    limits: impl IntoIterator<Item = (SourceKind, crate::source_error::RateLimit)>,
+    github_token: Option<crate::github::GithubTokenSource>,
+    now: time::OffsetDateTime,
+) -> Vec<String> {
+    crate::source_pause::rate_limited_sources(limits)
+        .into_iter()
+        .map(|limited| {
+            let name = source_label(limited.source);
+            let mut text = match limited.retry_at {
+                Some(until) if until > now => format!(
+                    "{name} is rate limited {}.",
+                    crate::source_pause::until_text(until, now)
+                ),
+                _ => format!("{name} asked LemonUp to slow down."),
+            };
+            match limited.skipped {
+                0 => {}
+                1 => text.push_str(" Skipped 1 addon."),
+                count => text.push_str(&format!(" Skipped {count} addons.")),
+            }
+            if limited.retry_at.is_none_or(|until| until <= now) {
+                text.push_str(" Try again in a few minutes.");
+            }
+            if limited.source == SourceKind::GitHub && github_token.is_none() {
+                text.push(' ');
+                text.push_str(GITHUB_TOKEN_HINT);
+            }
+            text
+        })
+        .collect()
+}
+
 /// The kind of a source failure in JSON and in `key=value` lines.
 pub(crate) fn error_kind_key(kind: SourceErrorKind) -> &'static str {
     match kind {

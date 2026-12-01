@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 use lemonup_core::{AddonRecord, SourceKind};
 use serde::{Serialize, Serializer};
+use time::OffsetDateTime;
 
 use super::{
     Entry, Paint, Report, Tone, context_line, count_headings, display_version, rows_by_folder,
@@ -120,6 +121,11 @@ struct UpdateRow {
     /// Those of `replaces` that hold a `.git` entry. The readable note marks them.
     #[serde(skip)]
     dev_copies: Vec<String>,
+    /// The source had asked LemonUp to slow down, so it wasn't asked about this addon.
+    skipped: bool,
+    /// When a source that asked LemonUp to slow down said it may be asked again.
+    #[serde(with = "time::serde::rfc3339::option")]
+    retry_at: Option<OffsetDateTime>,
 }
 
 fn serialize_status<S: Serializer>(
@@ -167,6 +173,8 @@ impl UpdateReport {
                     message: result.message.clone(),
                     replaces: result.not_linked.clone(),
                     dev_copies: result.dev_copies.clone(),
+                    skipped: result.rate_limit.is_some_and(|limit| limit.skipped),
+                    retry_at: result.rate_limit.and_then(|limit| limit.retry_at),
                 }
             })
             .collect::<Vec<_>>();
@@ -364,7 +372,22 @@ impl Report for UpdateReport {
             "Failed",
             shown(LiveUpdateStatus::Error)
                 .iter()
-                .map(|row| entry(row, previous(row), row.message.iter().cloned().collect()))
+                .map(|row| {
+                    // A source that asked LemonUp to slow down says until when, in plain words.
+                    let note = if row.skipped || row.retry_at.is_some() {
+                        Some(super::rate_limit_note(
+                            Some(row.source),
+                            row.skipped,
+                            row.retry_at,
+                            // The warning about the source says how to raise the limit.
+                            false,
+                            OffsetDateTime::now_utc(),
+                        ))
+                    } else {
+                        row.message.clone()
+                    };
+                    entry(row, previous(row), note.into_iter().collect())
+                })
                 .collect(),
         );
         let quiet = [
@@ -424,6 +447,7 @@ mod tests {
         versions: (Option<&str>, Option<&str>),
     ) -> LiveUpdateResult {
         LiveUpdateResult {
+            rate_limit: None,
             addon_name: folder.to_string(),
             source,
             status,
@@ -810,6 +834,36 @@ mod tests {
     }
 
     #[test]
+    fn a_skipped_update_says_until_when_its_source_is_limited() {
+        let (summary, mut results, addons) = mixed();
+        let retry_at = time::OffsetDateTime::now_utc() + time::Duration::minutes(23);
+        for result in &mut results {
+            if result.addon_name == "Bagnon" {
+                result.rate_limit = Some(crate::source_error::RateLimit {
+                    retry_at: Some(retry_at),
+                    skipped: true,
+                });
+            }
+        }
+        let report =
+            UpdateReport::new(None, ALL, BackupLine::Disabled, &summary, &results, &addons);
+        let lines = report.human(Paint::PLAIN.with_width(200));
+        let at = lines
+            .iter()
+            .position(|line| line == "Failed (1)")
+            .expect("failed");
+        let note = lines[at + 2].trim();
+        assert!(
+            note.starts_with("Skipped: WoWInterface is rate limited ") && note.ends_with(" min)."),
+            "{note}"
+        );
+        // The warning about the source raises the limit, not each row.
+        assert!(!note.contains("GitHub token"), "{note}");
+        let json = serde_json::to_string(&report).expect("json");
+        assert!(json.contains(r#""skipped":true,"retry_at":""#), "{json}");
+    }
+
+    #[test]
     fn a_held_note_says_folder_for_one_folder() {
         let (summary, mut results, addons) = mixed();
         for result in &mut results {
@@ -986,14 +1040,14 @@ mod tests {
                 r#""backup":{"status":"created","path":"/data/backups/retail/WTF-2026-11-22-2140.zip"},"#,
                 r#""summary":{"tracked_addons":8,"updated":2,"up_to_date":1,"remote_older":1,"held":1,"skipped_manual":1,"skipped_no_api_key":1,"errors":1},"#,
                 r#""addons":["#,
-                r#"{"name":"Bagnon","folder":"Bagnon","source":"wowinterface","status":"error","previous_version":"11.0.1","remote_version":null,"message":"WoWInterface didn't answer","replaces":[]},"#,
-                r#"{"name":"Deadly Boss Mods","folder":"DBM-Core","source":"wago","status":"updated","previous_version":"12.0.8","remote_version":"12.0.10","message":"WoWInterface may not support WoW Forever","replaces":[]},"#,
-                r#"{"name":"Details","folder":"Details","source":"github","status":"updated","previous_version":"v1.2","remote_version":"v1.3","message":null,"replaces":[]},"#,
-                r#"{"name":"ElvUI","folder":"ElvUI","source":"tukui","status":"held","previous_version":"14.04","remote_version":"14.05","message":"would replace Not linked folders: ElvUI_Options, ElvUI_Libraries","replaces":["ElvUI_Options","ElvUI_Libraries"]},"#,
-                r#"{"name":"HandyNotes","folder":"HandyNotes","source":"manual","status":"skipped_manual","previous_version":"1.0","remote_version":null,"message":null,"replaces":[]},"#,
-                r#"{"name":"Pawn","folder":"Pawn","source":"wowinterface","status":"remote_older","previous_version":"2.11.4","remote_version":"2.11.2","message":"remote version is older","replaces":[]},"#,
-                r#"{"name":"Questie","folder":"Questie","source":"github","status":"up_to_date","previous_version":"10.1","remote_version":"10.1","message":null,"replaces":[]},"#,
-                r#"{"name":"WeakAuras","folder":"WeakAuras","source":"wago","status":"skipped_no_api_key","previous_version":"5.0","remote_version":null,"message":null,"replaces":[]}"#,
+                r#"{"name":"Bagnon","folder":"Bagnon","source":"wowinterface","status":"error","previous_version":"11.0.1","remote_version":null,"message":"WoWInterface didn't answer","replaces":[],"skipped":false,"retry_at":null},"#,
+                r#"{"name":"Deadly Boss Mods","folder":"DBM-Core","source":"wago","status":"updated","previous_version":"12.0.8","remote_version":"12.0.10","message":"WoWInterface may not support WoW Forever","replaces":[],"skipped":false,"retry_at":null},"#,
+                r#"{"name":"Details","folder":"Details","source":"github","status":"updated","previous_version":"v1.2","remote_version":"v1.3","message":null,"replaces":[],"skipped":false,"retry_at":null},"#,
+                r#"{"name":"ElvUI","folder":"ElvUI","source":"tukui","status":"held","previous_version":"14.04","remote_version":"14.05","message":"would replace Not linked folders: ElvUI_Options, ElvUI_Libraries","replaces":["ElvUI_Options","ElvUI_Libraries"],"skipped":false,"retry_at":null},"#,
+                r#"{"name":"HandyNotes","folder":"HandyNotes","source":"manual","status":"skipped_manual","previous_version":"1.0","remote_version":null,"message":null,"replaces":[],"skipped":false,"retry_at":null},"#,
+                r#"{"name":"Pawn","folder":"Pawn","source":"wowinterface","status":"remote_older","previous_version":"2.11.4","remote_version":"2.11.2","message":"remote version is older","replaces":[],"skipped":false,"retry_at":null},"#,
+                r#"{"name":"Questie","folder":"Questie","source":"github","status":"up_to_date","previous_version":"10.1","remote_version":"10.1","message":null,"replaces":[],"skipped":false,"retry_at":null},"#,
+                r#"{"name":"WeakAuras","folder":"WeakAuras","source":"wago","status":"skipped_no_api_key","previous_version":"5.0","remote_version":null,"message":null,"replaces":[],"skipped":false,"retry_at":null}"#,
                 r#"],"warnings":[]}"#,
                 "\n"
             )

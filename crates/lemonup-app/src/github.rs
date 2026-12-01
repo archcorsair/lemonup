@@ -313,12 +313,9 @@ pub(crate) async fn prepare_github_update(
     flavor: GameFlavor,
     force: bool,
     dry_run: bool,
-) -> Result<PreparedUpdate, String> {
+) -> Result<PreparedUpdate, crate::source_error::SourceError> {
     if tracked.source != SourceKind::GitHub {
-        return Err(format!(
-            "addon '{}' is not linked to GitHub",
-            tracked.folder
-        ));
+        return Err(format!("addon '{}' is not linked to GitHub", tracked.folder).into());
     }
 
     let repo = resolve_tracked_github_repo(&tracked)?;
@@ -459,17 +456,21 @@ fn with_saved_github_token<R>(use_it: impl FnOnce(&std::sync::RwLock<Option<Stri
     SAVED_GITHUB_TOKEN.with(use_it)
 }
 
-/// Makes `token` the one saved in Settings for the GitHub clients built from now on.
-pub(crate) fn use_saved_github_token(token: Option<&str>) {
+/// Makes `token` the one saved in Settings for the GitHub clients built from now on. Returns
+/// whether that is another token than before.
+pub(crate) fn use_saved_github_token(token: Option<&str>) -> bool {
     let token = token
         .map(str::trim)
         .filter(|token| !token.is_empty())
         .map(str::to_string);
     with_saved_github_token(|saved| {
-        *saved
+        let mut saved = saved
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = token;
-    });
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let changed = *saved != token;
+        *saved = token;
+        changed
+    })
 }
 
 fn saved_github_token() -> Option<String> {
@@ -552,14 +553,12 @@ fn classify_rate_limit(
 
     let remaining_zero =
         header_str("x-ratelimit-remaining").is_some_and(|value| value.trim() == "0");
-    let retry_after = header_i64("retry-after");
-    let throttled = retry_after.is_some();
+    let throttled = header_i64("retry-after").is_some();
     if !(remaining_zero || throttled) {
         return None;
     }
 
-    let reset_unix = header_i64("x-ratelimit-reset")
-        .or_else(|| retry_after.map(|seconds| now_unix.saturating_add(seconds.max(0))));
+    let reset_unix = rate_limit_reset_unix(headers, now_unix);
     let reset_note = reset_unix
         .map(|reset| format!(" and {}", describe_reset(reset, now_unix)))
         .unwrap_or_default();
@@ -573,6 +572,19 @@ fn classify_rate_limit(
         "GitHub API rate limit reached (HTTP {}){reset_note}{hint}",
         status.as_u16()
     ))
+}
+
+/// When a rate limit GitHub sent ends, as a Unix time: `retry-after` seconds from `now_unix`
+/// (a secondary limit, however much of the hourly quota is left), else `x-ratelimit-reset`
+/// when the hourly quota is used up.
+fn rate_limit_reset_unix(headers: &HeaderMap, now_unix: i64) -> Option<i64> {
+    let header_str = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
+    let header_i64 =
+        |name: &str| header_str(name).and_then(|value| value.trim().parse::<i64>().ok());
+    let used_up = header_str("x-ratelimit-remaining").is_some_and(|value| value.trim() == "0");
+    header_i64("retry-after")
+        .map(|seconds| now_unix.saturating_add(seconds.max(0)))
+        .or_else(|| header_i64("x-ratelimit-reset").filter(|_| used_up))
 }
 
 fn describe_reset(reset_unix: i64, now_unix: i64) -> String {
@@ -615,13 +627,18 @@ pub(crate) fn ensure_github_success(response: Response) -> Result<Response, Sour
     if let Some(message) = classify_rejected_token(response.status(), sent) {
         return Err(SourceError::new(SourceErrorKind::KeyRejected, message));
     }
+    let now_unix = unix_now();
     if let Some(message) = classify_rate_limit(
         response.status(),
         response.headers(),
-        unix_now(),
+        now_unix,
         sent.is_some(),
     ) {
-        return Err(SourceError::new(SourceErrorKind::SlowDown, message));
+        let retry_at = rate_limit_reset_unix(response.headers(), now_unix)
+            .and_then(|reset| OffsetDateTime::from_unix_timestamp(reset).ok());
+        let error = SourceError::slow_down(message, retry_at);
+        crate::source_pause::note(SourceKind::GitHub, &error);
+        return Err(error);
     }
     response.error_for_status().map_err(|error| {
         let mut error = SourceError::from_reqwest(error);
@@ -707,6 +724,7 @@ async fn fetch_github_release_package(
     repo: &GithubRepoRef,
     flavor: GameFlavor,
 ) -> Result<Option<GithubPackage>, SourceError> {
+    crate::source_pause::guard(SourceKind::GitHub)?;
     let url = format!(
         "{API_BASE}/repos/{}/{}/releases/latest",
         repo.owner, repo.repo
@@ -770,6 +788,7 @@ async fn download_github_asset_bytes(
     client: &Client,
     asset: &ReleaseAsset,
 ) -> Result<Vec<u8>, SourceError> {
+    crate::source_pause::guard(SourceKind::GitHub)?;
     let response = client
         .get(&asset.download_url)
         .header(reqwest::header::ACCEPT, "application/octet-stream")
@@ -789,6 +808,7 @@ async fn fetch_github_repo_metadata(
     client: &Client,
     repo: &GithubRepoRef,
 ) -> Result<GithubRepoMetadata, SourceError> {
+    crate::source_pause::guard(SourceKind::GitHub)?;
     let url = format!("{API_BASE}/repos/{}/{}", repo.owner, repo.repo);
     let response = client
         .get(url)
@@ -824,6 +844,7 @@ async fn fetch_github_head_commit(
     client: &Client,
     metadata: &GithubRepoMetadata,
 ) -> Result<String, SourceError> {
+    crate::source_pause::guard(SourceKind::GitHub)?;
     let url = format!(
         "{API_BASE}/repos/{}/{}/commits/{}",
         metadata.owner, metadata.repo, metadata.default_branch
@@ -863,6 +884,7 @@ async fn download_github_package_bytes(
         }
         GithubPackage::Source { head_sha } => head_sha,
     };
+    crate::source_pause::guard(SourceKind::GitHub)?;
     let url = format!(
         "{API_BASE}/repos/{}/{}/zipball/{head_sha}",
         resolved.metadata.owner, resolved.metadata.repo
@@ -1716,6 +1738,45 @@ mod tests {
         assert!(!test_server::has_header(&requests[1], "authorization"));
     }
 
+    /// GitHub's rate limit pauses every GitHub request until it resets, and the next one is
+    /// never sent.
+    #[tokio::test]
+    async fn a_rate_limit_pauses_github_until_it_resets() {
+        use crate::http::test_server;
+        let dir = tempdir().expect("tempdir");
+        crate::source_pause::use_file(dir.path().join("source-pauses.json"));
+        let reset = time::OffsetDateTime::now_utc().unix_timestamp() + 600;
+        let server = test_server::serve(vec![test_server::response(
+            "403 Forbidden",
+            &[
+                "x-ratelimit-remaining: 0",
+                &format!("x-ratelimit-reset: {reset}"),
+            ],
+            b"{\"message\": \"API rate limit exceeded\"}",
+        )]);
+        let client = build_github_client_with_token(None).expect("client");
+        let asset = lemonup_core::github_release::ReleaseAsset {
+            name: "Addon.zip".to_string(),
+            download_url: server.url("/owner/addon/releases/assets/1"),
+        };
+
+        let error = super::download_github_asset_bytes(&client, &asset)
+            .await
+            .expect_err("rate limited");
+        assert_eq!(error.kind, crate::source_error::SourceErrorKind::SlowDown);
+        assert!(!error.skipped);
+        assert_eq!(
+            error.retry_at.map(time::OffsetDateTime::unix_timestamp),
+            Some(reset)
+        );
+
+        let skipped = super::download_github_asset_bytes(&client, &asset)
+            .await
+            .expect_err("paused");
+        assert!(skipped.skipped);
+        assert_eq!(server.requests().len(), 1);
+    }
+
     fn env_lookup(pairs: &[(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> {
         let pairs = pairs.to_vec();
         move |name| {
@@ -1999,6 +2060,32 @@ mod tests {
         .expect("rate limit error");
         assert!(message.contains("resets in 2 minutes"), "{message}");
         assert!(message.contains(HINT), "{message}");
+    }
+
+    #[test]
+    fn a_secondary_limit_ends_after_its_retry_after_not_at_the_hourly_reset() {
+        // Quota left, but GitHub asks for a short pause: the hourly reset doesn't apply.
+        let secondary = headers(&[
+            ("retry-after", "60"),
+            ("x-ratelimit-remaining", "4000"),
+            ("x-ratelimit-reset", "1700003000"),
+        ]);
+        assert_eq!(
+            super::rate_limit_reset_unix(&secondary, 1_700_000_000),
+            Some(1_700_000_060)
+        );
+        let message = classify_rate_limit(StatusCode::FORBIDDEN, &secondary, 1_700_000_000, true)
+            .expect("rate limit error");
+        assert!(message.contains("resets in 1 minute "), "{message}");
+        // The hourly reset only counts once the quota is used up.
+        let used_up = headers(&[
+            ("x-ratelimit-remaining", "0"),
+            ("x-ratelimit-reset", "1700003000"),
+        ]);
+        assert_eq!(
+            super::rate_limit_reset_unix(&used_up, 1_700_000_000),
+            Some(1_700_003_000)
+        );
     }
 
     #[test]
