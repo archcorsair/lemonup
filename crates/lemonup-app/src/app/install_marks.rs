@@ -342,7 +342,8 @@ impl App {
         };
         if batch.is_over() {
             let summary = batch.summary();
-            let all = summary.installed.len() == summary.total;
+            // Addons you chose to keep your copy of count as done.
+            let all = summary.failed.is_empty() && summary.not_tried.is_empty();
             let text = format!(
                 "Installed {} of {} addon{}",
                 summary.installed.len(),

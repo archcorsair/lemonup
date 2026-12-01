@@ -589,8 +589,9 @@ impl App {
                     )));
                 }
                 lines.push(Line::from(""));
+                let enter = self.finished_enter_label();
                 let mut keys = self.body_keys_line(&[
-                    ("enter", "install another", true),
+                    ("enter", enter.as_str(), true),
                     ("esc", "back to my addons", false),
                 ]);
                 keys.spans.insert(0, Span::raw("  "));
@@ -741,8 +742,9 @@ impl App {
             lines.extend(wrap_lines_hanging(&[reload], width, 2));
             lines.push(Line::from(""));
         }
+        let enter = self.finished_enter_label();
         let mut keys = self.body_keys_line(&[
-            ("enter", self.batch_done_enter_label(), true),
+            ("enter", enter.as_str(), true),
             ("esc", "back to my addons", false),
         ]);
         keys.spans.insert(0, Span::raw("  "));
@@ -750,18 +752,20 @@ impl App {
         lines
     }
 
-    /// What enter does once a run is over: the addons still marked are the
-    /// ones that failed or were never tried.
-    pub(super) fn batch_done_enter_label(&self) -> &'static str {
-        let SearchInstallState::BatchDone(summary) = &self.search_pane.install_state else {
-            return "install another";
-        };
-        if self.search_pane.marks.is_empty() {
-            "install another"
-        } else if summary.failed.is_empty() {
-            "install the rest"
-        } else {
-            "try again"
+    /// What enter does once an install or a run is over: with addons still
+    /// selected, it installs them. After a run those are the ones that failed
+    /// or were never tried.
+    pub(super) fn finished_enter_label(&self) -> String {
+        let marked = self.search_pane.marks.len();
+        if marked == 0 {
+            return "install another".to_string();
+        }
+        match &self.search_pane.install_state {
+            SearchInstallState::BatchDone(summary) if summary.failed.is_empty() => {
+                "install the rest".to_string()
+            }
+            SearchInstallState::BatchDone(_) => "try again".to_string(),
+            _ => format!("install the {marked} selected"),
         }
     }
 

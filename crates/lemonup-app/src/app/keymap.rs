@@ -1465,14 +1465,14 @@ impl App {
         match &pane.install_state {
             SearchInstallState::BatchDone(_) if empty => {
                 return vec![
-                    KeyHint::key(Id::Install, "enter", self.batch_done_enter_label(), ENTER).main(),
+                    KeyHint::key(Id::Install, "enter", self.finished_enter_label(), ENTER).main(),
                     close("back to my addons"),
                     self.help_hint(),
                 ];
             }
             SearchInstallState::Success { .. } if empty => {
                 return vec![
-                    KeyHint::key(Id::Install, "enter", "install another", ENTER).main(),
+                    KeyHint::key(Id::Install, "enter", self.finished_enter_label(), ENTER).main(),
                     close("back to my addons"),
                     self.help_hint(),
                 ];
@@ -1491,7 +1491,9 @@ impl App {
             _ => {}
         }
         let mut hints = Vec::new();
-        if marked > 0 {
+        // With text in the box enter acts on the text, so the count shows only
+        // while the box is empty.
+        if marked > 0 && empty {
             hints.push(KeyHint::text(format!("{marked} selected:")));
         } else if empty {
             hints.push(KeyHint::text("type or paste"));

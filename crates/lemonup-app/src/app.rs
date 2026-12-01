@@ -2691,6 +2691,15 @@ impl Default for SearchPaneState {
     }
 }
 
+/// What `with_curseforge_note` added after `base` in `status`, if anything.
+fn curseforge_note_in(status: &str, base: &str) -> Option<String> {
+    status
+        .strip_prefix(base)
+        .map(|rest| rest.trim_start_matches('.').trim())
+        .filter(|rest| !rest.is_empty())
+        .map(str::to_string)
+}
+
 /// The row id of a known addon. Names are unique on the list.
 fn known_row_id(addon: &KnownAddon) -> String {
     format!("{KNOWN_ROW_ID_PREFIX}{}", addon.name)
@@ -4748,7 +4757,6 @@ impl App {
                 KeyCode::Char(' ') if self.cursor_result_markable() => {
                     vec![AppMessage::SearchToggleMark]
                 }
-                KeyCode::Char(' ') => vec![],
                 KeyCode::Esc if marked => vec![AppMessage::SearchClearMarks],
                 KeyCode::Esc => vec![AppMessage::DashboardCloseOverlay],
                 KeyCode::Char('?') => vec![AppMessage::DashboardOpenHelp],
@@ -4764,7 +4772,10 @@ impl App {
         }
 
         // After a run the summary says esc goes back to the list.
-        let run_over = matches!(pane.install_state, SearchInstallState::BatchDone(_));
+        let run_over = matches!(
+            pane.install_state,
+            SearchInstallState::BatchDone(_) | SearchInstallState::Success { .. }
+        );
         Some(match key.code {
             // With the box empty, enter installs the marked addons.
             KeyCode::Enter if marked && pane.query.is_empty() => {
@@ -6681,12 +6692,16 @@ impl App {
                 AppTaskEvent::WagoInstallFinished(Ok(WagoInstallTaskOutcome::Installed(
                     outcome,
                 ))) => {
+                    let installed = format!("{} is installed", outcome.summary.addon_name);
                     let (status, follow_up) = self.with_curseforge_note(
-                        format!("{} is installed", outcome.summary.addon_name),
+                        installed.clone(),
                         outcome.summary.installed_folders.iter().map(String::as_str),
                     );
                     let pane = if self.search_pane.batch_item_running() {
-                        self.search_pane.batch_installed(None)
+                        // The next addon's status replaces this one: the summary keeps
+                        // the CurseForge note.
+                        self.search_pane
+                            .batch_installed(curseforge_note_in(&status, &installed))
                     } else {
                         self.search_pane.finish_install(&outcome.summary)
                     };
@@ -6789,19 +6804,23 @@ impl App {
                         .into_iter()
                         .flatten()
                         .chain([outcome.parent_folder.as_str()]);
-                    let (mut status, follow_up) = self.with_curseforge_note(
-                        format!(
-                            "{} is installed from {}",
-                            outcome.addon_name,
-                            request.provider.label()
-                        ),
-                        folders,
+                    let installed = format!(
+                        "{} is installed from {}",
+                        outcome.addon_name,
+                        request.provider.label()
                     );
+                    let (mut status, follow_up) =
+                        self.with_curseforge_note(installed.clone(), folders);
+                    let note = curseforge_note_in(&status, &installed);
                     if let Some(warning) = &outcome.warning {
                         status.push_str(&format!(" | {warning}"));
                     }
                     let pane = if self.search_pane.batch_item_running() {
-                        self.search_pane.batch_installed(outcome.warning.clone())
+                        let warning = match (outcome.warning.clone(), note) {
+                            (Some(warning), Some(note)) => Some(format!("{warning} {note}")),
+                            (warning, note) => warning.or(note),
+                        };
+                        self.search_pane.batch_installed(warning)
                     } else {
                         self.search_pane.finish_direct_install(&request, &outcome)
                     };

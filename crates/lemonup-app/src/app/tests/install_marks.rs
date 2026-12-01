@@ -420,3 +420,144 @@ fn a_run_where_all_install_says_so_in_green_words() {
     assert!(text.contains("It's in your addon list now."), "{text}");
     assert!(app.search_pane.marks.is_empty());
 }
+
+fn summary(id: &str, name: &str) -> WagoInstallSummary {
+    WagoInstallSummary {
+        addon_id: id.to_string(),
+        addon_name: name.to_string(),
+        parent_folder: name.to_string(),
+        installed_folders: vec![name.to_string()],
+        stability: crate::wago::WagoStability::Stable,
+        version: Some("1.0.0".to_string()),
+        dry_run: false,
+    }
+}
+
+#[test]
+fn a_known_addons_folders_in_the_way_still_ask_and_name_them() {
+    let mut app = install_app();
+    search(&mut app, "known", vec![result("bagnon", "Bagnon")]);
+    mark(&mut app, "Known Raid Tools");
+    mark(&mut app, "Bagnon");
+    press(&mut app, KeyCode::Enter);
+    let Some(AppAction::StartDirectInstall { request, .. }) = pump(&mut app) else {
+        panic!("expected a GitHub install");
+    };
+    let clash = FolderClash {
+        replaceable: vec!["KnownRaidTools".to_string()],
+        ..FolderClash::default()
+    };
+    let mut error = SourceError::new(SourceErrorKind::FoldersInTheWay, "in the way");
+    error.clash = Some(clash);
+    apply_all(
+        &mut app,
+        AppMessage::BackgroundTask(AppTaskEvent::DirectInstallFinished {
+            request: request.clone(),
+            result: Err(error),
+        }),
+    );
+    // The question waits: nothing else starts.
+    let (_, _, folders, _) = app.search_pane.pending_direct_replace().expect("question");
+    assert_eq!(folders, ["KnownRaidTools"]);
+    assert_eq!(pump(&mut app), None);
+    app.note_question_shown(Instant::now());
+
+    // Yes replaces exactly the folders the question named.
+    let yes = app.messages_for_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+    assert_eq!(yes, vec![AppMessage::SearchConfirmReplace]);
+    let actions = app.update(AppMessage::SearchConfirmReplace);
+    assert!(actions.iter().any(|action| matches!(
+        action,
+        AppAction::StartDirectInstall { replace_folders, .. }
+            if replace_folders == &["KnownRaidTools".to_string()]
+    )));
+
+    // No skips it, and Bagnon still installs.
+    press(&mut app, KeyCode::Char('n'));
+    assert_eq!(started_wago_target(pump(&mut app)), "bagnon");
+    wago_installed(&mut app, "bagnon", "Bagnon");
+    pump(&mut app);
+    assert!(screen(&mut app).contains("Kept your copy: Known Raid Tools"));
+}
+
+#[test]
+fn an_install_the_list_was_not_read_after_stops_the_run() {
+    let mut app = install_app();
+    search(
+        &mut app,
+        "bags",
+        vec![result("bagnon", "Bagnon"), result("adi", "AdiBags")],
+    );
+    mark(&mut app, "Bagnon");
+    mark(&mut app, "AdiBags");
+    press(&mut app, KeyCode::Enter);
+    pump(&mut app);
+    apply_all(
+        &mut app,
+        AppMessage::BackgroundTask(AppTaskEvent::WagoInstallFinished(Ok(
+            WagoInstallTaskOutcome::InstalledNotRefreshed {
+                summary: summary("bagnon", "Bagnon"),
+                reason: "database is locked".to_string(),
+            },
+        ))),
+    );
+    assert_eq!(pump(&mut app), None);
+    let text = screen(&mut app);
+    assert!(text.contains("! Installed 1 of 2."), "{text}");
+    assert!(text.contains("Not tried: AdiBags"), "{text}");
+    assert!(text.contains("Bagnon: "), "{text}");
+    assert_eq!(marked_names(&app), ["AdiBags"]);
+}
+
+#[test]
+fn the_curseforge_note_of_an_addon_in_a_run_shows_in_the_summary() {
+    let mut app = install_app();
+    let _game = use_curseforge(&mut app, &["Bagnon"]);
+    search(&mut app, "bags", vec![result("bagnon", "Bagnon")]);
+    mark(&mut app, "Bagnon");
+    press(&mut app, KeyCode::Enter);
+    pump(&mut app);
+    wago_installed(&mut app, "bagnon", "Bagnon");
+    pump(&mut app);
+    let text = screen(&mut app);
+    assert!(
+        text.contains("Bagnon: CurseForge also manages it."),
+        "{text}"
+    );
+}
+
+#[test]
+fn after_a_link_installs_with_addons_selected_enter_says_it_installs_them() {
+    let mut app = install_app();
+    search(&mut app, "bags", vec![result("bagnon", "Bagnon")]);
+    mark(&mut app, "Bagnon");
+    // A link installed on its own: the box and the results empty.
+    app.search_pane = app.search_pane.finished(SearchInstallState::Success {
+        addon_id: "https://github.com/a/b".to_string(),
+        addon_name: "B".to_string(),
+        parent_folder: "B".to_string(),
+        warning: None,
+    });
+    let keys = key_line(&mut app);
+    assert!(keys.contains("enter install the 1 selected"), "{keys}");
+    assert!(screen(&mut app).contains("install the 1 selected"));
+    assert_eq!(
+        app.messages_for_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+        vec![AppMessage::SearchInstallSelected]
+    );
+    // Esc goes back to the list, as the screen says.
+    assert_eq!(
+        app.messages_for_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+        vec![AppMessage::DashboardCloseOverlay]
+    );
+}
+
+#[test]
+fn space_on_a_row_that_cannot_be_selected_types_in_the_box() {
+    let mut app = install_app();
+    search(&mut app, "known", vec![]);
+    mark(&mut app, "Known Bags");
+    assert!(app.search_pane.marks.is_empty());
+    assert_eq!(app.search_pane.focus, SearchFocus::Box);
+    assert!(app.search_pane.query.value().contains(' '));
+}
