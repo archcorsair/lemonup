@@ -445,6 +445,7 @@ impl App {
             && pane.pending_direct_replace().is_none()
             && !pane.results_focused()
             && !self.install_running()
+            && pane.batch.is_none()
     }
 
     pub(super) fn render_search_input(&self, area: Rect, buffer: &mut Buffer) {
@@ -458,8 +459,8 @@ impl App {
             })
             .title(" Addon name or link ");
         let room = usize::from(area.width.saturating_sub(2));
-        // Dimmed while an install runs: the box takes no text then.
-        let text_style = if self.install_running() {
+        // Dimmed while an install or a run is on: the box takes no text then.
+        let text_style = if self.install_running() || self.search_pane.batch.is_some() {
             self.ui_theme.roles.muted
         } else {
             Style::default()
@@ -897,30 +898,33 @@ impl App {
         // The indent, the mark, and the source with its gaps.
         let chrome = 2 + glyph_width + 2 + 7 + 2;
         let width_cells = usize::from(width);
-        // Names get the room a word needs on one line. When a word would
-        // wrap, it starts before the middle, so it keeps at least half the
-        // width and wraps under itself.
-        let name_width = longest.min(width_cells.saturating_sub(chrome + 12)).max(8);
-        let wraps = marked
+        // Names get the room the longest word leaves on one line, counting
+        // at least "Needs your answer" so the column stays put as rows move
+        // between their short words. When a word would wrap anyway, it
+        // starts before the middle, so it keeps at least half the width and
+        // wraps under itself.
+        let longest_word = marked
             .iter()
-            .any(|(_, _, word, _)| chrome + name_width + cells(word) > width_cells);
-        let name_width = if wraps {
-            name_width
-                .min((width_cells / 2).saturating_sub(1 + chrome))
-                .max(8)
-        } else {
-            name_width
-        };
+            .map(|(_, _, word, _)| cells(word))
+            .max()
+            .unwrap_or(0)
+            .max(cells("Needs your answer"));
+        let fits = longest.min(width_cells.saturating_sub(chrome + longest_word));
+        let half = longest
+            .min((width_cells / 2).saturating_sub(1 + chrome))
+            .max(8);
+        let name_width = fits.max(half);
         let word_at = chrome + name_width;
         let mut groups = Vec::new();
         for (row, (glyph, glyph_style, word, word_style)) in rows.iter().zip(marked) {
-            let name_style = if matches!(row.state, RunState::Installing) {
-                Style::default().fg(roles.text).add_modifier(Modifier::BOLD)
-            } else if matches!(row.state, RunState::Waiting | RunState::NotTried) {
-                muted
-            } else {
-                Style::default().fg(roles.text)
-            };
+            let name_style =
+                if matches!(row.state, RunState::Installing) || asking == Some(row.id.as_str()) {
+                    Style::default().fg(roles.text).add_modifier(Modifier::BOLD)
+                } else if matches!(row.state, RunState::Waiting | RunState::NotTried) {
+                    muted
+                } else {
+                    Style::default().fg(roles.text)
+                };
             let name = cut_with_ellipsis(&row.name, name_width, symbols.ellipsis);
             let line = Line::from(vec![
                 Span::raw("  "),

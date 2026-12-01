@@ -752,6 +752,41 @@ mod tests {
     }
 
     #[test]
+    fn the_curseforge_answer_replaces_the_note_on_the_addon_it_asked_about() {
+        let mut marks = InstallMarks::default();
+        for id in ["a", "b"] {
+            marks.toggle(addon(id));
+        }
+        let note = "CurseForge also manages it. Mark it Ignored there.".to_string();
+        let state = |batch: &InstallBatch, id: &str| {
+            batch
+                .rows()
+                .iter()
+                .find(|row| row.id == id)
+                .expect("row")
+                .state
+                .clone()
+        };
+        let mut batch = InstallBatch::new(&marks);
+        batch.start_next();
+        batch.installed(Some(note.clone()));
+        // Marked: the note goes.
+        batch.note_curseforge(None);
+        assert_eq!(state(&batch, "a"), RunState::Installed(None));
+        // Not while the next one installs: the answer isn't about it.
+        batch.start_next();
+        batch.note_curseforge(Some("Couldn't mark it.".to_string()));
+        assert_eq!(state(&batch, "a"), RunState::Installed(None));
+        assert_eq!(state(&batch, "b"), RunState::Installing);
+        batch.installed(Some(note.clone()));
+        batch.note_curseforge(Some("Couldn't mark it.".to_string()));
+        assert_eq!(
+            state(&batch, "b"),
+            RunState::Installed(Some("Couldn't mark it.".to_string()))
+        );
+    }
+
+    #[test]
     fn a_stopped_batch_leaves_the_rest_not_tried() {
         let mut marks = InstallMarks::default();
         for id in ["a", "b", "c"] {

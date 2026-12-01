@@ -4654,7 +4654,8 @@ impl App {
             DetailMode::Search
                 if self.search_pane.pending_direct_install().is_none()
                     && !self.search_pane.results_focused()
-                    && !self.install_running() =>
+                    && !self.install_running()
+                    && self.search_pane.batch.is_none() =>
             {
                 return Some(TextBox::Search);
             }

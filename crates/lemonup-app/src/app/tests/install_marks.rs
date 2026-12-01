@@ -1196,7 +1196,12 @@ fn wago_failed_on_folder(app: &mut App, folder: &str) {
 
 /// The run's lines at `width` columns, without the question drawn over them.
 fn run_lines(app: &App, width: u16) -> Vec<String> {
-    app.batch_run_lines(width, 40)
+    run_lines_in(app, width, 40)
+}
+
+/// `run_lines`, kept to `height` rows.
+fn run_lines_in(app: &App, width: u16, height: u16) -> Vec<String> {
+    app.batch_run_lines(width, height)
         .iter()
         .map(|line| {
             line.spans
@@ -1452,4 +1457,92 @@ fn a_rule_sits_under_the_results_header() {
         assert!(rows[header + 1].contains("──────────"), "{text}");
         assert!(rows[header + 2].contains("Addon 01"), "{text}");
     }
+}
+
+#[test]
+fn the_box_takes_no_text_between_two_installs_of_a_run() {
+    let mut app = install_app();
+    let names = vec!["Bagnon".to_string(), "AdiBags".to_string()];
+    start_run_of(&mut app, &names);
+    pump(&mut app);
+    wago_installed(&mut app, "bagnon", "Bagnon");
+    curseforge_asks_about(&mut app, "Bagnon");
+    app.search_pane.focus = SearchFocus::Box;
+    assert!(!app.install_running());
+    assert_eq!(app.focused_text_box(), None);
+    app.curseforge_mark = None;
+    assert_eq!(app.focused_text_box(), None);
+}
+
+#[test]
+fn a_long_name_keeps_its_column_as_its_row_changes() {
+    let long = "A Very Long Addon Name That Goes On And On Forever".to_string();
+    for simple in [false, true] {
+        let mut app = install_app();
+        if simple {
+            app.ui_theme.symbols = crate::theme::Symbols::SIMPLE;
+        }
+        let names = vec![long.clone(), "Bagnon".to_string()];
+        start_run_of(&mut app, &names);
+        pump(&mut app);
+        let column = |app: &App| {
+            let text = run_lines(app, 78).join("\n");
+            let row = run_row(&text, "Bagnon");
+            let at = row[..row.find("Wago.io").expect("source")].chars().count();
+            (at, text)
+        };
+        let (installing, text) = column(&app);
+        assert!(
+            text.contains("A Very Long Addon Name That Goes On"),
+            "{text}"
+        );
+        wago_installed(&mut app, &long.to_lowercase(), &long);
+        curseforge_asks_about(&mut app, &long);
+        let (asking, text) = column(&app);
+        assert!(text.contains("Needs your answer"), "{text}");
+        app.curseforge_mark = None;
+        pump(&mut app);
+        let (next, _) = column(&app);
+        assert_eq!((installing, asking), (next, next), "{text}");
+    }
+}
+
+#[test]
+fn a_long_run_keeps_the_addon_asked_about_in_view() {
+    let mut app = install_app();
+    let names: Vec<String> = (1..=30).map(|n| format!("Addon {n:02}")).collect();
+    start_run_of(&mut app, &names);
+    for name in &names[..19] {
+        pump(&mut app);
+        wago_installed(&mut app, &name.to_lowercase(), name);
+    }
+    curseforge_asks_about(&mut app, "Addon 19");
+    let text = run_lines_in(&app, 78, 12).join("\n");
+    assert!(
+        run_row(&text, "Addon 19").contains("Needs your answer"),
+        "{text}"
+    );
+    assert!(!text.contains("Addon 01"), "{text}");
+}
+
+#[test]
+fn the_addon_a_question_is_about_has_its_name_in_bold() {
+    let mut app = install_app();
+    let names = vec!["Bagnon".to_string(), "AdiBags".to_string()];
+    start_run_of(&mut app, &names);
+    pump(&mut app);
+    wago_installed(&mut app, "bagnon", "Bagnon");
+    curseforge_asks_about(&mut app, "Bagnon");
+    let lines = app.batch_run_lines(78, 40);
+    let name = lines
+        .iter()
+        .flat_map(|line| line.spans.iter())
+        .find(|span| span.content.starts_with("Bagnon"))
+        .expect("Bagnon's name");
+    assert!(
+        name.style
+            .add_modifier
+            .contains(ratatui::style::Modifier::BOLD),
+        "{name:?}"
+    );
 }
