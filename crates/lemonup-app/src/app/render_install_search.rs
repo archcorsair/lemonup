@@ -291,14 +291,15 @@ impl App {
         let fixed = 5u16
             .saturating_add(text_height(&preview, width))
             .saturating_add(selected_rows);
+        // The header, the rule under it, and a row for each.
         let needed = u16::try_from(pane.results.len())
             .unwrap_or(u16::MAX)
-            .saturating_add(1);
+            .saturating_add(2);
         let room = max_height.saturating_sub(fixed);
         let results_height = if needed <= room {
             needed
         } else {
-            room.max(needed.min(4))
+            room.max(needed.min(5))
         };
         body.widget(results_height, |area, buffer| {
             self.render_search_results_list(area, buffer)
@@ -1214,7 +1215,8 @@ impl App {
         let mut window_end = 0;
 
         for _ in 0..2 {
-            let reserved_rows = 1 + u16::from(show_above) + u16::from(show_below);
+            // The header and the rule under it.
+            let reserved_rows = 2 + u16::from(show_above) + u16::from(show_below);
             let visible_rows = area.height.saturating_sub(reserved_rows).max(1) as usize;
             let (start, end) = visible_search_result_window(
                 result_count,
@@ -1231,7 +1233,7 @@ impl App {
         if show_above {
             constraints.push(Constraint::Length(1));
         }
-        constraints.push(Constraint::Min(2));
+        constraints.push(Constraint::Min(3));
         if show_below {
             constraints.push(Constraint::Length(1));
         }
@@ -1368,10 +1370,19 @@ impl App {
         }
         widths.extend([Constraint::Length(9), Constraint::Length(version_width)]);
         let table = Table::new(rows, widths)
-            .header(Row::new(header))
+            .header(Row::new(header).bottom_margin(1))
             .column_spacing(2);
         let mut state = TableState::default();
         render_stateful(table, table_area, buffer, &mut state);
+        // A rule under the header, the same as the one above the preview.
+        if table_area.height > 1 {
+            buffer.set_string(
+                table_area.x,
+                table_area.y + 1,
+                "─".repeat(usize::from(table_area.width.saturating_sub(2))),
+                Style::default().fg(self.ui_theme.roles.border),
+            );
+        }
 
         if show_below {
             let remaining_below = result_count.saturating_sub(window_end);
