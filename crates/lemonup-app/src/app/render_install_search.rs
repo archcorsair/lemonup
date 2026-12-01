@@ -852,18 +852,9 @@ impl App {
         let symbols = self.ui_theme.symbols;
         let muted = roles.muted;
         let glyph_width = if symbols.simple { 4 } else { 2 };
-        let longest = rows.iter().map(|row| cells(&row.name)).max().unwrap_or(0);
-        // The indent, the mark, and the source with its gaps.
-        let chrome = 2 + glyph_width + 2 + 7 + 2;
-        // The words and advice start before the middle, so they keep at
-        // least half the width and wrap under themselves.
-        let name_width = longest
-            .min((usize::from(width) / 2).saturating_sub(1 + chrome))
-            .max(8);
-        let word_at = chrome + name_width;
-        let mut groups = Vec::new();
-        for row in rows {
-            let (glyph, glyph_style, word, word_style) = match &row.state {
+        let marked: Vec<_> = rows
+            .iter()
+            .map(|row| match &row.state {
                 _ if asking == Some(row.id.as_str()) => (
                     "?",
                     Style::default().fg(roles.lemon),
@@ -899,7 +890,29 @@ impl App {
                     Style::default().fg(roles.text),
                 ),
                 RunState::NotTried => ("·", muted, "Not tried".to_string(), muted),
-            };
+            })
+            .collect();
+        let longest = rows.iter().map(|row| cells(&row.name)).max().unwrap_or(0);
+        // The indent, the mark, and the source with its gaps.
+        let chrome = 2 + glyph_width + 2 + 7 + 2;
+        let width_cells = usize::from(width);
+        // Names get the room a word needs on one line. When a word would
+        // wrap, it starts before the middle, so it keeps at least half the
+        // width and wraps under itself.
+        let name_width = longest.min(width_cells.saturating_sub(chrome + 12)).max(8);
+        let wraps = marked
+            .iter()
+            .any(|(_, _, word, _)| chrome + name_width + cells(word) > width_cells);
+        let name_width = if wraps {
+            name_width
+                .min((width_cells / 2).saturating_sub(1 + chrome))
+                .max(8)
+        } else {
+            name_width
+        };
+        let word_at = chrome + name_width;
+        let mut groups = Vec::new();
+        for (row, (glyph, glyph_style, word, word_style)) in rows.iter().zip(marked) {
             let name_style = if matches!(row.state, RunState::Installing) {
                 Style::default().fg(roles.text).add_modifier(Modifier::BOLD)
             } else if matches!(row.state, RunState::Waiting | RunState::NotTried) {
@@ -960,12 +973,16 @@ impl App {
         let Some(batch) = &self.search_pane.batch else {
             return Vec::new();
         };
-        let header = match (batch.stopping(), batch.current()) {
-            (true, Some(current)) => format!(
+        // The addon the screen is about: installing now, or asked about.
+        let focus = batch
+            .focus_id()
+            .and_then(|id| batch.rows().iter().find(|row| row.id == id));
+        let header = match (batch.stopping(), focus) {
+            (true, Some(focus)) if !batch.is_over() || self.curseforge_mark.is_some() => format!(
                 "Installing {} of {}. Stopping after {}.",
                 batch.shown_position(),
                 batch.total(),
-                current.name()
+                focus.name
             ),
             _ => format!("Installing {} of {}", batch.shown_position(), batch.total()),
         };

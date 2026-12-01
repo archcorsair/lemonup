@@ -227,6 +227,22 @@ impl InstallBatch {
             + 1
     }
 
+    /// What the answer to the CurseForge question about the addon that just
+    /// installed says on its row: `None` once it's marked, else why not.
+    pub(crate) fn note_curseforge(&mut self, problem: Option<String>) {
+        if self.current.is_some() {
+            return;
+        }
+        let Some(id) = self.last_done.clone() else {
+            return;
+        };
+        if let Some(row) = self.rows.iter_mut().find(|row| row.id == id)
+            && matches!(row.state, RunState::Installed(_))
+        {
+            row.state = RunState::Installed(problem);
+        }
+    }
+
     /// Which addon of the run the screen is about, counted from 1: the one
     /// installing now, else the one that finished last.
     pub(crate) fn shown_position(&self) -> usize {

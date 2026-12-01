@@ -227,6 +227,10 @@ impl App {
                         }
                     }
                 };
+                // In a run, the row of the addon it asked about says how it went.
+                if let Some(batch) = self.search_pane.batch.as_mut() {
+                    batch.note_curseforge((kind != StatusKind::Done).then(|| text.clone()));
+                }
                 // Read again, so the hints for the marked addons go.
                 self.curseforge = self.curseforge_now();
                 self.apply(AppAction::CurseForge(CurseForgeAction::Note {

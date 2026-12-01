@@ -1367,3 +1367,64 @@ fn stopping_after_a_long_name_still_fits_at_80x24() {
     assert!(!text.contains(" more"), "{text}");
     assert!(run_row(&text, "Addon 06").contains("Wago.io"), "{text}");
 }
+
+fn curseforge_is_running() -> bool {
+    true
+}
+
+#[test]
+fn the_answer_to_the_curseforge_question_stays_on_its_row() {
+    let mut app = install_app();
+    let names = vec!["Bagnon".to_string()];
+    start_run_of(&mut app, &names);
+    pump(&mut app);
+    wago_installed(&mut app, "bagnon", "Bagnon");
+    curseforge_asks_about(&mut app, "Bagnon");
+    // CurseForge is running, so a yes changes nothing: the row says so after the run.
+    app.curseforge_running = curseforge_is_running;
+    app.apply(AppAction::CurseForge(crate::app::CurseForgeAction::Mark));
+    pump(&mut app);
+    assert!(app.search_pane.batch.is_none());
+    let text = render_rows(&mut app, 140, 40).join("\n");
+    assert!(
+        run_row(&text, "Bagnon").contains("CurseForge is running. Nothing changed."),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_long_name_is_not_cut_when_every_word_fits() {
+    let mut app = install_app();
+    let names = vec![
+        "OmniCD - Party Cooldown Tracker".to_string(),
+        "Bagnon".to_string(),
+    ];
+    start_run_of(&mut app, &names);
+    pump(&mut app);
+    wago_installed(&mut app, "omnicd - party cooldown tracker", &names[0]);
+    let text = run_lines(&app, 78).join("\n");
+    assert!(
+        run_row(&text, "OmniCD - Party Cooldown Tracker").contains("Installed"),
+        "{text}"
+    );
+}
+
+#[test]
+fn stopping_after_stays_in_the_header_while_the_curseforge_question_is_open() {
+    let mut app = install_app();
+    let names: Vec<String> = ["Bagnon", "AdiBags", "Plater"]
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    start_run_of(&mut app, &names);
+    pump(&mut app);
+    press(&mut app, KeyCode::Esc);
+    wago_installed(&mut app, "bagnon", "Bagnon");
+    curseforge_asks_about(&mut app, "Bagnon");
+    pump(&mut app);
+    let text = run_lines(&app, 78).join("\n");
+    assert!(
+        text.starts_with("Installing 1 of 3. Stopping after Bagnon."),
+        "{text}"
+    );
+}
