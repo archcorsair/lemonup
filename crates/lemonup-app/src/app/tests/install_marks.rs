@@ -142,6 +142,14 @@ fn screen(app: &mut App) -> String {
     render_rows(app, 80, 24).join("\n")
 }
 
+/// The run's row for the addon named `name`.
+fn run_row(text: &str, name: &str) -> String {
+    text.lines()
+        .find(|line| line.contains(&format!(" {name}  ")))
+        .unwrap_or_else(|| panic!("no row for {name}:\n{text}"))
+        .to_string()
+}
+
 fn key_line(app: &mut App) -> String {
     render_rows(app, 80, 24).last().cloned().unwrap_or_default()
 }
@@ -315,7 +323,13 @@ fn enter_installs_the_marked_addons_one_at_a_time_and_says_how_it_went() {
     let keys = key_line(&mut app);
     assert!(keys.contains("Installing 1 of 3."), "{keys}");
     assert!(keys.contains("esc stop after this one"), "{keys}");
-    assert!(screen(&mut app).contains("Installing 1 of 3: Bagnon from Wago.io"));
+    let text = screen(&mut app);
+    assert!(text.contains("Installing 1 of 3"), "{text}");
+    assert!(
+        run_row(&text, "Bagnon").contains("Wago.io  Installing"),
+        "{text}"
+    );
+    assert!(run_row(&text, "AdiBags").contains('○'), "{text}");
     // One at a time: nothing else starts while it runs, and other keys do nothing.
     assert_eq!(pump(&mut app), None);
     assert!(
@@ -338,7 +352,13 @@ fn enter_installs_the_marked_addons_one_at_a_time_and_says_how_it_went() {
         other => panic!("expected a GitHub install, got {other:?}"),
     }
     assert!(app.search_pane.pending_direct_install().is_none());
-    assert!(screen(&mut app).contains("Installing 2 of 3: Known Raid Tools from GitHub"));
+    let text = screen(&mut app);
+    assert!(text.contains("Installing 2 of 3"), "{text}");
+    assert!(run_row(&text, "Bagnon").contains("Installed"), "{text}");
+    assert!(
+        run_row(&text, "Known Raid Tools").contains("GitHub   Installing"),
+        "{text}"
+    );
     let request =
         crate::app::direct_install::known_direct_request(&app.known_addons[0]).expect("request");
     apply_all(
@@ -363,7 +383,11 @@ fn enter_installs_the_marked_addons_one_at_a_time_and_says_how_it_went() {
     assert!(app.search_pane.batch.is_none());
     let text = screen(&mut app);
     assert!(text.contains("! Installed 2 of 3."), "{text}");
-    assert!(text.contains("✗ AdiBags:"), "{text}");
+    assert!(run_row(&text, "AdiBags").contains("✗ AdiBags"), "{text}");
+    assert!(
+        run_row(&text, "AdiBags").contains("Wago.io doesn't have that addon."),
+        "{text}"
+    );
     // What failed stays marked, and enter tries it again.
     assert_eq!(marked_names(&app), ["AdiBags"]);
     let keys = key_line(&mut app);
@@ -394,7 +418,11 @@ fn a_failure_every_addon_would_hit_stops_the_run() {
     assert_eq!(pump(&mut app), None);
     let text = screen(&mut app);
     assert!(text.contains("! Installed none of the 3 addons."), "{text}");
-    assert!(text.contains("Not tried: AdiBags, ArkInventory"), "{text}");
+    assert!(run_row(&text, "AdiBags").contains("Not tried"), "{text}");
+    assert!(
+        run_row(&text, "ArkInventory").contains("Not tried"),
+        "{text}"
+    );
     assert_eq!(marked_names(&app), ["Bagnon", "AdiBags", "ArkInventory"]);
 }
 
@@ -419,7 +447,7 @@ fn esc_during_the_run_stops_it_after_the_addon_installing_now() {
     assert_eq!(pump(&mut app), None);
     let text = screen(&mut app);
     assert!(text.contains("! Installed 1 of 2."), "{text}");
-    assert!(text.contains("Not tried: AdiBags"), "{text}");
+    assert!(run_row(&text, "AdiBags").contains("Not tried"), "{text}");
     assert!(key_line(&mut app).contains("enter install the rest"));
     assert_eq!(marked_names(&app), ["AdiBags"]);
 }
@@ -469,7 +497,10 @@ fn no_to_replacing_a_not_linked_copy_skips_it_and_the_run_goes_on() {
     pump(&mut app);
     let text = screen(&mut app);
     assert!(text.contains("! Installed 1 of 2."), "{text}");
-    assert!(text.contains("Kept your copy: Bagnon"), "{text}");
+    assert!(
+        run_row(&text, "Bagnon").contains("Kept your copy"),
+        "{text}"
+    );
     assert!(app.search_pane.marks.is_empty());
     assert!(key_line(&mut app).contains("enter install another"));
 }
@@ -531,6 +562,10 @@ fn a_known_addons_folders_in_the_way_still_ask_and_name_them() {
     let (_, _, folders, _) = app.search_pane.pending_direct_replace().expect("question");
     assert_eq!(folders, ["KnownRaidTools"]);
     assert_eq!(pump(&mut app), None);
+    // The list stays under the question, and the row says it waits on you.
+    let text = render_rows(&mut app, 140, 40).join("\n");
+    assert!(text.contains("Needs your answer"), "{text}");
+    assert!(text.contains("Bagnon"), "{text}");
     app.note_question_shown(Instant::now());
 
     // Yes replaces exactly the folders the question named.
@@ -548,7 +583,11 @@ fn a_known_addons_folders_in_the_way_still_ask_and_name_them() {
     assert_eq!(started_wago_target(pump(&mut app)), "bagnon");
     wago_installed(&mut app, "bagnon", "Bagnon");
     pump(&mut app);
-    assert!(screen(&mut app).contains("Kept your copy: Known Raid Tools"));
+    let text = screen(&mut app);
+    assert!(
+        run_row(&text, "Known Raid Tools").contains("Kept your copy"),
+        "{text}"
+    );
 }
 
 #[test]
@@ -575,8 +614,8 @@ fn an_install_the_list_was_not_read_after_stops_the_run() {
     assert_eq!(pump(&mut app), None);
     let text = screen(&mut app);
     assert!(text.contains("! Installed 1 of 2."), "{text}");
-    assert!(text.contains("Not tried: AdiBags"), "{text}");
-    assert!(text.contains("Bagnon: "), "{text}");
+    assert!(run_row(&text, "AdiBags").contains("Not tried"), "{text}");
+    assert!(run_row(&text, "Bagnon").contains('✓'), "{text}");
     // The list wasn't read again, so the screen doesn't say it shows Bagnon.
     assert!(!text.contains("in your addon list now"), "{text}");
     assert!(text.contains("Reload the game interface"), "{text}");
@@ -595,7 +634,7 @@ fn the_curseforge_note_of_an_addon_in_a_run_shows_in_the_summary() {
     pump(&mut app);
     let text = screen(&mut app);
     assert!(
-        text.contains("Bagnon: CurseForge also manages it."),
+        run_row(&text, "Bagnon").contains("CurseForge also manages it."),
         "{text}"
     );
 }
@@ -684,7 +723,7 @@ fn a_source_asking_to_slow_down_stops_only_its_own_addons() {
     wago_failed(&mut app, SourceErrorKind::KeyRejected);
     assert_eq!(pump(&mut app), None);
     let text = screen(&mut app);
-    assert!(text.contains("Not tried: AdiBags"), "{text}");
+    assert!(run_row(&text, "AdiBags").contains("Not tried"), "{text}");
     // The key box doesn't open in the middle of the summary.
     assert!(app.search_pane.key_box.is_none());
 }
@@ -711,8 +750,14 @@ fn addons_that_failed_the_same_way_share_a_line() {
     }
     pump(&mut app);
     let text = screen(&mut app);
-    assert!(
-        text.contains("✗ Aa, Bb, Cc: Wago.io doesn't have that addon."),
+    for name in ["Aa", "Bb", "Cc"] {
+        assert!(run_row(&text, name).contains("✗ "), "{text}");
+        assert!(run_row(&text, name).contains("Didn't install"), "{text}");
+    }
+    // The advice they share is said once, under the list.
+    assert_eq!(
+        text.matches("Wago.io doesn't have that addon.").count(),
+        1,
         "{text}"
     );
 }
@@ -1087,4 +1132,31 @@ fn a_rate_limit_in_a_run_says_when_it_ends() {
     pump(&mut app);
     let text = screen(&mut app);
     assert!(text.contains("GitHub is rate limited"), "{text}");
+}
+
+#[test]
+fn a_long_run_keeps_the_addon_installing_now_in_view() {
+    let mut app = install_app();
+    let names: Vec<String> = (1..=30).map(|n| format!("Addon {n:02}")).collect();
+    search(
+        &mut app,
+        "addon",
+        names
+            .iter()
+            .map(|name| result(&name.to_lowercase(), name))
+            .collect(),
+    );
+    for name in &names {
+        mark(&mut app, name);
+    }
+    press(&mut app, KeyCode::Enter);
+    for name in &names[..19] {
+        pump(&mut app);
+        wago_installed(&mut app, &name.to_lowercase(), name);
+    }
+    pump(&mut app);
+    let text = screen(&mut app);
+    assert!(text.contains("Installing 20 of 30"), "{text}");
+    assert!(run_row(&text, "Addon 20").contains("Installing"), "{text}");
+    assert!(!text.contains("Addon 01"), "{text}");
 }

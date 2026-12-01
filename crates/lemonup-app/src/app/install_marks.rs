@@ -81,6 +81,31 @@ impl InstallMarks {
     }
 }
 
+/// Where one addon of a run is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RunState {
+    Waiting,
+    Installing,
+    /// Installed, with something to say about it.
+    Installed(Option<String>),
+    /// A not linked copy you said no to replacing.
+    Kept,
+    /// Didn't install: what to do about it.
+    Failed(String),
+    /// The run stopped before it got to this one.
+    NotTried,
+}
+
+/// One addon of a run, in the order it was selected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RunRow {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    /// Where it installs from.
+    pub(crate) source: &'static str,
+    pub(crate) state: RunState,
+}
+
 /// An addon of the run that didn't install, and why.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BatchFailure {
@@ -98,6 +123,8 @@ pub(crate) struct BatchSummary {
     pub(crate) failed: Vec<BatchFailure>,
     /// Left when the run stopped early.
     pub(crate) not_tried: Vec<String>,
+    /// Every addon of the run, in the order it was selected.
+    pub(crate) rows: Vec<RunRow>,
     /// Installed, with something to say about it (the list wasn't read
     /// again, or CurseForge also manages it).
     pub(crate) warnings: Vec<String>,
@@ -126,6 +153,8 @@ pub(crate) struct InstallBatch {
     settled: Vec<String>,
     /// Taken off the queue because their source stopped answering.
     dropped: Vec<String>,
+    /// Every addon, in the order it was selected, and where it is.
+    rows: Vec<RunRow>,
 }
 
 impl InstallBatch {
@@ -136,10 +165,36 @@ impl InstallBatch {
             stopping: false,
             settled: Vec::new(),
             dropped: Vec::new(),
+            rows: marks
+                .items()
+                .iter()
+                .map(|addon| RunRow {
+                    id: addon.id().to_string(),
+                    name: addon.name().to_string(),
+                    // Known addons install from GitHub, the rest from Wago.io.
+                    source: if addon.known.is_some() {
+                        "GitHub"
+                    } else {
+                        "Wago.io"
+                    },
+                    state: RunState::Waiting,
+                })
+                .collect(),
             summary: BatchSummary {
                 total: marks.len(),
                 ..BatchSummary::default()
             },
+        }
+    }
+
+    /// Every addon of the run and where it is.
+    pub(crate) fn rows(&self) -> &[RunRow] {
+        &self.rows
+    }
+
+    fn set_state(&mut self, id: &str, state: RunState) {
+        if let Some(row) = self.rows.iter_mut().find(|row| row.id == id) {
+            row.state = state;
         }
     }
 
@@ -177,12 +232,16 @@ impl InstallBatch {
             return None;
         }
         self.current = self.queue.pop_front();
+        if let Some(id) = self.current.as_ref().map(|addon| addon.id().to_string()) {
+            self.set_state(&id, RunState::Installing);
+        }
         self.current.clone()
     }
 
     /// The current addon is installed.
     pub(crate) fn installed(&mut self, warning: Option<String>) {
         if let Some(done) = self.current.take() {
+            self.set_state(done.id(), RunState::Installed(warning.clone()));
             if let Some(warning) = warning {
                 self.summary
                     .warnings
@@ -207,6 +266,9 @@ impl InstallBatch {
         let (dropped, kept): (VecDeque<_>, VecDeque<_>) =
             self.queue.drain(..).partition(|addon| same_source(addon));
         self.queue = kept;
+        for addon in &dropped {
+            self.set_state(addon.id(), RunState::NotTried);
+        }
         self.dropped
             .extend(dropped.iter().map(|addon| addon.name().to_string()));
     }
@@ -214,6 +276,7 @@ impl InstallBatch {
     /// The current addon was skipped: you said no to replacing your copy.
     pub(crate) fn skipped(&mut self) {
         if let Some(done) = self.current.take() {
+            self.set_state(done.id(), RunState::Kept);
             self.summary.skipped.push(done.name().to_string());
             self.settled.push(done.id().to_string());
         }
@@ -222,6 +285,7 @@ impl InstallBatch {
     /// The current addon didn't install.
     pub(crate) fn failed(&mut self, advice: String) {
         if let Some(done) = self.current.take() {
+            self.set_state(done.id(), RunState::Failed(advice.clone()));
             self.summary.failed.push(BatchFailure {
                 name: done.name().to_string(),
                 advice,
@@ -242,6 +306,17 @@ impl InstallBatch {
             .iter()
             .cloned()
             .chain(self.queue.iter().map(|addon| addon.name().to_string()))
+            .collect();
+        summary.rows = self
+            .rows
+            .iter()
+            .cloned()
+            .map(|mut row| {
+                if matches!(row.state, RunState::Waiting | RunState::Installing) {
+                    row.state = RunState::NotTried;
+                }
+                row
+            })
             .collect();
         summary
     }
