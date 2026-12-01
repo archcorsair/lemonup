@@ -142,6 +142,15 @@ fn local_offset() -> Option<UtcOffset> {
     *LOCAL_OFFSET.get_or_init(|| UtcOffset::current_local_offset().ok())
 }
 
+/// `at`, rounded up to the next whole minute, so `until 14:32` is never before the pause ends.
+fn minute_up(at: OffsetDateTime) -> OffsetDateTime {
+    let whole = at.replace_second(0).and_then(|at| at.replace_nanosecond(0));
+    match whole {
+        Ok(whole) if whole < at => whole + time::Duration::minutes(1),
+        _ => at,
+    }
+}
+
 /// `until 14:32 (23 min)` in the local time zone, or `for 23 min` where the time zone can't
 /// be read.
 pub(crate) fn until_text(until: OffsetDateTime, now: OffsetDateTime) -> String {
@@ -156,7 +165,7 @@ pub(crate) fn until_text_in(
     let left = wait_text(until, now);
     match offset {
         Some(offset) => {
-            let at = until.to_offset(offset);
+            let at = minute_up(until).to_offset(offset);
             format!("until {:02}:{:02} ({left})", at.hour(), at.minute())
         }
         None => format!("for {left}"),
@@ -175,7 +184,7 @@ pub(crate) fn until_clock_in(
 ) -> String {
     match offset {
         Some(offset) => {
-            let at = until.to_offset(offset);
+            let at = minute_up(until).to_offset(offset);
             format!("until {:02}:{:02}", at.hour(), at.minute())
         }
         None => format!("for {}", wait_text(until, now)),
@@ -276,17 +285,22 @@ mod tests {
 
     #[test]
     fn the_wait_reads_in_local_time_with_the_minutes_left() {
-        // 1_700_000_000 is 22:13:20 UTC.
+        // 1_700_000_000 is 22:13:20 UTC, so the pause ends at 22:36:20: the clock rounds up,
+        // never saying a time the pause still holds at.
         let now = at(1_700_000_000);
         let until = now + Duration::minutes(23);
         assert_eq!(
             until_text_in(until, now, Some(UtcOffset::UTC)),
+            "until 22:37 (23 min)"
+        );
+        assert_eq!(
+            until_text_in(at(1_700_001_360), at(1_700_000_000), Some(UtcOffset::UTC)),
             "until 22:36 (23 min)"
         );
         let pacific = UtcOffset::from_hms(-7, 0, 0).expect("offset");
         assert_eq!(
             until_text_in(until, now, Some(pacific)),
-            "until 15:36 (23 min)"
+            "until 15:37 (23 min)"
         );
         assert_eq!(until_text_in(until, now, None), "for 23 min");
     }
@@ -351,7 +365,7 @@ mod tests {
         let until = now + Duration::minutes(23);
         assert_eq!(
             until_clock_in(until, now, Some(UtcOffset::UTC)),
-            "until 22:36"
+            "until 22:37"
         );
         assert_eq!(until_clock_in(until, now, None), "for 23 min");
     }

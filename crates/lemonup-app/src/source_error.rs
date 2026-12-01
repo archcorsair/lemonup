@@ -97,9 +97,11 @@ impl SourceError {
     }
 
     /// The source asked LemonUp to slow down, until `retry_at` when it named a time.
+    /// A time further off than a pause is ever kept says the longest pause instead.
     pub(crate) fn slow_down(detail: impl Into<String>, retry_at: Option<OffsetDateTime>) -> Self {
+        let longest = OffsetDateTime::now_utc() + lemonup_core::source_pauses::LONGEST_PAUSE;
         Self {
-            retry_at,
+            retry_at: retry_at.map(|at| at.min(longest)),
             ..Self::new(SourceErrorKind::SlowDown, detail)
         }
     }
@@ -218,6 +220,18 @@ impl From<SourceError> for String {
 mod tests {
     use super::{SourceError, SourceErrorKind};
     use reqwest::StatusCode;
+
+    #[test]
+    fn a_slow_down_never_names_a_time_further_off_than_a_pause_is_kept() {
+        let now = time::OffsetDateTime::now_utc();
+        let longest = lemonup_core::source_pauses::LONGEST_PAUSE;
+        let far = SourceError::slow_down("x", Some(now + time::Duration::days(2)));
+        let at = far.retry_at.expect("a time");
+        assert!(at <= time::OffsetDateTime::now_utc() + longest, "{at}");
+        assert!(at > now + longest - time::Duration::minutes(1), "{at}");
+        let soon = now + time::Duration::minutes(5);
+        assert_eq!(SourceError::slow_down("x", Some(soon)).retry_at, Some(soon));
+    }
 
     #[test]
     fn statuses_map_to_kinds() {

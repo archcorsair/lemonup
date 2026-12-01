@@ -6947,13 +6947,9 @@ impl App {
                 // The next check, update or install sends the token as saved now.
                 let new_token =
                     crate::github::use_saved_github_token(config.github_token.as_deref());
-                // A new token gets its own limit, so GitHub's pause ends.
-                if new_token
-                    && config
-                        .github_token
-                        .as_deref()
-                        .is_some_and(|token| !token.trim().is_empty())
-                {
+                // Another token (or none, or the one in GITHUB_TOKEN) gets its own limit, so
+                // GitHub's pause ends.
+                if new_token {
                     crate::source_pause::clear(SourceKind::GitHub);
                     self.forget_paused_sources();
                 }

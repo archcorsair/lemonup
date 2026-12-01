@@ -55,11 +55,13 @@ impl SourcePauses {
     }
 
     /// Notes that `source` asked LemonUp to wait until `until`. A pause already there that
-    /// ends later is kept. Pauses that are over by `now` are dropped.
+    /// ends later is kept. Pauses that are over by `now`, or that `active` ignores for ending
+    /// more than a day out (a clock set back), are dropped.
     pub fn record(&mut self, source: SourceKind, pause: SourcePause, now: OffsetDateTime) {
         let until = pause.until.min(now + LONGEST_PAUSE);
         let pause = SourcePause { until, ..pause };
-        self.pauses.retain(|_, kept| kept.until > now);
+        self.pauses
+            .retain(|_, kept| kept.until > now && kept.until - now <= LONGEST_PAUSE);
         match self.pauses.get(&source) {
             Some(kept) if kept.with_token == pause.with_token && kept.until >= pause.until => {}
             _ if pause.until <= now => {}
@@ -188,6 +190,13 @@ mod tests {
             pauses: BTreeMap::from([(SourceKind::Wago, pause(10_000_000, false))]),
         };
         assert!(far.active(SourceKind::Wago, now, false).is_none());
+        // Nor does it keep a new, shorter pause from being noted.
+        let mut far = far;
+        far.record(SourceKind::Wago, pause(2_000, false), now);
+        assert_eq!(
+            far.active(SourceKind::Wago, now, false),
+            Some(pause(2_000, false))
+        );
     }
 
     #[test]
