@@ -51,7 +51,7 @@ pub fn suggested_scan_roots() -> Vec<PathBuf> {
 /// Client folders LemonUp manages: retail and WoW Forever.
 const CLIENT_FOLDERS: [&str; 2] = ["_retail_", "_forever_"];
 
-/// The game itself, in a client folder: Windows (and Wine) or macOS.
+/// The game itself, in a client folder, as the install check names it.
 const GAME_FILES: [&str; 3] = ["Wow.exe", "Wow-64.exe", "World of Warcraft.app"];
 
 pub fn detect_known_addons_path() -> Option<PathBuf> {
@@ -142,17 +142,52 @@ pub fn validate_addons_location(path: &Path) -> std::result::Result<(), String> 
         return Err(format!("path is not a directory: {}", interface.display()));
     }
     // A version folder left behind by an uninstall (only Logs or Cache) is not a game.
-    if !GAME_FILES.iter().any(|game| client_dir.join(game).exists()) {
+    if !holds_the_game(client_dir) {
         return Err("path is missing expected WoW install artifacts".to_string());
     }
     // Never a second `Interface` or `AddOns` beside one spelled differently.
-    if spelled_as_on_disk(path) != path {
-        return Err(format!(
-            "path is spelled differently on disk: {}",
-            spelled_as_on_disk(path).display()
-        ));
+    for folder in [interface, path] {
+        if let Some(other) = spelled_differently(folder) {
+            return Err(format!(
+                "path is spelled differently on disk: {}",
+                other.display()
+            ));
+        }
     }
     validate_install_layout(path)
+}
+
+/// Whether a client folder holds the game itself: a `Wow*.exe` (Windows and
+/// Wine, any build or case) or a `World of Warcraft*.app` (macOS).
+fn holds_the_game(client_dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(client_dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        (name.starts_with("wow") && name.ends_with(".exe"))
+            || (name.starts_with("world of warcraft") && name.ends_with(".app"))
+    })
+}
+
+/// Another entry (folder, file or link) beside `path` with the same name in
+/// another case, when nothing is at `path` itself. Only a case-sensitive
+/// file system can hold one.
+fn spelled_differently(path: &Path) -> Option<PathBuf> {
+    if fs::symlink_metadata(path).is_ok() {
+        return None;
+    }
+    let name = path.file_name()?.to_string_lossy().to_string();
+    fs::read_dir(path.parent()?)
+        .ok()?
+        .flatten()
+        .find(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&name)
+        })
+        .map(|entry| entry.path())
 }
 
 /// Creates the AddOns folder of a game version that was never started, when
@@ -163,11 +198,21 @@ pub fn create_missing_addons_dir(path: &Path) -> std::result::Result<bool, Strin
         return Ok(false);
     }
     // One level at a time, so a game folder that went away meanwhile is never made.
-    for folder in [path.parent(), Some(path)].into_iter().flatten() {
+    let interface = path.parent().unwrap_or(path);
+    let made_interface = !interface.is_dir();
+    for folder in [interface, path] {
+        if folder.is_dir() {
+            continue;
+        }
         match fs::create_dir(folder) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && folder.is_dir() => {}
-            Err(error) => return Err(error.to_string()),
+            Err(error) => {
+                if made_interface && folder == path {
+                    let _ = fs::remove_dir(interface);
+                }
+                return Err(error.to_string());
+            }
         }
     }
     Ok(true)
@@ -892,6 +937,36 @@ mod tests {
     }
 
     #[test]
+    fn any_build_of_the_game_in_any_case_counts() {
+        let temp = tempdir().expect("tempdir");
+        let game = temp.path().join("World of Warcraft");
+        fs::create_dir_all(game.join("Data")).expect("Data");
+        fs::write(game.join(".build.info"), "build").expect(".build.info");
+        let client = game.join("_forever_");
+        fs::create_dir_all(&client).expect("_forever_");
+        let addons = client.join("Interface").join("AddOns");
+        for exe in ["WOW.EXE", "Wow-ARM64.exe"] {
+            fs::write(client.join(exe), "wow").expect("exe");
+            assert_eq!(validate_addons_location(&addons), Ok(()), "{exe}");
+            fs::remove_file(client.join(exe)).expect("remove exe");
+        }
+        fs::write(client.join("WowCrashReporter.txt"), "log").expect("txt");
+        assert!(validate_addons_location(&addons).is_err());
+    }
+
+    #[test]
+    fn another_spelling_of_a_folder_that_does_not_exist_yet_is_fine() {
+        let temp = tempdir().expect("tempdir");
+        let addons = create_never_started_client(temp.path(), "_forever_");
+        let client_dir = addons.parent().and_then(Path::parent).expect("client");
+        let lower = client_dir.join("interface").join("addons");
+
+        assert_eq!(validate_addons_location(&lower), Ok(()));
+        assert_eq!(create_missing_addons_dir(&lower), Ok(true));
+        assert!(lower.is_dir());
+    }
+
+    #[test]
     fn never_creates_a_second_interface_spelled_another_way() {
         let temp = tempdir().expect("tempdir");
         let addons = create_never_started_client(temp.path(), "_forever_");
@@ -905,6 +980,11 @@ mod tests {
         assert!(validate_addons_location(&addons).is_err());
         assert_eq!(create_missing_addons_dir(&addons), Ok(false));
         assert!(!client_dir.join("Interface").exists());
+
+        // A file spelled another way blocks it the same.
+        fs::remove_dir(client_dir.join("interface")).expect("remove interface");
+        fs::write(client_dir.join("INTERFACE"), "file").expect("file");
+        assert!(validate_addons_location(&addons).is_err());
     }
 
     #[cfg(unix)]

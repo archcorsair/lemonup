@@ -549,7 +549,11 @@ impl App {
             ));
         }
         lemonup_core::create_missing_addons_dir(addon_dir)
-            .map_err(|error| format!("couldn't create the AddOns folder ({error})."))?;
+            .map_err(|error| {
+                format!(
+                    "couldn't create the AddOns folder ({error}). Start the game once to make it, then try again."
+                )
+            })?;
         if !addon_dir.is_dir() {
             let reason = lemonup_core::validate_addons_location(addon_dir)
                 .err()
