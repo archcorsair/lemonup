@@ -1066,3 +1066,25 @@ fn a_check_marks_addons_you_have_and_the_dot_wins_once_selected() {
     assert!(text.contains("● Bagnon"), "{text}");
     assert!(!text.contains("✓ Bagnon"), "{text}");
 }
+
+#[test]
+fn a_rate_limit_in_a_run_says_when_it_ends() {
+    let mut app = install_app();
+    search(&mut app, "known", vec![]);
+    mark(&mut app, "Known Raid Tools");
+    press(&mut app, KeyCode::Enter);
+    pump(&mut app);
+    let request =
+        crate::app::direct_install::known_direct_request(&app.known_addons[0]).expect("request");
+    let until = time::OffsetDateTime::now_utc() + time::Duration::minutes(20);
+    apply_all(
+        &mut app,
+        AppMessage::BackgroundTask(AppTaskEvent::DirectInstallFinished {
+            request,
+            result: Err(SourceError::slow_down("test", Some(until))),
+        }),
+    );
+    pump(&mut app);
+    let text = screen(&mut app);
+    assert!(text.contains("GitHub is rate limited"), "{text}");
+}

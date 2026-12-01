@@ -9,7 +9,7 @@ use std::collections::VecDeque;
 use lemonup_core::known_addons::{KnownAddon, KnownSource};
 
 use super::direct_install::known_direct_request;
-use super::render_install_search::{InstalledCopy, install_error_advice};
+use super::render_install_search::{InstalledCopy, install_error_advice, rate_limited_advice};
 use super::{
     App, AppAction, DetailMode, PendingWagoInstallRequest, SearchInstallState, SearchPaneState,
     StatusKind, WagoInstallSource,
@@ -416,8 +416,17 @@ impl App {
         provider: &str,
         github_token: Option<GithubTokenSource>,
     ) -> SearchPaneState {
-        let advice =
-            install_error_advice(error.kind, provider, error.clash.as_deref(), github_token);
+        // A rate limit names when it ends, as a single install's failure does.
+        let advice = rate_limited_advice(
+            error.kind,
+            provider,
+            error.retry_at,
+            github_token,
+            time::OffsetDateTime::now_utc(),
+        )
+        .unwrap_or_else(|| {
+            install_error_advice(error.kind, provider, error.clash.as_deref(), github_token)
+        });
         let mut pane = self.search_pane.clone();
         let Some(batch) = pane.batch.as_mut() else {
             return pane;
