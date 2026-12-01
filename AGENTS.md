@@ -99,6 +99,9 @@ Start with `README.md`, then `docs/manual-testing.md` for testing against a sand
 - Add an addon to `known_addons.toml` only after checking that the repository is the author's own
   and that its latest release has a zip for each listed game. Take `github_id` from the GitHub
   API: `gh api repos/OWNER/REPO --jq .id`.
+- A Wago.io, WoWInterface or TukUI entry is only a Pick and needs a `pick` line. Add one only after
+  checking that its source has a current release for each listed game. Take `wago_id` from the
+  Wago.io API or the addon page.
 
 ## Writing
 

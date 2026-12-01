@@ -1,18 +1,105 @@
 # Addons LemonUp knows by name, vetted by hand. See AGENTS.md before adding one.
 # A GitHub entry installs from that repository. `github_id` is GitHub's numeric repository id.
 # A CurseForge-only entry is shown in Install search but cannot be installed.
+# `pick` makes an entry one of the Picks for its games: one line on why, shown in Install
+# before anything is typed, in this file's order. Wago.io (`wago` slug and `wago_id`),
+# WoWInterface (`wowinterface` id) and TukUI (`tukui` slug) entries are only Picks.
 
 [[addon]]
 name = "OpenMap"
 github = "openmap-world/openmap"
 github_id = 1442012554
 games = ["forever", "retail"]
+pick = "One seamless world map with every zone stitched together. Questie keeps working."
 
 [[addon]]
 name = "Forever Loot Sparkles"
 github = "svengabr/ForeverLootSparkles"
 github_id = 1406354078
 games = ["forever"]
+pick = "Keeps the sparkle on lootable quest items, even after a graphics change resets it."
+
+[[addon]]
+name = "Dungeon Journal"
+wago = "dungeon-journal"
+wago_id = "BKpE3yGE"
+games = ["forever"]
+pick = "Boss, loot and quest journal for the Classic dungeons."
+
+[[addon]]
+name = "LayerSwap"
+wago = "layerswap"
+wago_id = "BKpEqZGE"
+games = ["forever"]
+pick = "Shows the layer you're on and finds someone to swap you. Type /ls."
+
+[[addon]]
+name = "What's Training?"
+wowinterface = 25031
+games = ["forever"]
+pick = "Lists the spells waiting for you at your class trainer."
+
+[[addon]]
+name = "EllesmereUI: Standalone AuraBuff Reminders"
+wago = "eui-aurabuff"
+wago_id = "BNBmbLGx"
+games = ["forever"]
+pick = "Reminds you of missing buffs, consumables and talents, without the rest of EllesmereUI."
+
+[[addon]]
+name = "Baganator"
+wago = "baganator"
+wago_id = "4N2kdZ6L"
+games = ["retail"]
+pick = "One combined bag with search and sorting, plus your bank and other characters' bags."
+
+[[addon]]
+name = "Auctionator"
+wago = "auctionator"
+wago_id = "rN4k3xGD"
+games = ["retail"]
+pick = "Faster Auction House searches, posting and price history."
+
+[[addon]]
+name = "Premade Groups Filter"
+wago = "premade-groups-filter"
+wago_id = "BO67g063"
+games = ["retail"]
+pick = "Filters the Group Finder by score, roles and more."
+
+[[addon]]
+name = "HandyNotes: Midnight Treasures and Rares"
+wago = "handynotes-midnight"
+wago_id = "kGr0me6y"
+games = ["retail"]
+pick = "Treasures and rares for the current expansion, on your map."
+
+[[addon]]
+name = "Clique"
+wago = "clique"
+wago_id = "Mj6jLxGR"
+games = ["retail"]
+pick = "Click-casting on unit and raid frames."
+
+[[addon]]
+name = "Dialogue UI"
+wago = "dui"
+wago_id = "bGoMjq60"
+games = ["retail"]
+pick = "Replaces quest and NPC dialogue windows with a cleaner, readable one."
+
+[[addon]]
+name = "SavedInstances"
+wago = "savedinstances"
+wago_id = "RaN0W3Gj"
+games = ["retail"]
+pick = "Tracks lockouts, currencies and weekly progress across all your characters."
+
+[[addon]]
+name = "ElvUI"
+tukui = "elvui"
+games = ["forever", "retail"]
+pick = "A full replacement for the game's interface, set up in a few clicks."
 
 [[addon]]
 name = "Leatrix Plus"
