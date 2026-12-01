@@ -9606,6 +9606,7 @@ fn dashboard_update_status_message(
             name_list(failed_names, summary.errors)
         ));
     } else if summary.up_to_date > 0
+        && outcome.rate_limited_folders.is_empty()
         && summary.skipped_manual == 0
         && summary.skipped_no_api_key == 0
         && summary.remote_older == 0
@@ -15344,6 +15345,20 @@ games = ["forever"]
             super::dashboard_update_status_message(&limited, &names(&["Pawn"])),
             "Updated 2 addons · 1 failed: Pawn · skipped 3 on GitHub: rate limited, try again \
              in a few minutes"
+        );
+        // The rest up to date and one stopped by a rate limit: not "Everything is up to date".
+        let mut stopped = outcome(0, 1);
+        stopped.summary.up_to_date = 4;
+        stopped.rate_limited = vec![crate::source_pause::LimitedSource {
+            source: SourceKind::GitHub,
+            retry_at: None,
+            skipped: 1,
+            addons: 1,
+        }];
+        stopped.rate_limited_folders = names(&["WeakAuras"]);
+        assert_eq!(
+            super::dashboard_update_status_message(&stopped, &[]),
+            "Nothing was updated · skipped 1 on GitHub: rate limited, try again in a few minutes"
         );
     }
 

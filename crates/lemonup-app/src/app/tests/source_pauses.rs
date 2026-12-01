@@ -102,6 +102,32 @@ fn details_stop_saying_rate_limited_once_a_new_token_ends_the_pause() {
 }
 
 #[test]
+fn removing_the_github_token_ends_githubs_pause_too() {
+    let dir = tempdir().expect("tempdir");
+    let mut app = app_for_tests(ShellMode::Dashboard);
+    let mut with_token = app.config_pane.draft.clone();
+    with_token.github_token = Some("ghp_saved_token".to_string());
+    app.apply(AppAction::SetPersistedConfig(with_token.clone()));
+    // Paused while the saved token was sent.
+    let file = pause_github(&dir, OffsetDateTime::now_utc());
+    assert!(
+        read_source_pauses(&file)
+            .pauses
+            .contains_key(&SourceKind::GitHub)
+    );
+
+    // Without it, requests go out with GITHUB_TOKEN or none, which have their own limits.
+    let mut without = with_token;
+    without.github_token = None;
+    app.apply(AppAction::SetPersistedConfig(without));
+    assert!(
+        !read_source_pauses(&file)
+            .pauses
+            .contains_key(&SourceKind::GitHub)
+    );
+}
+
+#[test]
 fn a_new_github_token_ends_githubs_pause() {
     let dir = tempdir().expect("tempdir");
     let file = pause_github(&dir, OffsetDateTime::now_utc());
