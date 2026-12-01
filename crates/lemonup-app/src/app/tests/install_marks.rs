@@ -556,13 +556,19 @@ fn after_a_link_installs_with_addons_selected_enter_says_it_installs_them() {
 }
 
 #[test]
-fn space_on_a_row_that_cannot_be_selected_types_in_the_box() {
+fn space_on_a_row_that_cannot_be_selected_says_why_and_stays_in_the_results() {
     let mut app = install_app();
     search(&mut app, "known", vec![]);
     mark(&mut app, "Known Bags");
     assert!(app.search_pane.marks.is_empty());
-    assert_eq!(app.search_pane.focus, SearchFocus::Box);
-    assert!(app.search_pane.query.value().contains(' '));
+    assert_eq!(app.search_pane.focus, SearchFocus::Results);
+    assert!(!app.search_pane.query.value().contains(' '));
+    assert_eq!(app.status_line.kind, StatusKind::Note);
+    assert!(
+        app.status_line.text.contains("Only on CurseForge"),
+        "{:?}",
+        app.status_line
+    );
 }
 
 fn github_failed(app: &mut App, kind: SourceErrorKind) {
@@ -793,4 +799,84 @@ fn help_from_the_box_lists_space_for_the_results() {
     search(&mut app, "bags", vec![result("bagnon", "Bagnon")]);
     app.search_pane.focus = SearchFocus::Box;
     assert!(app.help_row_applies(crate::app::keymap::HelpWhen::MarkableResult));
+}
+
+#[test]
+fn the_selected_addons_stay_in_sight_while_you_search_again() {
+    let mut app = install_app();
+    search(
+        &mut app,
+        "bags",
+        vec![result("bagnon", "Bagnon"), result("adi", "AdiBags")],
+    );
+    assert!(!screen(&mut app).contains("Selected ("));
+    mark(&mut app, "Bagnon");
+    mark(&mut app, "AdiBags");
+    // Typing the next search: the rows marked earlier aren't on screen, their names are.
+    press(&mut app, KeyCode::Char('x'));
+    search(&mut app, "details", vec![result("details", "Details!")]);
+    app.search_pane.focus = SearchFocus::Box;
+    let text = screen(&mut app);
+    assert!(text.contains("● Selected (2): Bagnon, AdiBags"), "{text}");
+
+    // A wide window lists them one per row on the right instead.
+    let rows = render_rows(&mut app, 140, 30);
+    let at = |name: &str| {
+        rows.iter()
+            .position(|row| row.contains(&format!("● {name}")))
+            .unwrap_or_else(|| panic!("{name}: {rows:#?}"))
+    };
+    assert!(
+        rows.iter().any(|row| row.contains("│ Selected (2)")),
+        "{rows:#?}"
+    );
+    assert_eq!(at("AdiBags"), at("Bagnon") + 1);
+    assert!(!rows.iter().any(|row| row.contains("Selected (2): ")));
+
+    // While they install, the run's own line takes over.
+    app.search_pane.focus = SearchFocus::Results;
+    press(&mut app, KeyCode::Enter);
+    assert!(app.search_pane.batch.is_some());
+    assert!(!screen(&mut app).contains("Selected ("));
+    assert!(
+        !render_rows(&mut app, 140, 30)
+            .join("\n")
+            .contains("Selected (")
+    );
+}
+
+#[test]
+fn many_selected_addons_end_in_a_count_of_the_rest() {
+    let mut app = install_app();
+    let names: Vec<String> = (1..=40).map(|n| format!("Long Addon Name {n}")).collect();
+    search(
+        &mut app,
+        "long",
+        names
+            .iter()
+            .map(|name| result(&name.to_lowercase(), name))
+            .collect(),
+    );
+    for name in &names {
+        mark(&mut app, name);
+    }
+    let rows = render_rows(&mut app, 80, 24);
+    let line = rows
+        .iter()
+        .find(|row| row.contains("Selected (40): "))
+        .expect("the selected line");
+    assert!(line.contains("Long Addon Name 1, "), "{line}");
+    assert!(line.trim_end().ends_with("more"), "{line}");
+
+    // The rail counts the ones past the sheet's height.
+    let rows = render_rows(&mut app, 140, 30);
+    assert!(
+        rows.iter().any(|row| row.contains("● Long Addon Name 1 ")),
+        "{rows:#?}"
+    );
+    assert!(rows.iter().any(|row| row.contains("+21 more")), "{rows:#?}");
+    assert!(
+        !rows.iter().any(|row| row.contains("● Long Addon Name 40")),
+        "{rows:#?}"
+    );
 }

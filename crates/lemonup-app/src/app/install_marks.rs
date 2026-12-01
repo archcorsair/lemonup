@@ -6,7 +6,7 @@
 
 use std::collections::VecDeque;
 
-use lemonup_core::known_addons::KnownAddon;
+use lemonup_core::known_addons::{KnownAddon, KnownSource};
 
 use super::direct_install::known_direct_request;
 use super::render_install_search::{InstalledCopy, install_error_advice};
@@ -307,12 +307,26 @@ impl App {
 
     /// Space on a result: marks it, or unmarks it.
     pub(super) fn toggle_mark_actions(&self) -> Vec<AppAction> {
-        if !self.cursor_space_works() {
-            return vec![];
-        }
         let Some(result) = self.search_pane.selected_result() else {
             return vec![];
         };
+        if !self.cursor_space_works() {
+            let why = match self.search_pane.known_entry(result) {
+                Some(addon) if addon.source == KnownSource::CurseForgeOnly => {
+                    "Only on CurseForge. LemonUp can't install it.".to_string()
+                }
+                Some(_) => format!("{} is already in your addon list.", result.display_name),
+                None => format!(
+                    "{} is already in your addon list. Enter reinstalls it on its own.",
+                    result.display_name
+                ),
+            };
+            return vec![AppAction::SetStatus(self.dashboard_status_for(
+                StatusKind::Note,
+                DetailMode::Search,
+                &why,
+            ))];
+        }
         let addon = MarkedAddon {
             result: result.clone(),
             known: self.search_pane.known_entry(result).cloned(),

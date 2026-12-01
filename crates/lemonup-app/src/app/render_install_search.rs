@@ -29,6 +29,11 @@ fn search_version_width(longest: usize, table_width: u16, show_author: bool) -> 
 }
 
 /// How many terminal cells `text` takes.
+/// Columns the selected addons' rail takes, with its gap and border.
+const SELECTED_RAIL_WIDTH: u16 = 28;
+/// The narrowest sheet that shows the rail; narrower ones show a line.
+const SELECTED_RAIL_MIN_SHEET_WIDTH: u16 = 90;
+
 fn cells(text: &str) -> usize {
     Span::raw(text).width()
 }
@@ -196,6 +201,17 @@ impl App {
         let (width, max_height) = (room.width, room.clear_of_header());
         let mut body = SheetBody::new();
         body.reserve(max_height);
+        // The selected addons stay in sight: a column on the right when the
+        // sheet is wide enough, else one line pinned to its bottom.
+        let mut width = width;
+        let mut selected_rows = 0u16;
+        if let Some(rail) = self.search_selected_rail(width, max_height) {
+            body.rail(SELECTED_RAIL_WIDTH, rail);
+            width = width.saturating_sub(SELECTED_RAIL_WIDTH).max(1);
+        } else if let Some(line) = self.search_selected_line(width) {
+            selected_rows = 1;
+            body.footer(vec![line]).footer_at_bottom();
+        }
         body.widget(3, |area, buffer| self.render_search_input(area, buffer))
             .text(vec![self.search_hint_line()])
             .gap(1);
@@ -237,8 +253,10 @@ impl App {
         }
 
         let preview = self.search_selected_preview_lines(width);
-        // Box, hint, gap and the preview.
-        let fixed = 5u16.saturating_add(text_height(&preview, width));
+        // Box, hint, gap, the preview and the selected line.
+        let fixed = 5u16
+            .saturating_add(text_height(&preview, width))
+            .saturating_add(selected_rows);
         let needed = u16::try_from(pane.results.len())
             .unwrap_or(u16::MAX)
             .saturating_add(1);
@@ -256,6 +274,116 @@ impl App {
             body.text(preview);
         }
         body
+    }
+
+    /// The addons selected to install, on one line pinned to the bottom of
+    /// the sheet, so they stay in sight through new searches. Names that
+    /// don't fit become "+N more". None while nothing is selected, and
+    /// while a run installs them or shows how it went.
+    pub(super) fn search_selected_line(&self, width: u16) -> Option<Line<'static>> {
+        let pane = &self.search_pane;
+        if !self.selected_addons_show() {
+            return None;
+        }
+        let names: Vec<&str> = pane
+            .marks
+            .items()
+            .iter()
+            .map(|addon| addon.name())
+            .collect();
+        let label = format!("Selected ({}): ", names.len());
+        let room = usize::from(width).saturating_sub(cells(&label) + 2);
+        let more = |left: usize| {
+            if left == 0 {
+                String::new()
+            } else {
+                format!(" +{left} more")
+            }
+        };
+        let mut shown = String::new();
+        for (index, name) in names.iter().enumerate() {
+            let next = if shown.is_empty() {
+                (*name).to_string()
+            } else {
+                format!("{shown}, {name}")
+            };
+            if cells(&next) + cells(&more(names.len() - index - 1)) > room {
+                if shown.is_empty() {
+                    // Even the first name is too long: cut it short.
+                    let tail = more(names.len() - 1);
+                    shown = cut_with_ellipsis(
+                        name,
+                        room.saturating_sub(cells(&tail)),
+                        self.ui_theme.symbols.ellipsis,
+                    );
+                    shown.push_str(&tail);
+                } else {
+                    shown.push_str(&more(names.len() - index));
+                }
+                break;
+            }
+            shown = next;
+        }
+        let lemon = Style::default().fg(self.ui_theme.roles.lemon);
+        Some(Line::from(vec![
+            Span::styled("● ", lemon),
+            Span::styled(label, lemon.add_modifier(Modifier::BOLD)),
+            Span::styled(shown, Style::default().fg(self.ui_theme.roles.text)),
+        ]))
+    }
+
+    /// The addons selected to install, in a column on the right of the
+    /// sheet, one per row, so they stay in sight through new searches.
+    /// None when the sheet is too narrow for it (the line takes over), while
+    /// nothing is selected, and while a run installs them or shows how it went.
+    fn search_selected_rail(&self, width: u16, height: u16) -> Option<Vec<Line<'static>>> {
+        if width < SELECTED_RAIL_MIN_SHEET_WIDTH || !self.selected_addons_show() {
+            return None;
+        }
+        let lemon = Style::default().fg(self.ui_theme.roles.lemon);
+        // The rail's gap, border and space before the text.
+        let room = usize::from(SELECTED_RAIL_WIDTH.saturating_sub(5));
+        let items = self.search_pane.marks.items();
+        let mut lines = vec![
+            Line::from(Span::styled(
+                format!("Selected ({})", items.len()),
+                lemon.add_modifier(Modifier::BOLD),
+            )),
+            Line::from(""),
+        ];
+        // Past the sheet's height, the last row counts the rest.
+        let rows = usize::from(height).saturating_sub(lines.len()).max(1);
+        let shown = if items.len() > rows {
+            rows - 1
+        } else {
+            items.len()
+        };
+        for addon in &items[..shown] {
+            lines.push(Line::from(vec![
+                Span::styled("● ", lemon),
+                Span::raw(cut_with_ellipsis(
+                    addon.name(),
+                    room.saturating_sub(2),
+                    self.ui_theme.symbols.ellipsis,
+                )),
+            ]));
+        }
+        if shown < items.len() {
+            lines.push(Line::from(Span::styled(
+                format!("  +{} more", items.len() - shown),
+                self.ui_theme.roles.muted,
+            )));
+        }
+        Some(lines)
+    }
+
+    /// Whether the selected addons show beside the search: something is
+    /// selected, and no run is installing them or showing how it went.
+    fn selected_addons_show(&self) -> bool {
+        let pane = &self.search_pane;
+        !pane.marks.is_empty()
+            && pane.batch.is_none()
+            && !matches!(pane.install_state, SearchInstallState::BatchDone(_))
     }
 
     /// Whether typed keys go to the install box right now.

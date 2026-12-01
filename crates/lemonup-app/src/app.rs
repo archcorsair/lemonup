@@ -4780,10 +4780,9 @@ impl App {
                 // LemonUp can't install a CurseForge-only addon.
                 KeyCode::Enter if self.known_row_cannot_install() => vec![],
                 KeyCode::Enter => vec![AppMessage::SearchInstallSelected],
-                // A row that can't be installed can't be marked either.
-                KeyCode::Char(' ') if self.cursor_space_works() => {
-                    vec![AppMessage::SearchToggleMark]
-                }
+                // Space selects, and never types: on a row that can't be
+                // selected it says why instead of jumping to the box.
+                KeyCode::Char(' ') => vec![AppMessage::SearchToggleMark],
                 KeyCode::Esc if marked => vec![AppMessage::SearchClearMarks],
                 KeyCode::Esc => vec![AppMessage::DashboardCloseOverlay],
                 KeyCode::Char('?') => vec![AppMessage::DashboardOpenHelp],
