@@ -331,6 +331,7 @@ impl App {
         let quiet = matches!(
             pane.install_state,
             SearchInstallState::Success { .. }
+                | SearchInstallState::BatchDone(_)
                 | SearchInstallState::Error { .. }
                 | SearchInstallState::Checking { .. }
                 | SearchInstallState::Installing { .. }
@@ -509,17 +510,42 @@ impl App {
             ));
             vec![Line::from(spans)]
         };
+        // While marked addons install: which one of how many, and when esc
+        // stopped the run, that it stops after this one.
+        let installing = |name: &str, from: &str| {
+            let Some(batch) = &pane.batch else {
+                return working(format!("Installing {name} from {from}…"));
+            };
+            let mut lines = working(format!(
+                "Installing {} of {}: {name} from {from}…",
+                batch.position(),
+                batch.total()
+            ));
+            if batch.stopping() {
+                lines.push(Line::from(""));
+                lines.push(Line::from(Span::styled(
+                    format!("  Stopping after {name}."),
+                    self.ui_theme.roles.muted,
+                )));
+            }
+            lines
+        };
         match &pane.install_state {
             SearchInstallState::Checking { addon_name, .. }
             | SearchInstallState::Installing { addon_name, .. } => {
-                return Some(working(format!("Installing {addon_name} from Wago.io…")));
+                return Some(installing(addon_name, "Wago.io"));
             }
             SearchInstallState::InstallingDirect { request } => {
-                return Some(working(format!(
-                    "Installing {} from {}…",
-                    request.name(),
-                    request.provider.label()
-                )));
+                // A marked known addon shows by its name on the list.
+                let name = pane
+                    .batch
+                    .as_ref()
+                    .and_then(|batch| batch.current())
+                    .map_or_else(|| request.name(), |addon| addon.name().to_string());
+                return Some(installing(&name, request.provider.label()));
+            }
+            SearchInstallState::BatchDone(summary) => {
+                return Some(self.batch_summary_lines(summary, width));
             }
             SearchInstallState::ConfirmDirectReplace { name, .. } => {
                 return Some(vec![Line::from(Span::styled(
@@ -626,6 +652,117 @@ impl App {
             return Some(working(format!("Searching Wago.io for \"{query}\"…")));
         }
         None
+    }
+
+    /// How the marked addons' run went: what installed, what didn't and
+    /// why, and what enter does now.
+    fn batch_summary_lines(&self, summary: &BatchSummary, width: u16) -> Vec<Line<'static>> {
+        let roles = self.ui_theme.roles;
+        let muted = roles.muted;
+        let symbols = self.ui_theme.symbols;
+        let installed = summary.installed.len();
+        let (headline, color) = if installed == summary.total {
+            (
+                format!(
+                    "{} Installed {installed} addon{}.",
+                    symbols.done,
+                    plural_suffix(installed)
+                ),
+                roles.green,
+            )
+        } else if installed == 0 {
+            (
+                format!("! Installed none of the {}.", summary.total),
+                roles.red,
+            )
+        } else {
+            (
+                format!("! Installed {installed} of {}.", summary.total),
+                roles.amber,
+            )
+        };
+        let mut lines = vec![
+            Line::from(Span::styled(
+                headline,
+                Style::default().fg(color).add_modifier(Modifier::BOLD),
+            )),
+            Line::from(""),
+        ];
+        let mut details = Vec::new();
+        for failure in &summary.failed {
+            details.push(Line::from(vec![
+                Span::styled(
+                    format!("  {} ", symbols.failed),
+                    Style::default().fg(roles.red),
+                ),
+                Span::styled(
+                    format!("{}: ", failure.name),
+                    Style::default().fg(roles.text).add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(failure.advice.clone()),
+            ]));
+        }
+        if !summary.skipped.is_empty() {
+            details.push(Line::from(Span::styled(
+                format!("  Kept your copy: {}", summary.skipped.join(", ")),
+                muted,
+            )));
+        }
+        if !summary.not_tried.is_empty() {
+            details.push(Line::from(Span::styled(
+                format!("  Not tried: {}", summary.not_tried.join(", ")),
+                muted,
+            )));
+        }
+        for warning in &summary.warnings {
+            details.push(Line::from(Span::styled(
+                format!("  {warning}"),
+                Style::default().fg(roles.amber),
+            )));
+        }
+        if !details.is_empty() {
+            lines.extend(wrap_lines_hanging(&details, width, 4));
+            lines.push(Line::from(""));
+        }
+        if installed > 0 {
+            let title = Style::default().fg(roles.text).add_modifier(Modifier::BOLD);
+            let (they, them) = if installed == 1 {
+                ("It's", "it")
+            } else {
+                ("They're", "them")
+            };
+            let reload = Line::from(vec![
+                Span::raw(format!(
+                    "  {they} in your addon list now. Reload the game interface ("
+                )),
+                Span::styled("/reload", title),
+                Span::raw(format!(") to use {them}.")),
+            ]);
+            lines.extend(wrap_lines_hanging(&[reload], width, 2));
+            lines.push(Line::from(""));
+        }
+        let mut keys = self.body_keys_line(&[
+            ("enter", self.batch_done_enter_label(), true),
+            ("esc", "back to my addons", false),
+        ]);
+        keys.spans.insert(0, Span::raw("  "));
+        lines.push(keys);
+        lines
+    }
+
+    /// What enter does once a run is over: the addons still marked are the
+    /// ones that failed or were never tried.
+    pub(super) fn batch_done_enter_label(&self) -> &'static str {
+        let SearchInstallState::BatchDone(summary) = &self.search_pane.install_state else {
+            return "install another";
+        };
+        if self.search_pane.marks.is_empty() {
+            "install another"
+        } else if summary.failed.is_empty() {
+            "install the rest"
+        } else {
+            "try again"
+        }
     }
 
     /// No results yet: the things you can type, or why a search found none.
@@ -765,9 +902,16 @@ impl App {
                 .as_deref()
                 .or_else(|| result.authors.first().map(String::as_str))
                 .unwrap_or("");
+            // The cursor's bar, then the dot of a marked row.
+            let marked = pane.is_marked(&result.id);
             let mut cells = vec![Cell::from(Line::from(vec![
                 Span::styled(
-                    if selected { "▌ " } else { "  " },
+                    match (selected, marked) {
+                        (true, true) => "▌●",
+                        (true, false) => "▌ ",
+                        (false, true) => " ●",
+                        (false, false) => "  ",
+                    },
                     Style::default().fg(self.ui_theme.roles.lemon),
                 ),
                 Span::styled(
