@@ -1563,12 +1563,61 @@ fn the_cursor_row_stays_in_view_as_it_moves_down_the_results() {
     for (width, height) in [(80, 24), (140, 40)] {
         for (index, name) in names.iter().enumerate() {
             app.search_pane.selected_result = Some(index);
-            let text = render_rows(&mut app, width, height).join("\n");
+            let rows = render_rows(&mut app, width, height);
+            let text = rows.join("\n");
             assert!(
                 text.lines()
                     .any(|line| line.contains('▌') && line.contains(name.as_str())),
                 "{width}x{height}, cursor on {name}:\n{text}"
             );
+            // The rule stays under the header, and the shown rows and the
+            // two "more" counts add up to every result.
+            let header = rows
+                .iter()
+                .position(|line| line.contains("Downloads") && line.contains("Version"))
+                .expect("header");
+            assert!(rows[header + 1].contains("──────────"), "{text}");
+            let count = |marker: &str| {
+                rows.iter()
+                    .find_map(|line| {
+                        let rest = line.split(marker).nth(1)?;
+                        rest.split_whitespace().next()?.parse::<usize>().ok()
+                    })
+                    .unwrap_or(0)
+            };
+            // Result rows show their version.
+            let shown = rows.iter().filter(|line| line.contains("1.0.0")).count();
+            assert_eq!(count("↑ ") + shown + count("↓ "), 30, "{text}");
         }
     }
+}
+
+#[test]
+fn the_box_looks_quiet_for_the_whole_run_and_wakes_after_it() {
+    use ratatui::{buffer::Buffer, layout::Rect};
+    let mut app = install_app();
+    let names = vec!["Bagnon".to_string(), "AdiBags".to_string()];
+    start_run_of(&mut app, &names);
+    pump(&mut app);
+    wago_installed(&mut app, "bagnon", "Bagnon");
+    app.search_pane.focus = SearchFocus::Box;
+    let roles = app.ui_theme.roles;
+    let draw = |app: &App| {
+        let area = Rect::new(0, 0, 40, 3);
+        let mut buffer = Buffer::empty(area);
+        app.render_search_input(area, &mut buffer);
+        (buffer[(0, 0)].fg, buffer[(1, 1)].fg)
+    };
+    // Between two installs: no lemon border, the text dimmed.
+    assert!(!app.install_running());
+    let (border, text) = draw(&app);
+    assert_eq!(border, roles.border);
+    assert_eq!(Some(text), roles.muted.fg);
+
+    pump(&mut app);
+    wago_installed(&mut app, "adibags", "AdiBags");
+    pump(&mut app);
+    assert!(app.search_pane.batch.is_none());
+    let (border, _) = draw(&app);
+    assert_eq!(border, roles.lemon);
 }
