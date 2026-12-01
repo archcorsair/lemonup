@@ -1420,6 +1420,29 @@ mod tests {
     }
 
     #[test]
+    fn every_wago_pick_on_the_real_known_addons_list_parses_back_to_its_slug() {
+        let mut entries = 0;
+        for addon in lemonup_core::known_addons::known_addons() {
+            let lemonup_core::known_addons::KnownSource::Wago { slug, .. } = &addon.source else {
+                continue;
+            };
+            entries += 1;
+            let link = format!("https://addons.wago.io/addons/{slug}");
+            assert_eq!(
+                parse_wago_target(&link).as_deref(),
+                Ok(slug.as_str()),
+                "{link}"
+            );
+            assert_eq!(
+                parse_wago_target(slug).as_deref(),
+                Ok(slug.as_str()),
+                "{slug}"
+            );
+        }
+        assert!(entries > 0);
+    }
+
+    #[test]
     fn parse_wago_target_accepts_slug_or_wago_url() {
         assert_eq!(parse_wago_target("details").expect("slug"), "details");
         assert_eq!(

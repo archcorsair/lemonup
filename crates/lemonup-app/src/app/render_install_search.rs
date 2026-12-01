@@ -969,13 +969,22 @@ impl App {
     /// Under a known addon's name: its repository, and the line about a
     /// copy that isn't linked when one has its name. A linked copy gets no
     /// line, because a GitHub install won't replace a linked addon's folders.
-    fn known_preview_lines(&self, addon: &KnownAddon) -> Vec<Line<'static>> {
+    pub(super) fn known_preview_lines(&self, addon: &KnownAddon) -> Vec<Line<'static>> {
         let muted = self.ui_theme.roles.muted;
-        let KnownSource::GitHub { owner, repo, .. } = &addon.source else {
-            return vec![Line::from(Span::styled(
-                "Only on CurseForge. LemonUp can't install it.",
-                muted,
-            ))];
+        let (owner, repo) = match &addon.source {
+            KnownSource::GitHub { owner, repo, .. } => (owner, repo),
+            KnownSource::CurseForgeOnly => {
+                return vec![Line::from(Span::styled(
+                    "Only on CurseForge. LemonUp can't install it.",
+                    muted,
+                ))];
+            }
+            // Search doesn't list Wago.io, WoWInterface or TukUI entries.
+            KnownSource::Wago { .. }
+            | KnownSource::WowInterface { .. }
+            | KnownSource::Tukui { .. } => {
+                return Vec::new();
+            }
         };
         let mut lines = vec![Line::from(Span::styled(
             format!("github.com/{owner}/{repo}"),
@@ -990,10 +999,10 @@ impl App {
         lines
     }
 
-    /// Whether the cursor is on a known addon LemonUp can't install: a
-    /// CurseForge-only one, or one whose repository is already linked, since
-    /// a GitHub install won't replace a linked addon's folders. Enter does
-    /// nothing there.
+    /// Whether the cursor is on a known addon LemonUp can't install from
+    /// here: anything but a GitHub entry, or one whose repository is already
+    /// linked, since a GitHub install won't replace a linked addon's folders.
+    /// Enter does nothing there.
     pub(super) fn known_row_cannot_install(&self) -> bool {
         self.search_pane
             .selected_known_entry()
@@ -1001,7 +1010,8 @@ impl App {
     }
 
     pub(super) fn known_addon_installable(&self, addon: &KnownAddon) -> bool {
-        addon.source != KnownSource::CurseForgeOnly && !self.linked_known_addon(addon)
+        // Only GitHub entries install from a known row.
+        matches!(addon.source, KnownSource::GitHub { .. }) && !self.linked_known_addon(addon)
     }
 
     /// Whether an addon in the list is linked to the known addon's GitHub

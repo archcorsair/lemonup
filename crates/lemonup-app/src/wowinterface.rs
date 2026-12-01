@@ -872,6 +872,28 @@ mod tests {
     }
 
     #[test]
+    fn every_wowinterface_pick_on_the_real_known_addons_list_parses_back_to_its_id() {
+        let mut entries = 0;
+        for addon in lemonup_core::known_addons::known_addons() {
+            let lemonup_core::known_addons::KnownSource::WowInterface { id } = &addon.source else {
+                continue;
+            };
+            entries += 1;
+            let link = format!("https://www.wowinterface.com/downloads/info{id}.html");
+            assert_eq!(
+                parse_wowinterface_target(&link),
+                Ok(id.to_string()),
+                "{link}"
+            );
+            assert_eq!(
+                super::normalize_wowinterface_install_target(&id.to_string()),
+                Ok(id.to_string())
+            );
+        }
+        assert!(entries > 0);
+    }
+
+    #[test]
     fn parse_wowinterface_target_accepts_common_urls() {
         assert_eq!(
             parse_wowinterface_target(
