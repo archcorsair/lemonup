@@ -16,7 +16,8 @@ use time::OffsetDateTime;
 use zip::ZipArchive;
 
 use crate::archive::safe_entry_relative_path;
-use crate::source_error::SourceError;
+use crate::install_run::{Applied, InstalledPackage, PreparedInstall, ReplaceQuestion};
+use crate::source_error::{SourceError, SourceErrorKind};
 
 const API_BASE: &str = "https://addons.wago.io";
 const EXTERNAL_PATH: &str = "/api/external";
@@ -516,6 +517,81 @@ pub(crate) async fn prepare_wago_update(
             .map(WagoUpdateSummary::outcome)
         },
     ))
+}
+
+/// The network part of a Wago.io install: what Wago.io lists for the AddOns folder's `flavor`,
+/// then the package. Touches neither the database nor the AddOns folder.
+///
+/// Applying it asks first when folders are in the way or the addon is installed already (a
+/// reinstall), exactly as `inspect_wago_install_target` decides, and replaces only the
+/// folders the person said yes to. Folders in the way that the yes did not name ask again.
+pub(crate) async fn prepare_wago_install(
+    client: Client,
+    target: String,
+    api_key: String,
+    flavor: GameFlavor,
+) -> Result<PreparedInstall, SourceError> {
+    let addon_id = parse_wago_target(&target)?;
+    let resolved = resolve_wago_release(
+        &client,
+        &addon_id,
+        &api_key,
+        flavor,
+        Some(WagoStability::Stable),
+    )
+    .await?;
+    let bytes = download_wago_release_bytes(&client, &resolved.download_url, &api_key).await?;
+    Ok(PreparedInstall::new(
+        bytes,
+        wago_package_apply(resolved.addon, resolved.stability),
+    ))
+}
+
+/// Applies a downloaded Wago.io package of `addon`, for [`prepare_wago_install`]. Its last
+/// argument is the folders the person said yes to replacing, `None` when nobody was asked.
+fn wago_package_apply(
+    addon: WagoAddonSummary,
+    stability: WagoStability,
+) -> impl Fn(&mut StateDatabase, &Path, &[u8], Option<&[String]>) -> Result<Applied, SourceError>
++ Send
++ 'static {
+    move |database, addon_dir, bytes, agreed| {
+        let inspect = |database: &StateDatabase| {
+            inspect_downloaded_wago_addon(database, addon_dir, &addon, bytes, stability)
+        };
+        let asks = |inspection: WagoInstallInspection| {
+            Applied::Asks(ReplaceQuestion {
+                name: inspection.addon_name,
+                folders: inspection.existing_folders,
+            })
+        };
+        if agreed.is_none() {
+            let inspection = inspect(database)?;
+            if inspection.requires_confirmation() {
+                return Ok(asks(inspection));
+            }
+        }
+        match install_downloaded_wago_addon(
+            database,
+            addon_dir,
+            &addon,
+            bytes,
+            stability,
+            false,
+            agreed.unwrap_or_default(),
+        ) {
+            Ok(summary) => Ok(Applied::Installed(InstalledPackage {
+                name: summary.addon_name,
+                parent_folder: summary.parent_folder,
+                folders: summary.installed_folders,
+            })),
+            // The folders in the way are not the ones the yes named: asked again.
+            Err(error) if error.kind == SourceErrorKind::FoldersInTheWay => {
+                inspect(database).map(asks)
+            }
+            Err(error) => Err(error),
+        }
+    }
 }
 
 fn install_downloaded_wago_addon(
@@ -2391,5 +2467,127 @@ mod tests {
         let key = super::resolve_wago_api_key_with(&store, &state, Some("env".to_string()))
             .expect("resolve");
         assert!(key.as_deref() == Some("shared-test-key"));
+    }
+
+    /// A retail AddOns folder in `temp`, with `not_linked` folders already in it.
+    fn game_with(
+        temp: &tempfile::TempDir,
+        not_linked: &[&str],
+    ) -> (std::path::PathBuf, StateDatabase) {
+        let addon_dir = temp
+            .path()
+            .join("_retail_")
+            .join("Interface")
+            .join("AddOns");
+        fs::create_dir_all(&addon_dir).expect("create addon dir");
+        for folder in not_linked {
+            fs::create_dir_all(addon_dir.join(folder)).expect("not linked copy");
+            fs::write(addon_dir.join(folder).join("old.lua"), "-- old").expect("old file");
+        }
+        let database = StateDatabase::open(temp.path().join("state.sqlite")).expect("open db");
+        (addon_dir, database)
+    }
+
+    fn details_zip() -> Vec<u8> {
+        build_zip(&[
+            (
+                "Details/Details.toc",
+                "## Title: Details! Damage Meter\n## Version: 11.2.0\n## Interface: 110205\n",
+            ),
+            (
+                "Details_DataStorage/Details_DataStorage.toc",
+                "## Title: Details Data Storage\n## Version: 11.2.0\n## Interface: 110205\n",
+            ),
+        ])
+    }
+
+    fn asked_folders(applied: crate::install_run::Applied) -> Vec<String> {
+        match applied {
+            crate::install_run::Applied::Asks(question) => question.folders,
+            other => panic!("expected a question, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_package_of_a_run_installs_without_asking_when_nothing_is_in_the_way() {
+        let temp = tempdir().expect("tempdir");
+        let (addon_dir, mut database) = game_with(&temp, &[]);
+        let apply = super::wago_package_apply(sample_addon(), WagoStability::Stable);
+
+        let applied = apply(&mut database, &addon_dir, &details_zip(), None).expect("apply");
+        let crate::install_run::Applied::Installed(installed) = applied else {
+            panic!("expected an install, got {applied:?}");
+        };
+        assert_eq!(installed.parent_folder, "Details");
+        assert_eq!(installed.folders, ["Details", "Details_DataStorage"]);
+        assert!(addon_dir.join("Details").join("Details.toc").exists());
+        let linked = database.list_addons().expect("list addons");
+        assert_eq!(linked.len(), 1);
+        assert_eq!(linked[0].source, SourceKind::Wago);
+    }
+
+    #[test]
+    fn a_package_of_a_run_changes_nothing_for_a_copy_already_there_until_a_yes() {
+        let temp = tempdir().expect("tempdir");
+        let (addon_dir, mut database) = game_with(&temp, &["Details"]);
+        let apply = super::wago_package_apply(sample_addon(), WagoStability::Stable);
+        let bytes = details_zip();
+
+        // Nobody was asked: the question names the folder, and nothing changed.
+        let asked = asked_folders(apply(&mut database, &addon_dir, &bytes, None).expect("apply"));
+        assert_eq!(asked, ["Details"]);
+        assert!(addon_dir.join("Details").join("old.lua").exists());
+        assert!(!addon_dir.join("Details").join("Details.toc").exists());
+        assert!(!addon_dir.join("Details_DataStorage").exists());
+        assert!(database.list_addons().expect("list addons").is_empty());
+
+        // A yes to those folders replaces them, from the same package.
+        let applied = apply(&mut database, &addon_dir, &bytes, Some(&asked)).expect("apply");
+        assert!(matches!(applied, crate::install_run::Applied::Installed(_)));
+        assert!(!addon_dir.join("Details").join("old.lua").exists());
+        assert!(addon_dir.join("Details").join("Details.toc").exists());
+        assert_eq!(database.list_addons().expect("list addons").len(), 1);
+    }
+
+    #[test]
+    fn a_yes_that_did_not_name_every_folder_in_the_way_asks_again_and_replaces_nothing() {
+        let temp = tempdir().expect("tempdir");
+        let (addon_dir, mut database) = game_with(&temp, &["Details", "Details_DataStorage"]);
+        let apply = super::wago_package_apply(sample_addon(), WagoStability::Stable);
+
+        // The yes was to Details only: the other folder turned up since.
+        let asked = asked_folders(
+            apply(
+                &mut database,
+                &addon_dir,
+                &details_zip(),
+                Some(&["Details".to_string()]),
+            )
+            .expect("apply"),
+        );
+        assert_eq!(asked, ["Details", "Details_DataStorage"]);
+        for folder in ["Details", "Details_DataStorage"] {
+            assert!(addon_dir.join(folder).join("old.lua").exists(), "{folder}");
+        }
+        assert!(database.list_addons().expect("list addons").is_empty());
+    }
+
+    #[test]
+    fn a_package_of_a_run_asks_before_it_reinstalls_an_addon_lemonup_installed() {
+        let temp = tempdir().expect("tempdir");
+        let (addon_dir, mut database) = game_with(&temp, &[]);
+        let apply = super::wago_package_apply(sample_addon(), WagoStability::Stable);
+        let bytes = details_zip();
+        apply(&mut database, &addon_dir, &bytes, None).expect("first install");
+        fs::write(addon_dir.join("Details").join("mine.lua"), "-- edited").expect("edit");
+
+        let asked = asked_folders(apply(&mut database, &addon_dir, &bytes, None).expect("apply"));
+        assert_eq!(asked, ["Details", "Details_DataStorage"]);
+        assert!(addon_dir.join("Details").join("mine.lua").exists());
+
+        let applied = apply(&mut database, &addon_dir, &bytes, Some(&asked)).expect("apply");
+        assert!(matches!(applied, crate::install_run::Applied::Installed(_)));
+        assert!(!addon_dir.join("Details").join("mine.lua").exists());
+        assert_eq!(database.list_addons().expect("list addons").len(), 1);
     }
 }

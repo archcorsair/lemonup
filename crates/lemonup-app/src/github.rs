@@ -5,6 +5,7 @@ use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::install_run::{Applied, InstalledPackage, PreparedInstall, ReplaceQuestion};
 use crate::source_error::{SourceError, SourceErrorKind};
 use lemonup_core::github_release::{
     ReleaseAsset, ReleaseJson, choose_release_asset, release_json_asset,
@@ -262,6 +263,57 @@ pub(crate) async fn install_github_addon_checked(
         dry_run,
         replace,
     )
+}
+
+/// The network part of a GitHub install: the repository (checked against the known addons
+/// list, see `check_known_repository`), then the package for `flavor`. Touches neither the
+/// database nor the AddOns folder.
+///
+/// Applying it replaces only the folders the person said yes to. Folders in the way that
+/// nobody agreed to ask first, naming them.
+pub(crate) async fn prepare_github_install(
+    client: Client,
+    target: String,
+    flavor: GameFlavor,
+) -> Result<PreparedInstall, SourceError> {
+    let repo = parse_github_repo_url(&target)?;
+    let resolved = fetch_github_repo(&client, &repo, flavor).await?;
+    let bytes = download_github_package_bytes(&client, &resolved).await?;
+    Ok(PreparedInstall::new(bytes, github_package_apply(resolved)))
+}
+
+/// Applies a downloaded GitHub package of `resolved`, for [`prepare_github_install`]. Its last
+/// argument is the folders the person said yes to replacing, `None` when nobody was asked.
+fn github_package_apply(
+    resolved: GithubResolvedRepo,
+) -> impl Fn(&mut StateDatabase, &Path, &[u8], Option<&[String]>) -> Result<Applied, SourceError>
++ Send
++ 'static {
+    move |database, addon_dir, bytes, agreed| match install_downloaded_github_addon(
+        database,
+        addon_dir,
+        &resolved,
+        bytes,
+        false,
+        agreed.unwrap_or_default(),
+    ) {
+        Ok(summary) => Ok(Applied::Installed(InstalledPackage {
+            name: summary.repo_name,
+            parent_folder: summary.parent_folder,
+            folders: summary.installed_folders,
+        })),
+        // Folders in the way that the yes, if there was one, did not name.
+        Err(error) if error.kind == SourceErrorKind::FoldersInTheWay => {
+            let clash = error.clash.map(|clash| *clash).unwrap_or_default();
+            Ok(Applied::Asks(ReplaceQuestion {
+                name: clash
+                    .existing_name
+                    .unwrap_or_else(|| resolved.metadata.repo.clone()),
+                folders: clash.replaceable,
+            }))
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// The version an update for `flavor` would install: the latest release's tag when it has a zip
@@ -4082,5 +4134,78 @@ games = ["forever"]
             .map(|folder| folder.name.as_str())
             .collect::<Vec<_>>();
         assert_eq!(owned, vec!["BigWigs_Core", "BigWigs_Options"]);
+    }
+
+    #[test]
+    fn a_package_of_a_run_changes_nothing_for_a_copy_already_there_until_a_yes() {
+        use crate::install_run::Applied;
+        let temp = tempdir().expect("tempdir");
+        let addon_dir = temp
+            .path()
+            .join("_retail_")
+            .join("Interface")
+            .join("AddOns");
+        std::fs::create_dir_all(addon_dir.join("AdiBags")).expect("not linked copy");
+        std::fs::write(addon_dir.join("AdiBags").join("old.lua"), "-- old").expect("old file");
+        let mut database = StateDatabase::open(temp.path().join("state.sqlite")).expect("open db");
+        let apply = super::github_package_apply(resolved_repo("AdiAddons", "AdiBags"));
+        let bytes = adibags_shaped_zip("-- v1");
+
+        // Nobody was asked: the question names the folder, and nothing changed.
+        let applied = apply(&mut database, &addon_dir, &bytes, None).expect("apply");
+        let Applied::Asks(question) = applied else {
+            panic!("expected a question, got {applied:?}");
+        };
+        assert_eq!(question.folders, ["AdiBags"]);
+        assert!(addon_dir.join("AdiBags").join("old.lua").exists());
+        assert!(!addon_dir.join("AdiBags").join("AdiBags.toc").exists());
+        assert!(database.list_addons().expect("list").is_empty());
+
+        // A yes to that folder replaces it, from the same package.
+        let applied =
+            apply(&mut database, &addon_dir, &bytes, Some(&question.folders)).expect("apply");
+        let Applied::Installed(installed) = applied else {
+            panic!("expected an install, got {applied:?}");
+        };
+        assert_eq!(installed.parent_folder, "AdiBags");
+        assert!(installed.folders.contains(&"AdiBags".to_string()));
+        assert!(!addon_dir.join("AdiBags").join("old.lua").exists());
+        assert!(addon_dir.join("AdiBags").join("AdiBags.toc").exists());
+        let linked = database
+            .get_addon_by_folder("AdiBags")
+            .expect("get addon")
+            .expect("linked");
+        assert_eq!(linked.source, SourceKind::GitHub);
+    }
+
+    #[test]
+    fn a_package_of_a_run_installs_without_asking_and_never_takes_a_linked_addons_folder() {
+        use crate::install_run::Applied;
+        let temp = tempdir().expect("tempdir");
+        let addon_dir = temp
+            .path()
+            .join("_retail_")
+            .join("Interface")
+            .join("AddOns");
+        std::fs::create_dir_all(&addon_dir).expect("addons");
+        let mut database = StateDatabase::open(temp.path().join("state.sqlite")).expect("open db");
+        let bytes = adibags_shaped_zip("-- v1");
+
+        let apply = super::github_package_apply(resolved_repo("AdiAddons", "AdiBags"));
+        let applied = apply(&mut database, &addon_dir, &bytes, None).expect("apply");
+        assert!(matches!(applied, Applied::Installed(_)), "{applied:?}");
+
+        // Another repository's package with the same folders: they belong to the addon
+        // installed first, so it fails, even after a yes that named them.
+        let other = super::github_package_apply(resolved_repo("Someone", "OtherBags"));
+        for agreed in [None, Some(vec!["AdiBags".to_string()])] {
+            let error = other(&mut database, &addon_dir, &bytes, agreed.as_deref())
+                .expect_err("a linked addon's folder");
+            assert_eq!(
+                error.kind,
+                crate::source_error::SourceErrorKind::FoldersOfLinkedAddon
+            );
+        }
+        assert_eq!(database.list_addons().expect("list").len(), 1);
     }
 }

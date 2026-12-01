@@ -8,6 +8,7 @@ mod event;
 mod find;
 mod github;
 mod http;
+mod install_run;
 mod lemonup_release;
 mod onboarding;
 mod output;

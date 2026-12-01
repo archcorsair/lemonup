@@ -7,8 +7,8 @@ use crate::app::{
     BackupPaneState, ConfigPaneState, CurseForgeAction, DashboardJobStep, DashboardJobUiState,
     DashboardSortColumn, DashboardUndoDeleteState, DashboardUpdateRunSummary, DetailMode,
     DirectInstallRequest, FindAction, FooterKeyPulse, GamesAction, HeldUpdates, HelpContext,
-    InstallPaneState, PendingWagoInstallRequest, SearchPaneState, StatusMessage, TocApplyRequest,
-    TocEditPane, WagoInstallConfirmation,
+    InstallPaneState, InstallRunAction, PendingWagoInstallRequest, SearchPaneState, StatusMessage,
+    TocApplyRequest, TocEditPane, WagoInstallConfirmation,
 };
 use crate::drift::DriftReport;
 use crate::onboarding::OnboardingState;
@@ -23,6 +23,9 @@ pub enum AppAction {
     Find(FindAction),
     /// The question to mark addons Ignored in CurseForge, and its answer.
     CurseForge(CurseForgeAction),
+    /// What a run of the selected addons does: its downloads, and the
+    /// packages it keeps for its questions.
+    InstallRun(InstallRunAction),
     /// Leaves setup that was adding a game, back to the Switch game sheet.
     CancelAddingGame,
     /// Opens or closes the "quit while updating?" question.

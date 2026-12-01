@@ -36,7 +36,7 @@ fn app_on(addons: PathBuf, record: &Path) -> App {
 /// A synthetic `_retail_` game whose CurseForge record has one named entry,
 /// not Ignored, for each `(name, folders)`. Its install path is the flavor
 /// folder, or `elsewhere` (a copy of the game folder keeps the GUID).
-fn named_game(
+pub(super) fn named_game(
     entries: &[(&str, &[&str])],
     elsewhere: Option<&str>,
 ) -> (tempfile::TempDir, PathBuf, PathBuf) {

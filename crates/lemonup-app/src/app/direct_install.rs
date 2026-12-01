@@ -185,7 +185,9 @@ fn looks_like_url(value: &str) -> bool {
 impl App {
     /// Whether an install from the Install sheet (Wago.io or direct) is running.
     pub(super) fn install_running(&self) -> bool {
-        self.wago_install_in_progress || self.direct_install_in_progress
+        self.wago_install_in_progress
+            || self.direct_install_in_progress
+            || self.install_run.is_some()
     }
 
     /// Why an install can't start now: another install, or an update,
@@ -193,7 +195,7 @@ impl App {
     pub(super) fn install_busy_status(&self) -> Option<&'static str> {
         if self.wago_install_in_progress {
             Some("A Wago.io install is already running")
-        } else if self.direct_install_in_progress {
+        } else if self.direct_install_in_progress || self.install_run.is_some() {
             Some("an addon install is already running")
         } else if self.dashboard.update_in_progress() {
             Some("Wait for the update to finish first.")
