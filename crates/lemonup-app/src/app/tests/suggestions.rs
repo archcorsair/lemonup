@@ -476,3 +476,146 @@ fn the_lists_fit_at_80x24_and_say_how_many_rows_are_out_of_sight() {
     let text = screen(&mut app, 160, 50);
     assert!(text.contains("Popular on WoWInterface"), "{text}");
 }
+
+#[test]
+fn opening_install_again_while_it_works_shows_the_new_rows() {
+    let mut app = suggestions_app();
+    open_install(&mut app);
+    let mut answer = answer(
+        WagoPopular::Failed(SourceErrorKind::NoConnection),
+        Err(SourceErrorKind::NoConnection),
+    );
+    // TukUI doesn't list ElvUI: three rows.
+    answer.tukui = Ok(Vec::new());
+    loaded(&mut app, answer);
+    assert_eq!(app.search_pane.results.len(), 3);
+    // Install reopens while something runs, and the sources are asked again
+    // because they failed: the rows are the new Picks, all four of them.
+    app.search_pane.in_progress = true;
+    assert_eq!(open_install(&mut app).len(), 1);
+    app.search_pane.in_progress = false;
+    assert_eq!(app.search_pane.results.len(), 4);
+    let text = screen(&mut app, 80, 24);
+    assert!(text.contains("ElvUI"), "{text}");
+}
+
+#[test]
+fn saving_a_key_from_a_wago_pick_asks_wago_for_its_list() {
+    let mut app = suggestions_app();
+    app.wago_api_key = None;
+    let config = tempfile::tempdir().expect("tempdir");
+    app.config_store = ConfigStore::new(config.path().join("config.toml"));
+    open_install(&mut app);
+    loaded(
+        &mut app,
+        answer(
+            WagoPopular::NoKey,
+            Ok(WowiSuggestions {
+                popular: Vec::new(),
+                picks: Vec::new(),
+            }),
+        ),
+    );
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Enter);
+    assert!(app.search_pane.key_box.is_some());
+    for character in "abc".chars() {
+        press(&mut app, KeyCode::Char(character));
+    }
+    let actions = app.update(AppMessage::SearchSaveKey);
+    assert!(
+        actions.contains(&AppAction::StartSuggestions {
+            flavor: GameFlavor::Retail,
+            api_key: Some("abc".to_string()),
+        }),
+        "{actions:?}"
+    );
+    for action in actions {
+        if !matches!(action, AppAction::StartSuggestions { .. }) {
+            app.apply(action);
+        }
+    }
+    // The lists are asked for again, under the spinner.
+    assert!(app.search_pane.showing_suggestions);
+    let text = screen(&mut app, 80, 24);
+    assert!(text.contains("Loading popular addons"), "{text}");
+    assert!(!text.contains("Add your Wago.io key"), "{text}");
+}
+
+#[test]
+fn a_row_that_goes_away_leaves_the_cursor_on_the_row_in_its_place() {
+    let mut app = suggestions_app();
+    open_install(&mut app);
+    // The cursor on ElvUI while the lists load.
+    for _ in 0..4 {
+        press(&mut app, KeyCode::Down);
+    }
+    assert_eq!(app.search_pane.selected_result, Some(3));
+    let mut answer = usual_answer();
+    answer.tukui = Ok(Vec::new());
+    loaded(&mut app, answer);
+    assert_eq!(app.search_pane.selected_result, Some(3));
+    assert_eq!(app.search_pane.results[3].id, "details");
+    assert!(app.search_pane.results_focused());
+}
+
+#[test]
+fn after_an_install_the_lists_come_back_on_the_row_you_installed() {
+    let mut app = suggestions_app();
+    open_install(&mut app);
+    loaded(&mut app, usual_answer());
+    for _ in 0..4 {
+        press(&mut app, KeyCode::Down);
+    }
+    press(&mut app, KeyCode::Char('p'));
+    press(&mut app, KeyCode::Backspace);
+    assert_eq!(app.search_pane.selected_result, Some(3));
+    // Down goes back into the lists, on that row.
+    press(&mut app, KeyCode::Down);
+    assert_eq!(app.search_pane.selected_result, Some(3));
+    press(&mut app, KeyCode::Up);
+    press(&mut app, KeyCode::Up);
+    assert_eq!(app.search_pane.selected_result, Some(1));
+    // The install finished and you're back to an idle, empty box.
+    let done = app.search_pane.finished(SearchInstallState::Idle);
+    app.apply(AppAction::SetSearchPaneState(done));
+    assert!(app.search_pane.showing_suggestions);
+    assert_eq!(app.search_pane.selected_result, Some(1));
+}
+
+#[test]
+fn the_spinner_stops_turning_once_install_closes() {
+    let mut app = suggestions_app();
+    open_install(&mut app);
+    assert!(app.has_active_animation());
+    apply_all(&mut app, AppMessage::DashboardCloseOverlay);
+    assert!(!app.has_active_animation());
+}
+
+#[test]
+fn a_selected_wowinterface_pick_installs_from_wowinterface() {
+    let mut app = suggestions_app();
+    open_install(&mut app);
+    loaded(&mut app, usual_answer());
+    app.search_pane.focus = SearchFocus::Results;
+    app.search_pane.selected_result = Some(2);
+    press(&mut app, KeyCode::Char(' '));
+    app.search_pane.focus = SearchFocus::Box;
+    press(&mut app, KeyCode::Enter);
+    assert!(app.search_pane.batch.is_some());
+    let started = app
+        .install_batch_actions()
+        .into_iter()
+        .find(|action| matches!(action, AppAction::StartDirectInstall { .. }));
+    let Some(AppAction::StartDirectInstall { request, .. }) = started else {
+        panic!("no install started");
+    };
+    assert_eq!(
+        (request.provider, request.target.as_str()),
+        (
+            crate::app::direct_install::DirectInstallProvider::Wowinterface,
+            "25031"
+        )
+    );
+}

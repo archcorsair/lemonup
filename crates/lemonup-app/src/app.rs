@@ -3134,7 +3134,7 @@ impl SearchPaneState {
     /// The addon is in the list now: the box empties for the next one.
     fn finished(&self, state: SearchInstallState) -> Self {
         let mut next = self.clone();
-        next.showing_suggestions = false;
+        next.remember_suggestions_row();
         next.query = TextInput::default();
         next.results.clear();
         next.known_rows.clear();
@@ -3161,7 +3161,7 @@ impl SearchPaneState {
     /// cleared so the overlay body shows the question and then the install progress.
     fn request_direct_install(&self, request: DirectInstallRequest) -> Self {
         let mut next = self.clone();
-        next.showing_suggestions = false;
+        next.remember_suggestions_row();
         next.key_box = None;
         next.focus = SearchFocus::Box;
         next.results.clear();
@@ -3245,7 +3245,9 @@ impl SearchPaneState {
                     .known
                     .as_ref()
                     .and_then(known_direct_request)
-                    .is_some_and(|known| known.target == request.target)
+                    .is_some_and(|known| {
+                        known.provider == request.provider && known.target == request.target
+                    })
             })
             .map(|addon| addon.id().to_string())
             .collect();

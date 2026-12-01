@@ -328,6 +328,9 @@ impl SearchPaneState {
         next.suggestions = suggestions.map(Box::new);
         if next.suggestions.is_none() && next.showing_suggestions {
             next.leave_suggestions();
+        } else if next.showing_suggestions {
+            // The rows on screen are the new suggestions' rows.
+            next.show_suggestions();
         }
         next
     }
@@ -381,28 +384,44 @@ impl SearchPaneState {
             .then(|| self.selected_result().map(|result| result.id.clone()))
             .flatten();
         let remembered = suggestions.selected;
+        let previous = self
+            .showing_suggestions
+            .then_some(self.selected_result)
+            .flatten();
         let rows = suggestions.rows();
         self.results = rows.results;
         self.known_rows = rows.known;
         self.last_query = None;
         self.known_only = false;
         self.showing_suggestions = true;
+        let last = self.results.len().checked_sub(1);
         self.selected_result = current
             .and_then(|id| self.results.iter().position(|result| result.id == id))
+            // The row the cursor was on is gone: the one now in its place.
+            .or(previous)
             .or(remembered)
-            .filter(|index| *index < self.results.len());
-        if self.results.is_empty() {
+            .and_then(|index| last.map(|last| index.min(last)));
+        if self.selected_result.is_none() {
             self.focus = SearchFocus::Box;
         }
     }
 
-    /// Typing hides the suggestions; the row the cursor was on is kept for their return.
-    fn leave_suggestions(&mut self) {
+    /// The suggestions stop showing; the row the cursor was on is kept for
+    /// their return.
+    pub(super) fn remember_suggestions_row(&mut self) {
+        if !self.showing_suggestions {
+            return;
+        }
         let selected = self.selected_result;
         if let Some(suggestions) = self.suggestions.as_mut() {
             suggestions.selected = selected;
         }
         self.showing_suggestions = false;
+    }
+
+    /// Typing hides the suggestions; the row the cursor was on is kept for their return.
+    fn leave_suggestions(&mut self) {
+        self.remember_suggestions_row();
         self.results.clear();
         self.known_rows.clear();
         self.selected_result = None;
@@ -426,11 +445,21 @@ impl App {
         &self,
         pane: SearchPaneState,
     ) -> (SearchPaneState, Option<AppAction>) {
+        self.with_suggestions_for_key(pane, self.wago_api_key.clone())
+    }
+
+    /// [`App::with_suggestions`] with `api_key` as the Wago.io key, for a key
+    /// just saved.
+    pub(super) fn with_suggestions_for_key(
+        &self,
+        pane: SearchPaneState,
+        api_key: Option<String>,
+    ) -> (SearchPaneState, Option<AppAction>) {
         if !self.config_pane.draft.show_addon_suggestions {
             return (pane.with_suggestions(None), None);
         }
         let flavor = self.search_flavor();
-        let has_key = self.wago_api_key.is_some();
+        let has_key = api_key.is_some();
         if let Some(current) = pane.suggestions.as_deref()
             && !current.needs_asking(flavor, has_key)
         {
@@ -443,10 +472,7 @@ impl App {
         {
             suggestions.selected = current.selected;
         }
-        let action = AppAction::StartSuggestions {
-            flavor,
-            api_key: self.wago_api_key.clone(),
-        };
+        let action = AppAction::StartSuggestions { flavor, api_key };
         (pane.with_suggestions(Some(suggestions)), Some(action))
     }
 
@@ -507,6 +533,7 @@ impl App {
     pub(super) fn suggestions_spinning(&self) -> bool {
         let pane = &self.search_pane;
         !self.ui_theme.reduce_motion
+            && self.dashboard.detail_mode == DetailMode::Search
             && pane.showing_suggestions
             && pane
                 .suggestions
@@ -636,13 +663,11 @@ impl App {
                 )))
                 .render(row_area, buffer),
                 ListLine::Row(index) => {
+                    let Some(result) = pane.results.get(*index) else {
+                        continue;
+                    };
                     let selected = focused && pane.selected_result == Some(*index);
-                    let row = self.search_result_row(
-                        &pane.results[*index],
-                        selected,
-                        show_author,
-                        version_width,
-                    );
+                    let row = self.search_result_row(result, selected, show_author, version_width);
                     let mut state = TableState::default();
                     render_stateful(
                         Table::new(vec![row], search_table_widths(show_author, version_width))

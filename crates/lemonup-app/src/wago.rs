@@ -424,12 +424,20 @@ where
 {
     if let Some(bytes) = crate::find::fresh_cache(cache_file, now, POPULAR_MAX_AGE)
         && let Ok(results) = parse_popular(&bytes)
+        && !results.is_empty()
     {
         return Ok(results);
     }
     let bytes = download().await?;
     let results = parse_popular(&bytes)
         .map_err(|detail| SourceError::new(crate::source_error::SourceErrorKind::Other, detail))?;
+    // An empty list is a bad answer, not a day of no suggestions.
+    if results.is_empty() {
+        return Err(SourceError::new(
+            crate::source_error::SourceErrorKind::Other,
+            "Wago.io sent an empty popular list",
+        ));
+    }
     if let Err(error) = crate::find::write_cache(cache_file, &bytes) {
         tracing::warn!(%error, "could not keep Wago.io's popular list");
     }
@@ -1564,6 +1572,16 @@ mod tests {
         .expect_err("unreadable");
         assert_eq!(error.kind, crate::source_error::SourceErrorKind::Other);
         assert!(!path.exists());
+        // An empty list is a bad answer too, not a day of no suggestions.
+        for empty in [&b"[]"[..], &b"{\"data\":[]}"[..]] {
+            let error = load_popular(&path, std::time::SystemTime::now(), || async {
+                Ok(empty.to_vec())
+            })
+            .await
+            .expect_err("empty");
+            assert_eq!(error.kind, crate::source_error::SourceErrorKind::Other);
+            assert!(!path.exists());
+        }
         let offline = load_popular(&path, std::time::SystemTime::now(), || async {
             Err(SourceError::new(
                 crate::source_error::SourceErrorKind::NoConnection,
