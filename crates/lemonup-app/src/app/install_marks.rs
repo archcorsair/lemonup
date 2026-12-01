@@ -11,12 +11,16 @@ use lemonup_core::known_addons::KnownAddon;
 use super::direct_install::known_direct_request;
 use super::render_install_search::{InstalledCopy, install_error_advice};
 use super::{
-    App, AppAction, DetailMode, PendingWagoInstallRequest, SearchPaneState, StatusKind,
-    WagoInstallSource,
+    App, AppAction, DetailMode, PendingWagoInstallRequest, SearchInstallState, SearchPaneState,
+    StatusKind, WagoInstallSource,
 };
 use crate::github::GithubTokenSource;
 use crate::source_error::{SourceError, SourceErrorKind};
 use crate::wago::WagoSearchResult;
+
+fn plural(count: usize) -> &'static str {
+    if count == 1 { "" } else { "s" }
+}
 
 /// An addon marked to install: the row it was marked on, and the known
 /// addon behind it when the row is one.
@@ -94,8 +98,19 @@ pub(crate) struct BatchSummary {
     pub(crate) failed: Vec<BatchFailure>,
     /// Left when the run stopped early.
     pub(crate) not_tried: Vec<String>,
-    /// Installed, with something to say about it (the list wasn't read again).
+    /// Installed, with something to say about it (the list wasn't read
+    /// again, or CurseForge also manages it).
     pub(crate) warnings: Vec<String>,
+    /// An addon installed but the addon list couldn't be read again after it.
+    pub(crate) unrefreshed: bool,
+}
+
+impl BatchSummary {
+    /// Whether nothing went wrong: every addon installed, or was one you
+    /// chose to keep your copy of.
+    pub(crate) fn all_well(&self) -> bool {
+        self.failed.is_empty() && self.not_tried.is_empty() && !self.unrefreshed
+    }
 }
 
 /// Installing the marked addons, one at a time.
@@ -109,6 +124,8 @@ pub(crate) struct InstallBatch {
     summary: BatchSummary,
     /// The ids of the addons that installed or were skipped.
     settled: Vec<String>,
+    /// Taken off the queue because their source stopped answering.
+    dropped: Vec<String>,
 }
 
 impl InstallBatch {
@@ -118,6 +135,7 @@ impl InstallBatch {
             current: None,
             stopping: false,
             settled: Vec::new(),
+            dropped: Vec::new(),
             summary: BatchSummary {
                 total: marks.len(),
                 ..BatchSummary::default()
@@ -171,6 +189,24 @@ impl InstallBatch {
         }
     }
 
+    /// The current addon installed, but the addon list couldn't be read
+    /// again after it: nothing more starts.
+    pub(crate) fn installed_unrefreshed(&mut self, warning: String) {
+        self.installed(Some(warning));
+        self.summary.unrefreshed = true;
+        self.stopping = true;
+    }
+
+    /// Takes the queued addons `same_source` picks off the queue, never to
+    /// start: their source refused the last one in a way they would hit too.
+    pub(crate) fn drop_queued(&mut self, same_source: impl Fn(&MarkedAddon) -> bool) {
+        let (dropped, kept): (VecDeque<_>, VecDeque<_>) =
+            self.queue.drain(..).partition(|addon| same_source(addon));
+        self.queue = kept;
+        self.dropped
+            .extend(dropped.iter().map(|addon| addon.name().to_string()));
+    }
+
     /// The current addon was skipped: you said no to replacing your copy.
     pub(crate) fn skipped(&mut self) {
         if let Some(done) = self.current.take() {
@@ -198,9 +234,10 @@ impl InstallBatch {
     pub(crate) fn summary(&self) -> BatchSummary {
         let mut summary = self.summary.clone();
         summary.not_tried = self
-            .queue
+            .dropped
             .iter()
-            .map(|addon| addon.name().to_string())
+            .cloned()
+            .chain(self.queue.iter().map(|addon| addon.name().to_string()))
             .collect();
         summary
     }
@@ -212,12 +249,22 @@ impl InstallBatch {
     }
 }
 
-/// A failure every addon left would run into too: the run stops there.
-fn stops_the_run(kind: SourceErrorKind) -> bool {
-    matches!(
-        kind,
-        SourceErrorKind::NoConnection | SourceErrorKind::KeyRejected | SourceErrorKind::SlowDown
-    )
+/// Which addons left a failure would hit too: all of them without a
+/// connection; those from the same source when it refused the key or asked
+/// to slow down; none for a failure of this addon alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FailureReach {
+    ThisOne,
+    SameSource,
+    All,
+}
+
+fn failure_reach(kind: SourceErrorKind) -> FailureReach {
+    match kind {
+        SourceErrorKind::NoConnection => FailureReach::All,
+        SourceErrorKind::KeyRejected | SourceErrorKind::SlowDown => FailureReach::SameSource,
+        _ => FailureReach::ThisOne,
+    }
 }
 
 impl App {
@@ -243,9 +290,20 @@ impl App {
                 .is_some_and(|result| self.result_markable(result))
     }
 
+    /// Whether space does something on the result the cursor is on: marks
+    /// it, or unmarks it, even when it can't be marked any more.
+    pub(super) fn cursor_space_works(&self) -> bool {
+        self.cursor_result_markable()
+            || (self.search_pane.results_focused()
+                && self
+                    .search_pane
+                    .selected_result()
+                    .is_some_and(|result| self.search_pane.is_marked(&result.id)))
+    }
+
     /// Space on a result: marks it, or unmarks it.
     pub(super) fn toggle_mark_actions(&self) -> Vec<AppAction> {
-        if !self.cursor_result_markable() {
+        if !self.cursor_space_works() {
             return vec![];
         }
         let Some(result) = self.search_pane.selected_result() else {
@@ -330,8 +388,22 @@ impl App {
         github_token: Option<GithubTokenSource>,
     ) -> SearchPaneState {
         let advice = install_error_advice(error.kind, provider, error.clash.as_ref(), github_token);
-        self.search_pane
-            .batch_failed(advice, stops_the_run(error.kind))
+        let mut pane = self.search_pane.clone();
+        let Some(batch) = pane.batch.as_mut() else {
+            return pane;
+        };
+        // Known addons install from GitHub, the rest from Wago.io.
+        let from_github = batch.current().is_some_and(|addon| addon.known.is_some());
+        batch.failed(advice);
+        match failure_reach(error.kind) {
+            FailureReach::ThisOne => {}
+            FailureReach::SameSource => {
+                batch.drop_queued(|addon| addon.known.is_some() == from_github);
+            }
+            FailureReach::All => batch.stop(),
+        }
+        pane.install_state = SearchInstallState::Idle;
+        pane
     }
 
     /// Moves the run on: starts the next marked addon once nothing installs
@@ -342,14 +414,17 @@ impl App {
         };
         if batch.is_over() {
             let summary = batch.summary();
-            // Addons you chose to keep your copy of count as done.
-            let all = summary.failed.is_empty() && summary.not_tried.is_empty();
-            let text = format!(
-                "Installed {} of {} addon{}",
-                summary.installed.len(),
-                summary.total,
-                if summary.total == 1 { "" } else { "s" }
-            );
+            let all = summary.all_well();
+            let installed = summary.installed.len();
+            let text = if installed == summary.total {
+                format!("Installed {installed} addon{}", plural(installed))
+            } else {
+                format!(
+                    "Installed {installed} of {} addon{}",
+                    summary.total,
+                    plural(summary.total)
+                )
+            };
             return vec![
                 AppAction::SetSearchPaneState(self.search_pane.finish_batch()),
                 AppAction::SetStatus(self.dashboard_status_for(

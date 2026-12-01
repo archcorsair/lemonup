@@ -3305,6 +3305,13 @@ impl SearchPaneState {
         self.with_batch(|batch| batch.installed(warning))
     }
 
+    /// The run's current addon installed, but the list couldn't be read
+    /// again: the next addon would run against a list LemonUp can't read, so
+    /// the run stops.
+    fn batch_installed_unrefreshed(&self, warning: String) -> Self {
+        self.with_batch(|batch| batch.installed_unrefreshed(warning))
+    }
+
     /// You said no to replacing the run's current addon's folders.
     fn batch_skipped(&self) -> Self {
         self.with_batch(InstallBatch::skipped)
@@ -4754,7 +4761,7 @@ impl App {
                 KeyCode::Enter if self.known_row_cannot_install() => vec![],
                 KeyCode::Enter => vec![AppMessage::SearchInstallSelected],
                 // A row that can't be installed can't be marked either.
-                KeyCode::Char(' ') if self.cursor_result_markable() => {
+                KeyCode::Char(' ') if self.cursor_space_works() => {
                     vec![AppMessage::SearchToggleMark]
                 }
                 KeyCode::Esc if marked => vec![AppMessage::SearchClearMarks],
@@ -5702,7 +5709,14 @@ impl App {
                     self.search_pane.select_previous(),
                 )]
             }
-            AppMessage::SearchInstallSelected if !self.search_pane.marks.is_empty() => {
+            // After a failed install enter tries that addon again, as the screen says.
+            AppMessage::SearchInstallSelected
+                if !self.search_pane.marks.is_empty()
+                    && !matches!(
+                        self.search_pane.install_state,
+                        SearchInstallState::Error { .. }
+                    ) =>
+            {
                 self.start_batch_actions()
             }
             AppMessage::SearchToggleMark => self.toggle_mark_actions(),
@@ -6739,9 +6753,7 @@ impl App {
                     // The next addon would run against a list LemonUp can't read: the run
                     // stops here.
                     let pane = if self.search_pane.batch_item_running() {
-                        self.search_pane
-                            .batch_installed(Some(text.clone()))
-                            .stop_batch()
+                        self.search_pane.batch_installed_unrefreshed(text.clone())
                     } else {
                         let mut pane = self.search_pane.finish_install(&summary);
                         if let SearchInstallState::Success { warning, .. } = &mut pane.install_state

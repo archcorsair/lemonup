@@ -662,7 +662,20 @@ impl App {
         let muted = roles.muted;
         let symbols = self.ui_theme.symbols;
         let installed = summary.installed.len();
-        let (headline, color) = if installed == summary.total {
+        let kept_all = installed == 0 && summary.all_well();
+        let (headline, color) = if kept_all {
+            (
+                format!(
+                    "Kept your cop{}.",
+                    if summary.skipped.len() == 1 {
+                        "y"
+                    } else {
+                        "ies"
+                    }
+                ),
+                roles.text,
+            )
+        } else if installed == summary.total && !summary.unrefreshed {
             (
                 format!(
                     "{} Installed {installed} addon{}.",
@@ -671,9 +684,16 @@ impl App {
                 ),
                 roles.green,
             )
+        } else if installed == summary.total {
+            (
+                format!("! Installed {installed} addon{}.", plural_suffix(installed)),
+                roles.amber,
+            )
+        } else if installed == 0 && summary.total == 1 {
+            ("! Didn't install it.".to_string(), roles.red)
         } else if installed == 0 {
             (
-                format!("! Installed none of the {}.", summary.total),
+                format!("! Installed none of the {} addons.", summary.total),
                 roles.red,
             )
         } else {
@@ -690,22 +710,40 @@ impl App {
             Line::from(""),
         ];
         let mut details = Vec::new();
+        // Addons that failed the same way share a line.
+        let mut groups: Vec<(Vec<&str>, &str)> = Vec::new();
         for failure in &summary.failed {
+            match groups
+                .iter_mut()
+                .find(|(_, advice)| *advice == failure.advice)
+            {
+                Some((names, _)) => names.push(&failure.name),
+                None => groups.push((vec![&failure.name], &failure.advice)),
+            }
+        }
+        for (names, advice) in groups {
             details.push(Line::from(vec![
                 Span::styled(
                     format!("  {} ", symbols.failed),
                     Style::default().fg(roles.red),
                 ),
                 Span::styled(
-                    format!("{}: ", failure.name),
+                    format!("{}: ", names.join(", ")),
                     Style::default().fg(roles.text).add_modifier(Modifier::BOLD),
                 ),
-                Span::raw(failure.advice.clone()),
+                Span::raw(advice.to_string()),
             ]));
         }
-        if !summary.skipped.is_empty() {
+        for warning in &summary.warnings {
             details.push(Line::from(Span::styled(
-                format!("  Kept your copy: {}", summary.skipped.join(", ")),
+                format!("  {warning}"),
+                Style::default().fg(roles.amber),
+            )));
+        }
+        if !summary.skipped.is_empty() {
+            let label = if kept_all { "" } else { "Kept your copy: " };
+            details.push(Line::from(Span::styled(
+                format!("  {label}{}", summary.skipped.join(", ")),
                 muted,
             )));
         }
@@ -713,12 +751,6 @@ impl App {
             details.push(Line::from(Span::styled(
                 format!("  Not tried: {}", summary.not_tried.join(", ")),
                 muted,
-            )));
-        }
-        for warning in &summary.warnings {
-            details.push(Line::from(Span::styled(
-                format!("  {warning}"),
-                Style::default().fg(roles.amber),
             )));
         }
         if !details.is_empty() {
@@ -732,10 +764,14 @@ impl App {
             } else {
                 ("They're", "them")
             };
+            // The list wasn't read again after one of them, so it may not show it yet.
+            let listed = if summary.unrefreshed {
+                String::new()
+            } else {
+                format!("{they} in your addon list now. ")
+            };
             let reload = Line::from(vec![
-                Span::raw(format!(
-                    "  {they} in your addon list now. Reload the game interface ("
-                )),
+                Span::raw(format!("  {listed}Reload the game interface (")),
                 Span::styled("/reload", title),
                 Span::raw(format!(") to use {them}.")),
             ]);

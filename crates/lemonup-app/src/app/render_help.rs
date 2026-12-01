@@ -43,7 +43,10 @@ impl App {
             HelpWhen::NoJob => self.dashboard_job_running().is_none(),
             HelpWhen::CurseForgeManages => self.details_curseforge_mark().is_some(),
             HelpWhen::InstallableResult => !self.known_row_cannot_install(),
-            HelpWhen::MarkableResult => self.cursor_result_markable(),
+            // From the box, Help still lists space for the results.
+            HelpWhen::MarkableResult => {
+                !self.search_pane.results_focused() || self.cursor_space_works()
+            }
             // Help opened from docked Details keeps the panel's saved scroll
             // state, so the row shows there too.
             HelpWhen::DetailsOverflow => {

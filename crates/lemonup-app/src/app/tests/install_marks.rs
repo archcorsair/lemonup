@@ -322,7 +322,7 @@ fn a_failure_every_addon_would_hit_stops_the_run() {
     wago_failed(&mut app, SourceErrorKind::NoConnection);
     assert_eq!(pump(&mut app), None);
     let text = screen(&mut app);
-    assert!(text.contains("! Installed none of the 3."), "{text}");
+    assert!(text.contains("! Installed none of the 3 addons."), "{text}");
     assert!(text.contains("Not tried: AdiBags, ArkInventory"), "{text}");
     assert_eq!(marked_names(&app), ["Bagnon", "AdiBags", "ArkInventory"]);
 }
@@ -506,6 +506,9 @@ fn an_install_the_list_was_not_read_after_stops_the_run() {
     assert!(text.contains("! Installed 1 of 2."), "{text}");
     assert!(text.contains("Not tried: AdiBags"), "{text}");
     assert!(text.contains("Bagnon: "), "{text}");
+    // The list wasn't read again, so the screen doesn't say it shows Bagnon.
+    assert!(!text.contains("in your addon list now"), "{text}");
+    assert!(text.contains("Reload the game interface"), "{text}");
     assert_eq!(marked_names(&app), ["AdiBags"]);
 }
 
@@ -560,4 +563,153 @@ fn space_on_a_row_that_cannot_be_selected_types_in_the_box() {
     assert!(app.search_pane.marks.is_empty());
     assert_eq!(app.search_pane.focus, SearchFocus::Box);
     assert!(app.search_pane.query.value().contains(' '));
+}
+
+fn github_failed(app: &mut App, kind: SourceErrorKind) {
+    let request =
+        crate::app::direct_install::known_direct_request(&app.known_addons[0]).expect("request");
+    apply_all(
+        app,
+        AppMessage::BackgroundTask(AppTaskEvent::DirectInstallFinished {
+            request,
+            result: Err(SourceError::new(kind, "test")),
+        }),
+    );
+}
+
+#[test]
+fn a_source_asking_to_slow_down_stops_only_its_own_addons() {
+    let mut app = install_app();
+    search(&mut app, "known", vec![result("bagnon", "Bagnon")]);
+    mark(&mut app, "Known Raid Tools");
+    mark(&mut app, "Bagnon");
+    press(&mut app, KeyCode::Enter);
+    pump(&mut app);
+    github_failed(&mut app, SourceErrorKind::SlowDown);
+    // GitHub's rate limit doesn't keep Bagnon from Wago.io.
+    assert_eq!(started_wago_target(pump(&mut app)), "bagnon");
+    wago_installed(&mut app, "bagnon", "Bagnon");
+    pump(&mut app);
+    let text = screen(&mut app);
+    assert!(text.contains("! Installed 1 of 2."), "{text}");
+
+    // Wago.io refusing the key leaves the other Wago.io addons untried.
+    let mut app = install_app();
+    search(
+        &mut app,
+        "bags",
+        vec![result("bagnon", "Bagnon"), result("adi", "AdiBags")],
+    );
+    mark(&mut app, "Bagnon");
+    mark(&mut app, "AdiBags");
+    press(&mut app, KeyCode::Enter);
+    pump(&mut app);
+    wago_failed(&mut app, SourceErrorKind::KeyRejected);
+    assert_eq!(pump(&mut app), None);
+    let text = screen(&mut app);
+    assert!(text.contains("Not tried: AdiBags"), "{text}");
+    // The key box doesn't open in the middle of the summary.
+    assert!(app.search_pane.key_box.is_none());
+}
+
+#[test]
+fn addons_that_failed_the_same_way_share_a_line() {
+    let mut app = install_app();
+    let names = ["Aa", "Bb", "Cc"];
+    search(
+        &mut app,
+        "x",
+        names
+            .iter()
+            .map(|name| result(&name.to_lowercase(), name))
+            .collect(),
+    );
+    for name in names {
+        mark(&mut app, name);
+    }
+    press(&mut app, KeyCode::Enter);
+    for _ in names {
+        pump(&mut app);
+        wago_failed(&mut app, SourceErrorKind::NotFound);
+    }
+    pump(&mut app);
+    let text = screen(&mut app);
+    assert!(
+        text.contains("✗ Aa, Bb, Cc: Wago.io doesn't have that addon."),
+        "{text}"
+    );
+}
+
+#[test]
+fn saying_no_to_every_replace_only_keeps_your_copies() {
+    let mut app = install_app();
+    search(&mut app, "bags", vec![result("bagnon", "Bagnon")]);
+    mark(&mut app, "Bagnon");
+    press(&mut app, KeyCode::Enter);
+    let request = PendingWagoInstallRequest {
+        target: started_wago_target(pump(&mut app)),
+        source: WagoInstallSource::SearchResult,
+    };
+    apply_all(
+        &mut app,
+        AppMessage::BackgroundTask(AppTaskEvent::WagoInstallFinished(Ok(
+            WagoInstallTaskOutcome::NeedsConfirmation {
+                request,
+                inspection: WagoInstallInspection {
+                    addon_id: "bagnon".to_string(),
+                    addon_name: "Bagnon".to_string(),
+                    parent_folder: "Bagnon".to_string(),
+                    installed_folders: vec!["Bagnon".to_string()],
+                    stability: crate::wago::WagoStability::Stable,
+                    version: None,
+                    existing_folders: vec!["Bagnon".to_string()],
+                    tracked_parent: None,
+                },
+            },
+        ))),
+    );
+    app.note_question_shown(Instant::now());
+    press(&mut app, KeyCode::Char('n'));
+    pump(&mut app);
+    let text = screen(&mut app);
+    assert!(text.contains("Kept your copy."), "{text}");
+    assert!(!text.contains("! "), "{text}");
+}
+
+#[test]
+fn after_a_failed_install_enter_tries_that_addon_again_even_with_addons_selected() {
+    let mut app = install_app();
+    search(
+        &mut app,
+        "bags",
+        vec![result("bagnon", "Bagnon"), result("adi", "AdiBags")],
+    );
+    mark(&mut app, "AdiBags");
+    app.search_pane.selected_result = Some(0);
+    let checking = app
+        .search_pane
+        .start_install_check(&result("bagnon", "Bagnon"));
+    app.search_pane = checking.fail_install(
+        Some("bagnon".to_string()),
+        Some("Bagnon".to_string()),
+        "Wago.io",
+        &SourceError::new(SourceErrorKind::NotFound, "test"),
+    );
+    let actions = app.update(AppMessage::SearchInstallSelected);
+    assert!(app.search_pane.batch.is_none());
+    assert!(actions.iter().any(|action| matches!(
+        action,
+        AppAction::StartWagoInstall { request, .. } if request.target == "bagnon"
+    )));
+    // Space types, as every letter does on the failure.
+    press(&mut app, KeyCode::Char(' '));
+    assert_eq!(marked_names(&app), ["AdiBags"]);
+}
+
+#[test]
+fn help_from_the_box_lists_space_for_the_results() {
+    let mut app = install_app();
+    search(&mut app, "bags", vec![result("bagnon", "Bagnon")]);
+    app.search_pane.focus = SearchFocus::Box;
+    assert!(app.help_row_applies(crate::app::keymap::HelpWhen::MarkableResult));
 }

@@ -1422,7 +1422,7 @@ impl App {
         let marked = pane.marks.len();
         // Space marks the row the cursor is on, or unmarks it.
         let space = || {
-            self.cursor_result_markable().then(|| {
+            self.cursor_space_works().then(|| {
                 let on_marked = pane
                     .selected_result()
                     .is_some_and(|result| pane.is_marked(&result.id));
@@ -1464,11 +1464,14 @@ impl App {
         let empty = pane.query.is_empty();
         match &pane.install_state {
             SearchInstallState::BatchDone(_) if empty => {
-                return vec![
+                let mut hints = vec![
                     KeyHint::key(Id::Install, "enter", self.finished_enter_label(), ENTER).main(),
                     close("back to my addons"),
-                    self.help_hint(),
                 ];
+                // A long summary scrolls.
+                hints.extend(self.sheet_scroll_hint(false));
+                hints.push(self.help_hint());
+                return hints;
             }
             SearchInstallState::Success { .. } if empty => {
                 return vec![
