@@ -509,6 +509,95 @@ impl App {
             .unwrap_or_default()
     }
 
+    /// Creates the AddOns folder of a game never started, once Setup has it
+    /// confirmed. The AddOns folder of a game LemonUp already set up is never
+    /// made again: it went missing (moved, renamed, or reset), and an empty
+    /// one in its place would empty that game's addon list.
+    pub(super) fn create_new_addons_dir(
+        &self,
+        addon_dir: &Path,
+    ) -> std::result::Result<(), String> {
+        if addon_dir.is_dir() {
+            return Ok(());
+        }
+        if addon_dir.exists() {
+            return Err(format!(
+                "this isn't a game's AddOns folder (path is not a directory: {}).",
+                addon_dir.display()
+            ));
+        }
+        // Never on a guess: a game whose settings or addon list can't be read
+        // may be the one using this folder.
+        let unreadable =
+            |error: String| format!("couldn't check which games use this AddOns folder ({error}).");
+        let games = list_profiles(&self.roots).map_err(|error| unreadable(error.to_string()))?;
+        if let Some(problem) = games.iter().find_map(|game| game.problem.clone()) {
+            return Err(unreadable(problem));
+        }
+        let mut used = Vec::new();
+        for game in &games {
+            let paths = self
+                .roots
+                .paths(&game.name)
+                .map_err(|error| unreadable(error.to_string()))?;
+            let bound = StateDatabase::read_bound_addon_dir(&paths.state_db_file)
+                .map_err(|error| unreadable(error.to_string()))?;
+            let configured = match ConfigStore::for_profile(&paths)
+                .load_without_writing()
+                .map_err(|error| unreadable(error.to_string()))?
+            {
+                ConfigLoad::Loaded(config) => config.addon_dir,
+                ConfigLoad::Missing(_) => None,
+            };
+            used.extend(
+                bound
+                    .into_iter()
+                    .chain(configured)
+                    .map(|folder| (game.display_name.clone(), folder)),
+            );
+        }
+        let this_game = self.game_display_name(&self.runtime.profile_name);
+        let bound = StateDatabase::read_bound_addon_dir(&self.state_db_file)
+            .map_err(|error| unreadable(error.to_string()))?;
+        used.extend(
+            bound
+                .into_iter()
+                .chain(self.config_pane.persisted.addon_dir.clone())
+                .map(|folder| (this_game.clone(), folder)),
+        );
+        // One AddOns folder per game version: another spelling of it in the
+        // same `_retail_` or `_forever_` folder is the same game's.
+        let same_game_version = |folder: &Path| {
+            lemonup_core::paths::same_addons_folder(folder, addon_dir)
+                || matches!(
+                    (folder.ancestors().nth(2), addon_dir.ancestors().nth(2)),
+                    (Some(used), Some(wanted))
+                        if lemonup_core::paths::same_addons_folder(used, wanted)
+                )
+        };
+        let user = used
+            .into_iter()
+            .find(|(_, folder)| same_game_version(folder));
+        if let Some((game, _)) = user {
+            return Err(format!(
+                "{game} uses this AddOns folder, and it is missing. If you moved or renamed it, put it back."
+            ));
+        }
+        lemonup_core::create_missing_addons_dir(addon_dir)
+            .map_err(|error| {
+                format!(
+                    "couldn't create the AddOns folder ({error}). Start the game once to make it, then try again."
+                )
+            })?;
+        if !addon_dir.is_dir() {
+            let reason = lemonup_core::validate_addons_location(addon_dir)
+                .err()
+                .unwrap_or_else(|| "it changed on disk".to_string());
+            return Err(format!("this isn't a game's AddOns folder ({reason})."));
+        }
+        Ok(())
+    }
+
     /// Setup's game step, without the welcome, to pick another install.
     fn start_adding_game(&mut self) {
         self.shell_mode = ShellMode::Onboarding;
@@ -535,6 +624,12 @@ impl App {
     /// Sets up the install at `addon_dir` as a new game and opens it. A
     /// second install of one version gets a numbered name.
     fn create_game(&mut self, addon_dir: &Path) {
+        if let Err(error) = self.create_new_addons_dir(addon_dir) {
+            self.onboarding = self
+                .onboarding
+                .with_problem(format!("LemonUp couldn't add this game: {error}"));
+            return;
+        }
         match create_numbered_profile(&self.roots, addon_dir) {
             Ok(profile) => {
                 self.games.adding = false;
@@ -605,7 +700,10 @@ impl App {
         let name = GameFlavor::detect_from_path(&addon_dir)
             .map(game_name)
             .unwrap_or("your other game");
-        let status: (StatusKind, String) = match create_numbered_profile(&self.roots, &addon_dir) {
+        let created = self.create_new_addons_dir(&addon_dir).and_then(|()| {
+            create_numbered_profile(&self.roots, &addon_dir).map_err(|error| error.to_string())
+        });
+        let status: (StatusKind, String) = match created {
             Ok(_) => {
                 self.reload_games();
                 (

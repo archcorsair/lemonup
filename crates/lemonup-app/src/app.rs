@@ -7175,6 +7175,19 @@ impl App {
                     return;
                 }
 
+                // A game that was never started has no AddOns folder yet.
+                if let Err(error) = self.create_new_addons_dir(&path) {
+                    self.onboarding = self
+                        .onboarding
+                        .with_problem(format!("LemonUp couldn't set up this game: {error}"));
+                    self.status_line = self.with_base_status(
+                        StatusKind::Problem,
+                        &format!("finish blocked | {error}"),
+                    );
+                    self.shell_mode = ShellMode::Onboarding;
+                    return;
+                }
+
                 // Confirming a folder in setup is the deliberate way to (re)bind the
                 // profile's tracked state to it.
                 let rebind = match StateDatabase::open(&self.state_db_file).and_then(|database| {
@@ -16722,6 +16735,39 @@ games = ["forever"]
     }
 
     #[test]
+    fn setup_creates_the_addons_folder_of_a_game_never_started() {
+        let temp = tempdir().expect("tempdir");
+        let roots = lemonup_core::ProfileRoots::new(
+            temp.path().join("config"),
+            temp.path().join("data"),
+            temp.path().join("cache"),
+        );
+        // A fresh Mac install of WoW Forever before its first start: no Interface folder.
+        let game = temp.path().join("World of Warcraft");
+        std::fs::create_dir_all(game.join("Data")).expect("Data");
+        std::fs::write(game.join(".build.info"), "build").expect(".build.info");
+        std::fs::create_dir_all(game.join("_forever_/World of Warcraft.app")).expect("app");
+        let addons = game.join("_forever_/Interface/AddOns");
+        let found = lemonup_core::resolve_install_addons_paths(&game);
+        assert_eq!(found, vec![addons.clone()]);
+
+        let paths = roots.paths(DEFAULT_PROFILE).expect("paths");
+        let mut app = App::bootstrap(
+            paths,
+            AppRuntime::new(DEFAULT_PROFILE.to_string(), None, Vec::new()),
+        )
+        .expect("bootstrap");
+        let mut config = app.config_pane.draft.clone();
+        config.addon_dir = Some(addons.clone());
+        app.apply(AppAction::SaveOnboardingConfig(config));
+
+        assert!(addons.is_dir());
+        assert_eq!(lemonup_core::validate_addons_path(&addons), Ok(()));
+        assert_eq!(app.shell_mode, ShellMode::Dashboard);
+        assert_eq!(app.effective_addon_dir.as_deref(), Some(addons.as_path()));
+    }
+
+    #[test]
     fn save_refuses_guarded_path_for_non_default_profile() {
         let mut app = app_for_tests(ShellMode::Onboarding);
         app.runtime = AppRuntime::new(
@@ -24944,6 +24990,196 @@ games = ["forever"]
         }
 
         #[test]
+        fn add_another_game_creates_the_addons_folder_of_a_game_never_started() {
+            let games = games(false);
+            // WoW Forever was installed but never started: no Interface folder yet.
+            let interface = games.forever.parent().expect("Interface").to_path_buf();
+            std::fs::remove_dir_all(&interface).expect("remove Interface");
+            let mut app = open_app(&games, DEFAULT_PROFILE);
+            press_key(&mut app, KeyCode::Char('p'));
+            press_key(&mut app, KeyCode::Down);
+            press_key(&mut app, KeyCode::Enter);
+            app.onboarding = app.onboarding.begin_quick_check();
+            send(
+                &mut app,
+                AppMessage::BackgroundTask(AppTaskEvent::Onboarding(
+                    OnboardingTaskEvent::QuickCheckFinished(vec![games.forever.clone()]),
+                )),
+            );
+
+            send(&mut app, AppMessage::OnboardingChoose);
+            assert!(games.forever.is_dir());
+            assert_eq!(app.shell_mode, ShellMode::Dashboard);
+            assert_eq!(app.runtime.profile_name, "forever");
+            assert_eq!(
+                app.effective_addon_dir.as_deref(),
+                Some(games.forever.as_path())
+            );
+        }
+
+        #[test]
+        fn setup_never_makes_a_missing_addons_folder_of_a_game_already_set_up() {
+            let games = games(true);
+            // Both games' Interface folders were renamed (a UI reset): the
+            // install looks like a game never started.
+            for addons in [&games.retail, &games.forever] {
+                let interface = addons.parent().expect("Interface").to_path_buf();
+                std::fs::remove_dir_all(&interface).expect("remove Interface");
+            }
+            let mut app = open_app(&games, DEFAULT_PROFILE);
+            assert_eq!(app.shell_mode, ShellMode::Onboarding);
+
+            // This game's own folder.
+            let mut config = app.config_pane.draft.clone();
+            config.addon_dir = Some(games.retail.clone());
+            app.apply(AppAction::SaveOnboardingConfig(config));
+            assert_eq!(app.shell_mode, ShellMode::Onboarding);
+            let problem = app.onboarding.problem.clone().expect("a problem");
+            assert!(
+                problem.contains("Retail uses this AddOns folder, and it is missing."),
+                "{problem}"
+            );
+            assert!(!games.retail.exists());
+
+            // Another game's folder.
+            let mut config = app.config_pane.draft.clone();
+            config.addon_dir = Some(games.forever.clone());
+            app.apply(AppAction::SaveOnboardingConfig(config));
+            assert_eq!(app.shell_mode, ShellMode::Onboarding);
+            assert!(!games.forever.exists());
+
+            let paths = games.roots.paths(DEFAULT_PROFILE).expect("paths");
+            let database = StateDatabase::open(&paths.state_db_file).expect("db");
+            assert_eq!(database.list_addons().expect("addons").len(), 1);
+            assert_eq!(
+                database.bound_addon_dir().expect("bound").as_deref(),
+                Some(games.retail.as_path())
+            );
+        }
+
+        #[test]
+        fn setup_knows_a_game_by_its_version_folder_and_both_of_its_folders() {
+            let games = games(true);
+            for addons in [&games.retail, &games.forever] {
+                let interface = addons.parent().expect("Interface").to_path_buf();
+                std::fs::remove_dir_all(&interface).expect("remove Interface");
+            }
+            // WoW Forever's settings name another install than its addon list.
+            let second = install(&games._temp.path().join("Second"), "_forever_");
+            std::fs::remove_dir_all(second.parent().expect("Interface")).expect("remove");
+            let forever = games.roots.paths("forever").expect("paths");
+            let store = ConfigStore::for_profile(&forever);
+            let ConfigLoad::Loaded(mut config) = store.load_without_writing().expect("load") else {
+                panic!("forever has no settings");
+            };
+            config.addon_dir = Some(second.clone());
+            store.write_config(&config).expect("write");
+            let mut app = open_app(&games, DEFAULT_PROFILE);
+
+            // Retail's own folder in another spelling.
+            let client = games.retail.ancestors().nth(2).expect("_retail_");
+            let respelled = client.join("interface").join("addons");
+            let mut config = app.config_pane.draft.clone();
+            config.addon_dir = Some(respelled.clone());
+            app.apply(AppAction::SaveOnboardingConfig(config));
+            let problem = app.onboarding.problem.clone().expect("a problem");
+            assert!(
+                problem.contains("Retail uses this AddOns folder"),
+                "{problem}"
+            );
+            assert!(!respelled.exists());
+
+            // The folder only WoW Forever's settings name.
+            let mut config = app.config_pane.draft.clone();
+            config.addon_dir = Some(second.clone());
+            app.apply(AppAction::SaveOnboardingConfig(config));
+            let problem = app.onboarding.problem.clone().expect("a problem");
+            assert!(
+                problem.contains("WoW Forever uses this AddOns folder"),
+                "{problem}"
+            );
+            assert!(!second.exists());
+            assert_eq!(app.shell_mode, ShellMode::Onboarding);
+        }
+
+        #[test]
+        fn setup_refuses_a_file_where_the_addons_folder_goes() {
+            let games = games(false);
+            let mut app = open_app(&games, DEFAULT_PROFILE);
+            let client = games.forever.ancestors().nth(2).expect("_forever_");
+            std::fs::remove_dir_all(client.join("Interface")).expect("remove Interface");
+            std::fs::create_dir_all(client.join("Interface")).expect("Interface");
+            std::fs::write(&games.forever, "not a folder").expect("file");
+
+            let mut config = app.config_pane.draft.clone();
+            config.addon_dir = Some(games.forever.clone());
+            app.apply(AppAction::SaveOnboardingConfig(config));
+
+            assert_eq!(app.shell_mode, ShellMode::Onboarding);
+            let problem = app.onboarding.problem.clone().expect("a problem");
+            assert!(
+                problem.contains("isn't a game's AddOns folder"),
+                "{problem}"
+            );
+            let paths = games.roots.paths(DEFAULT_PROFILE).expect("paths");
+            let database = StateDatabase::open(&paths.state_db_file).expect("db");
+            assert_eq!(
+                database.bound_addon_dir().expect("bound").as_deref(),
+                Some(games.retail.as_path())
+            );
+        }
+
+        #[test]
+        fn setup_makes_no_addons_folder_while_another_game_cant_be_read() {
+            let games = games(true);
+            let interface = games.forever.parent().expect("Interface").to_path_buf();
+            std::fs::remove_dir_all(&interface).expect("remove Interface");
+            // WoW Forever's settings and addon list can't be read, so LemonUp
+            // can't tell that it uses this folder.
+            let forever = games.roots.paths("forever").expect("paths");
+            std::fs::write(&forever.config_file, "not = [valid").expect("config");
+            std::fs::write(&forever.state_db_file, "not a database").expect("db");
+            let mut app = open_app(&games, DEFAULT_PROFILE);
+
+            let mut config = app.config_pane.draft.clone();
+            config.addon_dir = Some(games.forever.clone());
+            app.apply(AppAction::SaveOnboardingConfig(config));
+
+            assert_eq!(app.shell_mode, ShellMode::Onboarding);
+            let problem = app.onboarding.problem.clone().expect("a problem");
+            assert!(
+                problem.contains("couldn't check which games use this AddOns folder"),
+                "{problem}"
+            );
+            assert!(!games.forever.exists());
+        }
+
+        #[test]
+        fn setup_refuses_a_missing_folder_that_is_not_a_game() {
+            let games = games(false);
+            let mut app = open_app(&games, DEFAULT_PROFILE);
+            let elsewhere = games._temp.path().join("Elsewhere/Interface/AddOns");
+
+            let mut config = app.config_pane.draft.clone();
+            config.addon_dir = Some(elsewhere.clone());
+            app.apply(AppAction::SaveOnboardingConfig(config));
+
+            assert_eq!(app.shell_mode, ShellMode::Onboarding);
+            let problem = app.onboarding.problem.clone().expect("a problem");
+            assert!(
+                problem.contains("isn't a game's AddOns folder"),
+                "{problem}"
+            );
+            assert!(!games._temp.path().join("Elsewhere").exists());
+            let paths = games.roots.paths(DEFAULT_PROFILE).expect("paths");
+            let database = StateDatabase::open(&paths.state_db_file).expect("db");
+            assert_eq!(
+                database.bound_addon_dir().expect("bound").as_deref(),
+                Some(games.retail.as_path())
+            );
+        }
+
+        #[test]
         fn cancelling_add_another_game_creates_nothing_and_goes_back_to_the_sheet() {
             let games = games(false);
             let mut app = open_app(&games, DEFAULT_PROFILE);
@@ -25146,6 +25382,24 @@ games = ["forever"]
         }
 
         #[test]
+        fn also_set_up_creates_the_addons_folder_of_a_game_never_started() {
+            let run = first_run();
+            // WoW Forever was installed but never started: no Interface folder yet.
+            let interface = run.forever.parent().expect("Interface").to_path_buf();
+            std::fs::remove_dir_all(&interface).expect("remove Interface");
+            let mut app = setup_that_found(&run, vec![run.retail.clone(), run.forever.clone()]);
+            to_last_step(&mut app);
+            turn_also_set_up(&mut app);
+            press_key(&mut app, KeyCode::Enter);
+
+            assert!(run.forever.is_dir());
+            let second = saved_config(&run.roots, "forever").expect("second game");
+            assert_eq!(second.addon_dir.as_deref(), Some(run.forever.as_path()));
+            let (message, kind) = app.status_line_message().expect("a message");
+            assert_eq!(kind, StatusKind::Done, "{message}");
+        }
+
+        #[test]
         fn finishing_setup_with_also_set_up_off_creates_only_the_first_game() {
             let run = first_run();
             let mut app = setup_that_found(&run, vec![run.retail.clone(), run.forever.clone()]);
@@ -25164,8 +25418,10 @@ games = ["forever"]
             let mut app = setup_that_found(&run, vec![run.retail.clone(), run.forever.clone()]);
             to_last_step(&mut app);
             turn_also_set_up(&mut app);
-            // The second install goes away before Setup finishes.
-            std::fs::remove_dir_all(&run.forever).expect("remove the install");
+            // The second install goes away before Setup finishes. (A missing AddOns
+            // folder alone is a game never started, which Setup creates.)
+            let client = run.forever.ancestors().nth(2).expect("_forever_");
+            std::fs::remove_dir_all(client).expect("remove the install");
             press_key(&mut app, KeyCode::Enter);
 
             assert_eq!(app.shell_mode, ShellMode::Dashboard);
