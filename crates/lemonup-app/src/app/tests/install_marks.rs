@@ -1572,3 +1572,33 @@ fn the_cursor_row_stays_in_view_as_it_moves_down_the_results() {
         }
     }
 }
+
+#[test]
+fn the_box_looks_quiet_for_the_whole_run_and_wakes_after_it() {
+    use ratatui::{buffer::Buffer, layout::Rect};
+    let mut app = install_app();
+    let names = vec!["Bagnon".to_string(), "AdiBags".to_string()];
+    start_run_of(&mut app, &names);
+    pump(&mut app);
+    wago_installed(&mut app, "bagnon", "Bagnon");
+    app.search_pane.focus = SearchFocus::Box;
+    let roles = app.ui_theme.roles;
+    let draw = |app: &App| {
+        let area = Rect::new(0, 0, 40, 3);
+        let mut buffer = Buffer::empty(area);
+        app.render_search_input(area, &mut buffer);
+        (buffer[(0, 0)].fg, buffer[(1, 1)].fg)
+    };
+    // Between two installs: no lemon border, the text dimmed.
+    assert!(!app.install_running());
+    let (border, text) = draw(&app);
+    assert_eq!(border, roles.border);
+    assert_eq!(Some(text), roles.muted.fg);
+
+    pump(&mut app);
+    wago_installed(&mut app, "adibags", "AdiBags");
+    pump(&mut app);
+    assert!(app.search_pane.batch.is_none());
+    let (border, _) = draw(&app);
+    assert_eq!(border, roles.lemon);
+}
