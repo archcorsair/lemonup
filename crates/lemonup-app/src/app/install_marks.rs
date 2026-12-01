@@ -307,6 +307,9 @@ impl App {
 
     /// Space on a result: marks it, or unmarks it.
     pub(super) fn toggle_mark_actions(&self) -> Vec<AppAction> {
+        if !self.search_pane.results_focused() {
+            return vec![];
+        }
         let Some(result) = self.search_pane.selected_result() else {
             return vec![];
         };
@@ -315,7 +318,11 @@ impl App {
                 Some(addon) if addon.source == KnownSource::CurseForgeOnly => {
                     "Only on CurseForge. LemonUp can't install it.".to_string()
                 }
+                // With addons selected, enter installs those instead.
                 Some(_) => format!("{} is already in your addon list.", result.display_name),
+                None if !self.search_pane.marks.is_empty() => {
+                    format!("{} is already in your addon list.", result.display_name)
+                }
                 None => format!(
                     "{} is already in your addon list. Enter reinstalls it on its own.",
                     result.display_name

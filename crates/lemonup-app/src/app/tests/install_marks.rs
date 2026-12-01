@@ -219,9 +219,74 @@ fn rows_enter_cannot_install_or_already_linked_ones_cannot_be_marked() {
         assert!(app.search_pane.marks.is_empty(), "{name}");
         assert!(!key_line(&mut app).contains("space"), "{name}");
     }
+    mark(&mut app, "Bagnon");
+    assert!(
+        app.status_line
+            .text
+            .contains("Bagnon is already in your addon list. Enter reinstalls it on its own."),
+        "{:?}",
+        app.status_line
+    );
     // A known addon on GitHub that isn't linked can be.
     mark(&mut app, "Known Raid Tools");
     assert_eq!(marked_names(&app), ["Known Raid Tools"]);
+    // With addons selected, enter installs those, so the note doesn't offer it.
+    mark(&mut app, "Bagnon");
+    assert!(
+        app.status_line
+            .text
+            .contains("Bagnon is already in your addon list."),
+        "{:?}",
+        app.status_line
+    );
+    assert!(
+        !app.status_line.text.contains("Enter"),
+        "{:?}",
+        app.status_line
+    );
+}
+
+#[test]
+fn the_selected_line_shows_every_name_that_fits() {
+    let mut app = install_app();
+    // 80 columns leave 58 for the names: these take 56, the last name short.
+    let names = [
+        "Abcdefghijklmnopq",
+        "Abcdefghijklmnopr",
+        "Abcdefghijklmn",
+        "DBM",
+    ];
+    search(
+        &mut app,
+        "x",
+        names
+            .iter()
+            .map(|name| result(&name.to_lowercase(), name))
+            .collect(),
+    );
+    for name in names {
+        mark(&mut app, name);
+    }
+    let rows = render_rows(&mut app, 80, 24);
+    let line = rows
+        .iter()
+        .find(|row| row.contains("Selected (4): "))
+        .expect("the selected line");
+    assert!(line.contains(&names.join(", ")), "{line}");
+    assert!(!line.contains("more"), "{line}");
+}
+
+#[test]
+fn the_rail_shows_names_up_to_its_edge() {
+    let mut app = install_app();
+    let name = "Abcdefghijklmnopqrstuvw";
+    search(&mut app, "x", vec![result("long", name)]);
+    mark(&mut app, name);
+    let rows = render_rows(&mut app, 140, 30);
+    assert!(
+        rows.iter().any(|row| row.contains(&format!("● {name}"))),
+        "{rows:#?}"
+    );
 }
 
 #[test]

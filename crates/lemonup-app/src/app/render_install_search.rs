@@ -303,29 +303,34 @@ impl App {
                 format!(" +{left} more")
             }
         };
+        let all = names.join(", ");
         let mut shown = String::new();
-        for (index, name) in names.iter().enumerate() {
-            let next = if shown.is_empty() {
-                (*name).to_string()
-            } else {
-                format!("{shown}, {name}")
-            };
-            if cells(&next) + cells(&more(names.len() - index - 1)) > room {
-                if shown.is_empty() {
-                    // Even the first name is too long: cut it short.
-                    let tail = more(names.len() - 1);
-                    shown = cut_with_ellipsis(
-                        name,
-                        room.saturating_sub(cells(&tail)),
-                        self.ui_theme.symbols.ellipsis,
-                    );
-                    shown.push_str(&tail);
+        if cells(&all) <= room {
+            shown = all;
+        } else {
+            for (index, name) in names.iter().enumerate() {
+                let next = if shown.is_empty() {
+                    (*name).to_string()
                 } else {
-                    shown.push_str(&more(names.len() - index));
+                    format!("{shown}, {name}")
+                };
+                if cells(&next) + cells(&more(names.len() - index - 1)) > room {
+                    if shown.is_empty() {
+                        // Even the first name is too long: cut it short.
+                        let tail = more(names.len() - 1);
+                        shown = cut_with_ellipsis(
+                            name,
+                            room.saturating_sub(cells(&tail)),
+                            self.ui_theme.symbols.ellipsis,
+                        );
+                        shown.push_str(&tail);
+                    } else {
+                        shown.push_str(&more(names.len() - index));
+                    }
+                    break;
                 }
-                break;
+                shown = next;
             }
-            shown = next;
         }
         let lemon = Style::default().fg(self.ui_theme.roles.lemon);
         Some(Line::from(vec![
@@ -345,7 +350,7 @@ impl App {
         }
         let lemon = Style::default().fg(self.ui_theme.roles.lemon);
         // The rail's gap, border and space before the text.
-        let room = usize::from(SELECTED_RAIL_WIDTH.saturating_sub(5));
+        let room = usize::from(SELECTED_RAIL_WIDTH.saturating_sub(3));
         let items = self.search_pane.marks.items();
         let mut lines = vec![
             Line::from(Span::styled(
