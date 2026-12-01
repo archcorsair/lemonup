@@ -2,7 +2,10 @@ use ratatui::buffer::Buffer;
 use ratatui::widgets::Widget;
 
 use super::direct_install::DirectInstallProvider;
-use super::sheet::{SheetBody, SheetRoom, render_stateful, text_height, wrap_lines_hanging};
+use super::install_marks::{RunRow, RunState};
+use super::sheet::{
+    SheetBody, SheetRoom, render_stateful, text_height, wrap_lines, wrap_lines_hanging,
+};
 use super::*;
 use crate::github::GithubTokenSource;
 use crate::source_error::FolderClash;
@@ -10,23 +13,32 @@ use crate::source_error::FolderClash;
 /// The Addon column never gets narrower than this to make room for the
 /// version.
 const SEARCH_ADDON_MIN_WIDTH: u16 = 16;
+/// Names come first: the Version column grows past its minimum only once
+/// the Addon column is this wide.
+const SEARCH_ADDON_ROOMY_WIDTH: u16 = 29;
 /// The Version column grows from the first to the second to fit the longest
 /// version shown.
 const SEARCH_VERSION_MIN_WIDTH: u16 = 12;
 const SEARCH_VERSION_MAX_WIDTH: u16 = 18;
 
 /// The width of the Version column for versions up to `longest` characters,
-/// in a table `table_width` wide. The Addon column keeps its minimum; when
-/// there is no room the column stays at its minimum and versions are cut.
+/// in a table `table_width` wide. The Addon column gets its roomy width
+/// first; when there is no room the column stays at its minimum and
+/// versions are cut.
 fn search_version_width(longest: usize, table_width: u16, show_author: bool) -> u16 {
-    let columns: u16 = if show_author { 5 } else { 4 };
-    let others = 9 + 11 + if show_author { 20 } else { 0 } + 2 * (columns - 1);
-    let room = table_width.saturating_sub(others + SEARCH_ADDON_MIN_WIDTH);
+    let columns: u16 = if show_author { 4 } else { 3 };
+    let others = 9 + if show_author { 20 } else { 0 } + 2 * (columns - 1);
+    let room = table_width.saturating_sub(others + SEARCH_ADDON_ROOMY_WIDTH);
     let wanted = u16::try_from(longest)
         .unwrap_or(u16::MAX)
         .clamp(SEARCH_VERSION_MIN_WIDTH, SEARCH_VERSION_MAX_WIDTH);
     wanted.min(room.max(SEARCH_VERSION_MIN_WIDTH))
 }
+
+/// Columns the selected addons' rail takes, with its gap and border.
+const SELECTED_RAIL_WIDTH: u16 = 28;
+/// The narrowest sheet that shows the rail; narrower ones show a line.
+const SELECTED_RAIL_MIN_SHEET_WIDTH: u16 = 90;
 
 /// How many terminal cells `text` takes.
 fn cells(text: &str) -> usize {
@@ -217,6 +229,17 @@ impl App {
         let (width, max_height) = (room.width, room.clear_of_header());
         let mut body = SheetBody::new();
         body.reserve(max_height);
+        // The selected addons stay in sight: a column on the right when the
+        // sheet is wide enough, else one line pinned to its bottom.
+        let mut width = width;
+        let mut selected_rows = 0u16;
+        if let Some(rail) = self.search_selected_rail(width, max_height) {
+            body.rail(SELECTED_RAIL_WIDTH, rail);
+            width = width.saturating_sub(SELECTED_RAIL_WIDTH).max(1);
+        } else if let Some(line) = self.search_selected_line(width) {
+            selected_rows = 1;
+            body.footer(vec![line]).footer_at_bottom();
+        }
         body.widget(3, |area, buffer| self.render_search_input(area, buffer))
             .text(vec![self.search_hint_line()])
             .gap(1);
@@ -248,6 +271,12 @@ impl App {
             });
             return body;
         }
+        // While the selected ones install, a row for each. A question about
+        // one of them shows over the list.
+        if pane.batch.is_some() {
+            body.text(self.batch_run_lines(width, max_height.saturating_sub(5)));
+            return body;
+        }
         if let Some(lines) = self.search_state_lines(width) {
             body.text(lines);
             return body;
@@ -258,16 +287,19 @@ impl App {
         }
 
         let preview = self.search_selected_preview_lines(width);
-        // Box, hint, gap and the preview.
-        let fixed = 5u16.saturating_add(text_height(&preview, width));
+        // Box, hint, gap, the preview and the selected line.
+        let fixed = 5u16
+            .saturating_add(text_height(&preview, width))
+            .saturating_add(selected_rows);
+        // The header, the rule under it, and a row for each.
         let needed = u16::try_from(pane.results.len())
             .unwrap_or(u16::MAX)
-            .saturating_add(1);
+            .saturating_add(2);
         let room = max_height.saturating_sub(fixed);
         let results_height = if needed <= room {
             needed
         } else {
-            room.max(needed.min(4))
+            room.max(needed.min(5))
         };
         body.widget(results_height, |area, buffer| {
             self.render_search_results_list(area, buffer)
@@ -279,6 +311,132 @@ impl App {
         body
     }
 
+    /// The addons selected to install, on one line pinned to the bottom of
+    /// the sheet, so they stay in sight through new searches. Names that
+    /// don't fit become "+N more". None while nothing is selected, and
+    /// while a run installs them or shows how it went.
+    pub(super) fn search_selected_line(&self, width: u16) -> Option<Line<'static>> {
+        let pane = &self.search_pane;
+        if !self.selected_addons_show() {
+            return None;
+        }
+        let names: Vec<&str> = pane
+            .marks
+            .items()
+            .iter()
+            .map(|addon| addon.name())
+            .collect();
+        let label = format!("Selected ({}): ", names.len());
+        let room = usize::from(width).saturating_sub(cells(&label) + 2);
+        let more = |left: usize| {
+            if left == 0 {
+                String::new()
+            } else {
+                format!(" +{left} more")
+            }
+        };
+        let all = names.join(", ");
+        let mut shown = String::new();
+        if cells(&all) <= room {
+            shown = all;
+        } else {
+            for (index, name) in names.iter().enumerate() {
+                let next = if shown.is_empty() {
+                    (*name).to_string()
+                } else {
+                    format!("{shown}, {name}")
+                };
+                if cells(&next) + cells(&more(names.len() - index - 1)) > room {
+                    if shown.is_empty() {
+                        // Even the first name is too long: cut it short.
+                        let tail = more(names.len() - 1);
+                        shown = cut_with_ellipsis(
+                            name,
+                            room.saturating_sub(cells(&tail)),
+                            self.ui_theme.symbols.ellipsis,
+                        );
+                        shown.push_str(&tail);
+                    } else {
+                        shown.push_str(&more(names.len() - index));
+                    }
+                    break;
+                }
+                shown = next;
+            }
+        }
+        let lemon = Style::default().fg(self.ui_theme.roles.lemon);
+        Some(Line::from(vec![
+            Span::styled("● ", lemon),
+            Span::styled(label, lemon.add_modifier(Modifier::BOLD)),
+            Span::styled(shown, Style::default().fg(self.ui_theme.roles.text)),
+        ]))
+    }
+
+    /// The addons selected to install, in a column on the right of the
+    /// sheet, one per row, so they stay in sight through new searches.
+    /// None when the sheet is too narrow for it (the line takes over), while
+    /// nothing is selected, and while a run installs them or shows how it went.
+    fn search_selected_rail(&self, width: u16, height: u16) -> Option<Vec<Line<'static>>> {
+        if width < SELECTED_RAIL_MIN_SHEET_WIDTH || !self.selected_addons_show() {
+            return None;
+        }
+        let lemon = Style::default().fg(self.ui_theme.roles.lemon);
+        // The rail's gap, border and space before the text.
+        let room = usize::from(SELECTED_RAIL_WIDTH.saturating_sub(3));
+        let items = self.search_pane.marks.items();
+        let mut lines = vec![
+            Line::from(Span::styled(
+                format!("Selected ({})", items.len()),
+                lemon.add_modifier(Modifier::BOLD),
+            )),
+            Line::from(""),
+        ];
+        // Past the sheet's height, the last row counts the rest.
+        let rows = usize::from(height).saturating_sub(lines.len()).max(1);
+        let shown = if items.len() > rows {
+            rows - 1
+        } else {
+            items.len()
+        };
+        // The entry for the row the cursor is on lights up, so space's
+        // effect on the rail is plain.
+        let cursor_id = self
+            .search_pane
+            .results_focused()
+            .then(|| self.search_pane.selected_result())
+            .flatten()
+            .map(|result| result.id.as_str());
+        for addon in &items[..shown] {
+            let name = cut_with_ellipsis(
+                addon.name(),
+                room.saturating_sub(2),
+                self.ui_theme.symbols.ellipsis,
+            );
+            let name = if cursor_id == Some(addon.id()) {
+                Span::styled(name, lemon.add_modifier(Modifier::BOLD))
+            } else {
+                Span::raw(name)
+            };
+            lines.push(Line::from(vec![Span::styled("● ", lemon), name]));
+        }
+        if shown < items.len() {
+            lines.push(Line::from(Span::styled(
+                format!("  +{} more", items.len() - shown),
+                self.ui_theme.roles.muted,
+            )));
+        }
+        Some(lines)
+    }
+
+    /// Whether the selected addons show beside the search: something is
+    /// selected, and no run is installing them or showing how it went.
+    fn selected_addons_show(&self) -> bool {
+        let pane = &self.search_pane;
+        !pane.marks.is_empty()
+            && pane.batch.is_none()
+            && !matches!(pane.install_state, SearchInstallState::BatchDone(_))
+    }
+
     /// Whether typed keys go to the install box right now.
     fn search_box_focused(&self) -> bool {
         let pane = &self.search_pane;
@@ -287,6 +445,7 @@ impl App {
             && pane.pending_direct_replace().is_none()
             && !pane.results_focused()
             && !self.install_running()
+            && pane.batch.is_none()
     }
 
     pub(super) fn render_search_input(&self, area: Rect, buffer: &mut Buffer) {
@@ -300,8 +459,8 @@ impl App {
             })
             .title(" Addon name or link ");
         let room = usize::from(area.width.saturating_sub(2));
-        // Dimmed while an install runs: the box takes no text then.
-        let text_style = if self.install_running() {
+        // Dimmed while an install or a run is on: the box takes no text then.
+        let text_style = if self.install_running() || self.search_pane.batch.is_some() {
             self.ui_theme.roles.muted
         } else {
             Style::default()
@@ -352,12 +511,14 @@ impl App {
         let quiet = matches!(
             pane.install_state,
             SearchInstallState::Success { .. }
+                | SearchInstallState::BatchDone(_)
                 | SearchInstallState::Error { .. }
                 | SearchInstallState::Checking { .. }
                 | SearchInstallState::Installing { .. }
                 | SearchInstallState::InstallingDirect { .. }
         ) || pane.in_progress;
-        if self.install_running() && pane.key_box.is_none() {
+        // During a run, also while a question waits between two installs.
+        if (self.install_running() || pane.batch.is_some()) && pane.key_box.is_none() {
             return Line::from(Span::styled(
                 "Installing. You can type again when it's done.",
                 muted,
@@ -530,17 +691,19 @@ impl App {
             ));
             vec![Line::from(spans)]
         };
+        // A run of selected addons shows its own rows (`batch_run_lines`).
+        let installing =
+            |name: &str, from: &str| working(format!("Installing {name} from {from}…"));
         match &pane.install_state {
             SearchInstallState::Checking { addon_name, .. }
             | SearchInstallState::Installing { addon_name, .. } => {
-                return Some(working(format!("Installing {addon_name} from Wago.io…")));
+                return Some(installing(addon_name, "Wago.io"));
             }
             SearchInstallState::InstallingDirect { request } => {
-                return Some(working(format!(
-                    "Installing {} from {}…",
-                    request.name(),
-                    request.provider.label()
-                )));
+                return Some(installing(&request.name(), request.provider.label()));
+            }
+            SearchInstallState::BatchDone(summary) => {
+                return Some(self.batch_summary_lines(summary, width));
             }
             SearchInstallState::ConfirmDirectReplace { name, .. } => {
                 return Some(vec![Line::from(Span::styled(
@@ -584,8 +747,9 @@ impl App {
                     )));
                 }
                 lines.push(Line::from(""));
+                let enter = self.finished_enter_label();
                 let mut keys = self.body_keys_line(&[
-                    ("enter", "install another", true),
+                    ("enter", enter.as_str(), true),
                     ("esc", "back to my addons", false),
                 ]);
                 keys.spans.insert(0, Span::raw("  "));
@@ -662,6 +826,334 @@ impl App {
         None
     }
 
+    /// One row per addon of a run: a mark for where it is, its name, its
+    /// source, and a word on how it went. A failure's advice wraps under
+    /// the word.
+    fn batch_rows_lines(&self, rows: &[RunRow], width: u16) -> Vec<Line<'static>> {
+        let (groups, shared) = self.batch_row_groups(rows, width, None);
+        groups.into_iter().flatten().chain(shared).collect()
+    }
+
+    /// `batch_rows_lines`, as the wrapped lines of each row, then the advice
+    /// said once under them. The row with id `asking` has a question open.
+    fn batch_row_groups(
+        &self,
+        rows: &[RunRow],
+        width: u16,
+        asking: Option<&str>,
+    ) -> (Vec<Vec<Line<'static>>>, Vec<Line<'static>>) {
+        // Advice that several failed the same way for is said once, under
+        // the list; their rows just say they didn't install.
+        let shared = |advice: &str| {
+            rows.iter()
+                .filter(|row| matches!(&row.state, RunState::Failed(other) if other == advice))
+                .count()
+                > 1
+        };
+        let roles = self.ui_theme.roles;
+        let symbols = self.ui_theme.symbols;
+        let muted = roles.muted;
+        let glyph_width = if symbols.simple { 4 } else { 2 };
+        let marked: Vec<_> = rows
+            .iter()
+            .map(|row| match &row.state {
+                _ if asking == Some(row.id.as_str()) => (
+                    "?",
+                    Style::default().fg(roles.lemon),
+                    "Needs your answer".to_string(),
+                    Style::default().fg(roles.lemon),
+                ),
+                RunState::Waiting => ("○", muted, String::new(), muted),
+                RunState::Installing => (
+                    self.spinner_frame(),
+                    Style::default().fg(roles.lemon),
+                    format!("Installing{}", symbols.ellipsis),
+                    Style::default().fg(roles.lemon),
+                ),
+                RunState::Installed(warning) => (
+                    symbols.done,
+                    Style::default().fg(roles.green),
+                    warning.clone().unwrap_or_else(|| "Installed".to_string()),
+                    if warning.is_some() {
+                        Style::default().fg(roles.amber)
+                    } else {
+                        muted
+                    },
+                ),
+                RunState::Kept => ("·", muted, "Kept your copy".to_string(), muted),
+                RunState::Failed(advice) => (
+                    symbols.failed,
+                    Style::default().fg(roles.red),
+                    if shared(advice) {
+                        "Didn't install".to_string()
+                    } else {
+                        advice.clone()
+                    },
+                    Style::default().fg(roles.text),
+                ),
+                RunState::NotTried => ("·", muted, "Not tried".to_string(), muted),
+            })
+            .collect();
+        let longest = rows.iter().map(|row| cells(&row.name)).max().unwrap_or(0);
+        // The indent, the mark, and the source with its gaps.
+        let chrome = 2 + glyph_width + 2 + 7 + 2;
+        let width_cells = usize::from(width);
+        // Names get the room the longest word leaves on one line, counting
+        // at least "Needs your answer" so the column stays put as rows move
+        // between their short words. When a word would wrap anyway, it
+        // starts before the middle, so it keeps at least half the width and
+        // wraps under itself.
+        let longest_word = marked
+            .iter()
+            .map(|(_, _, word, _)| cells(word))
+            .max()
+            .unwrap_or(0)
+            .max(cells("Needs your answer"));
+        let fits = longest.min(width_cells.saturating_sub(chrome + longest_word));
+        let half = longest
+            .min((width_cells / 2).saturating_sub(1 + chrome))
+            .max(8);
+        let name_width = fits.max(half);
+        let word_at = chrome + name_width;
+        let mut groups = Vec::new();
+        for (row, (glyph, glyph_style, word, word_style)) in rows.iter().zip(marked) {
+            let name_style =
+                if matches!(row.state, RunState::Installing) || asking == Some(row.id.as_str()) {
+                    Style::default().fg(roles.text).add_modifier(Modifier::BOLD)
+                } else if matches!(row.state, RunState::Waiting | RunState::NotTried) {
+                    muted
+                } else {
+                    Style::default().fg(roles.text)
+                };
+            let name = cut_with_ellipsis(&row.name, name_width, symbols.ellipsis);
+            let line = Line::from(vec![
+                Span::raw("  "),
+                Span::styled(
+                    format!(
+                        "{glyph}{}",
+                        " ".repeat(glyph_width.saturating_sub(cells(glyph)))
+                    ),
+                    glyph_style,
+                ),
+                Span::styled(
+                    format!(
+                        "{name}{}",
+                        " ".repeat(name_width.saturating_sub(cells(&name)) + 2)
+                    ),
+                    name_style,
+                ),
+                Span::styled(format!("{:<7}  ", row.source), muted),
+                Span::styled(word, word_style),
+            ]);
+            groups.push(wrap_lines_hanging(
+                &[line],
+                width,
+                u16::try_from(word_at).unwrap_or(u16::MAX),
+            ));
+        }
+        let mut said: Vec<&str> = Vec::new();
+        for row in rows {
+            if let RunState::Failed(advice) = &row.state
+                && shared(advice)
+                && !said.contains(&advice.as_str())
+            {
+                said.push(advice);
+            }
+        }
+        let mut lines = Vec::new();
+        if !said.is_empty() {
+            lines.push(Line::from(""));
+            let advice: Vec<Line<'static>> = said
+                .iter()
+                .map(|advice| Line::from(format!("  {advice}")))
+                .collect();
+            lines.extend(wrap_lines_hanging(&advice, width, 2));
+        }
+        (groups, lines)
+    }
+
+    /// While the selected addons install: which one of how many, then a row
+    /// for each, kept to `height` rows around the one installing now.
+    pub(super) fn batch_run_lines(&self, width: u16, height: u16) -> Vec<Line<'static>> {
+        let Some(batch) = &self.search_pane.batch else {
+            return Vec::new();
+        };
+        // The addon the screen is about: installing now, or asked about.
+        let focus = batch
+            .focus_id()
+            .and_then(|id| batch.rows().iter().find(|row| row.id == id));
+        let header = match (batch.stopping(), focus) {
+            (true, Some(focus)) if !batch.is_over() || self.curseforge_mark.is_some() => format!(
+                "Installing {} of {}. Stopping after {}.",
+                batch.shown_position(),
+                batch.total(),
+                focus.name
+            ),
+            _ => format!("Installing {} of {}", batch.shown_position(), batch.total()),
+        };
+        let mut lines = wrap_lines(
+            &[Line::from(Span::styled(
+                header,
+                Style::default()
+                    .fg(self.ui_theme.roles.text)
+                    .add_modifier(Modifier::BOLD),
+            ))],
+            width,
+        );
+        lines.push(Line::from(""));
+        // A question about the one installing now, or the CurseForge one
+        // about the one that just installed.
+        let question = self.pending_wago_install_confirmation.is_some()
+            || self.search_pane.pending_direct_replace().is_some()
+            || self.curseforge_mark.is_some();
+        let asking = if question { batch.focus_id() } else { None };
+        let (groups, shared) = self.batch_row_groups(batch.rows(), width, asking);
+        let room = usize::from(height).saturating_sub(lines.len()).max(1);
+        let total = groups.iter().map(Vec::len).sum::<usize>() + shared.len();
+        if total <= room {
+            lines.extend(groups.into_iter().flatten().chain(shared));
+            return lines;
+        }
+        // Too many to show: keep the addon the screen is about in view, with
+        // up to two rows above it, and fill the rest below.
+        let focus = batch
+            .focus_id()
+            .and_then(|id| batch.rows().iter().position(|row| row.id == id))
+            .unwrap_or(0);
+        let height_of =
+            |from: usize, to: usize| -> usize { groups[from..to].iter().map(Vec::len).sum() };
+        let mut first = focus.saturating_sub(2);
+        while first < focus && height_of(first, focus + 1) > room {
+            first += 1;
+        }
+        // Near the end, show more done rows rather than leave room empty.
+        while first > 0 && height_of(first - 1, groups.len()) + shared.len() <= room {
+            first -= 1;
+        }
+        lines.extend(
+            groups
+                .into_iter()
+                .skip(first)
+                .flatten()
+                .chain(shared)
+                .take(room),
+        );
+        lines
+    }
+
+    /// How the marked addons' run went: what installed, what didn't and
+    /// why, and what enter does now.
+    fn batch_summary_lines(&self, summary: &BatchSummary, width: u16) -> Vec<Line<'static>> {
+        let roles = self.ui_theme.roles;
+        let symbols = self.ui_theme.symbols;
+        let installed = summary.installed.len();
+        let kept_all = installed == 0 && summary.all_well();
+        let (headline, color) = if kept_all {
+            (
+                format!(
+                    "Kept your cop{}.",
+                    if summary.skipped.len() == 1 {
+                        "y"
+                    } else {
+                        "ies"
+                    }
+                ),
+                roles.text,
+            )
+        } else if installed == summary.total && !summary.unrefreshed {
+            (
+                format!(
+                    "{} Installed {installed} addon{}.",
+                    symbols.done,
+                    plural_suffix(installed)
+                ),
+                roles.green,
+            )
+        } else if installed == summary.total {
+            (
+                format!("! Installed {installed} addon{}.", plural_suffix(installed)),
+                roles.amber,
+            )
+        } else if summary.all_well() {
+            // The rest were copies you chose to keep: nothing went wrong.
+            (
+                format!(
+                    "{} Installed {installed} of {}.",
+                    symbols.done, summary.total
+                ),
+                roles.green,
+            )
+        } else if installed == 0 && summary.total == 1 {
+            ("! Didn't install it.".to_string(), roles.red)
+        } else if installed == 0 {
+            (
+                format!("! Installed none of the {} addons.", summary.total),
+                roles.red,
+            )
+        } else {
+            (
+                format!("! Installed {installed} of {}.", summary.total),
+                roles.amber,
+            )
+        };
+        let mut lines = vec![
+            Line::from(Span::styled(
+                headline,
+                Style::default().fg(color).add_modifier(Modifier::BOLD),
+            )),
+            Line::from(""),
+        ];
+        lines.extend(self.batch_rows_lines(&summary.rows, width));
+        lines.push(Line::from(""));
+        if installed > 0 {
+            let title = Style::default().fg(roles.text).add_modifier(Modifier::BOLD);
+            let (they, them) = if installed == 1 {
+                ("It's", "it")
+            } else {
+                ("They're", "them")
+            };
+            // The list wasn't read again after one of them, so it may not show it yet.
+            let listed = if summary.unrefreshed {
+                String::new()
+            } else {
+                format!("{they} in your addon list now. ")
+            };
+            let reload = Line::from(vec![
+                Span::raw(format!("  {listed}Reload the game interface (")),
+                Span::styled("/reload", title),
+                Span::raw(format!(") to use {them}.")),
+            ]);
+            lines.extend(wrap_lines_hanging(&[reload], width, 2));
+            lines.push(Line::from(""));
+        }
+        let enter = self.finished_enter_label();
+        let mut keys = self.body_keys_line(&[
+            ("enter", enter.as_str(), true),
+            ("esc", "back to my addons", false),
+        ]);
+        keys.spans.insert(0, Span::raw("  "));
+        lines.push(keys);
+        lines
+    }
+
+    /// What enter does once an install or a run is over: with addons still
+    /// selected, it installs them. After a run those are the ones that failed
+    /// or were never tried.
+    pub(super) fn finished_enter_label(&self) -> String {
+        let marked = self.search_pane.marks.len();
+        if marked == 0 {
+            return "install another".to_string();
+        }
+        match &self.search_pane.install_state {
+            SearchInstallState::BatchDone(summary) if summary.failed.is_empty() => {
+                "install the rest".to_string()
+            }
+            SearchInstallState::BatchDone(_) => "try again".to_string(),
+            _ if marked == 1 => "install the selected one".to_string(),
+            _ => format!("install the {marked} selected"),
+        }
+    }
+
     /// No results yet: the things you can type, or why a search found none.
     pub(super) fn search_empty_state_lines(&self) -> Vec<Line<'static>> {
         let muted = self.ui_theme.roles.muted;
@@ -726,8 +1218,11 @@ impl App {
         let mut window_start = 0;
         let mut window_end = 0;
 
-        for _ in 0..2 {
-            let reserved_rows = 1 + u16::from(show_above) + u16::from(show_below);
+        // Each "more" line takes a row from the window, which can bring in
+        // the other: three passes always settle.
+        for _ in 0..3 {
+            // The header and the rule under it.
+            let reserved_rows = 2 + u16::from(show_above) + u16::from(show_below);
             let visible_rows = area.height.saturating_sub(reserved_rows).max(1) as usize;
             let (start, end) = visible_search_result_window(
                 result_count,
@@ -744,7 +1239,7 @@ impl App {
         if show_above {
             constraints.push(Constraint::Length(1));
         }
-        constraints.push(Constraint::Min(2));
+        constraints.push(Constraint::Min(3));
         if show_below {
             constraints.push(Constraint::Length(1));
         }
@@ -775,13 +1270,12 @@ impl App {
         // Narrow sheets drop the author before anything else.
         let show_author = table_area.width >= 72;
         let heading = muted.add_modifier(Modifier::BOLD);
-        let mut header = vec![Cell::from(Span::styled("  Addon", heading))];
+        let mut header = vec![Cell::from(Span::styled("   Addon", heading))];
         if show_author {
             header.push(Cell::from(Span::styled("Author", heading)));
         }
         header.push(Cell::from(Span::styled("Downloads", heading)));
         header.push(Cell::from(Span::styled("Version", heading)));
-        header.push(Cell::from(""));
         // Every result, not just the visible window, so the column keeps
         // its width while the list scrolls.
         let longest_version = pane
@@ -799,11 +1293,35 @@ impl App {
                 .as_deref()
                 .or_else(|| result.authors.first().map(String::as_str))
                 .unwrap_or("");
-            let mut cells = vec![Cell::from(Line::from(vec![
+            // The cursor's bar, then the dot of a marked row, or a check for
+            // an addon you already have. A not linked copy can be marked,
+            // and then the dot wins; its preview says you have a copy.
+            let marked = pane.is_marked(&result.id);
+            let installed = match pane.known_entry(result) {
+                Some(addon) => self.linked_known_addon(addon),
+                None => self.installed_copy(result).is_some(),
+            };
+            let lemon = Style::default().fg(self.ui_theme.roles.lemon);
+            let mark = if marked {
+                Span::styled("●", lemon)
+            } else if installed {
                 Span::styled(
-                    if selected { "▌ " } else { "  " },
-                    Style::default().fg(self.ui_theme.roles.lemon),
-                ),
+                    // Simple symbols turn both ● and ✓ into *.
+                    if self.ui_theme.symbols.simple {
+                        "+"
+                    } else {
+                        "✓"
+                    },
+                    Style::default().fg(self.ui_theme.roles.green),
+                )
+            } else {
+                Span::raw(" ")
+            };
+            let mut cells = vec![Cell::from(Line::from(vec![
+                Span::styled(if selected { "▌" } else { " " }, lemon),
+                mark,
+                // A gap between the mark and the name, as in the addon list.
+                Span::raw(" "),
                 Span::styled(
                     result.display_name.clone(),
                     if selected {
@@ -815,6 +1333,13 @@ impl App {
                     },
                 ),
             ]))];
+            // Muted text is too faint on the tint, so a selected row's other
+            // columns use the plain text color.
+            let muted = if marked {
+                Style::default().fg(self.ui_theme.roles.text)
+            } else {
+                muted
+            };
             if show_author {
                 cells.push(Cell::from(Span::styled(author.to_string(), muted)));
             }
@@ -836,38 +1361,34 @@ impl App {
                 ),
                 muted,
             )));
-            let installed = match pane.known_entry(result) {
-                Some(addon) => self.linked_known_addon(addon),
-                None => self.installed_copy(result).is_some(),
-            };
-            cells.push(Cell::from(if installed {
-                Line::from(vec![
-                    Span::styled(
-                        format!("{} ", self.ui_theme.symbols.done),
-                        Style::default().fg(self.ui_theme.roles.green),
-                    ),
-                    Span::styled("Installed", muted),
-                ])
+            // Selected rows are tinted, as in the addon list, in a tint that
+            // reads on the sheet.
+            rows.push(Row::new(cells).style(if marked {
+                self.ui_theme.roles.sheet_selected_row_style()
             } else {
-                Line::from("")
+                Style::default()
             }));
-            rows.push(Row::new(cells));
         }
 
-        let mut widths = vec![Constraint::Min(16)];
+        let mut widths = vec![Constraint::Min(SEARCH_ADDON_MIN_WIDTH)];
         if show_author {
             widths.push(Constraint::Length(20));
         }
-        widths.extend([
-            Constraint::Length(9),
-            Constraint::Length(version_width),
-            Constraint::Length(11),
-        ]);
+        widths.extend([Constraint::Length(9), Constraint::Length(version_width)]);
         let table = Table::new(rows, widths)
-            .header(Row::new(header))
+            .header(Row::new(header).bottom_margin(1))
             .column_spacing(2);
         let mut state = TableState::default();
         render_stateful(table, table_area, buffer, &mut state);
+        // A rule under the header, the same as the one above the preview.
+        if table_area.height > 1 {
+            buffer.set_string(
+                table_area.x,
+                table_area.y + 1,
+                "─".repeat(usize::from(table_area.width.saturating_sub(2))),
+                Style::default().fg(self.ui_theme.roles.border),
+            );
+        }
 
         if show_below {
             let remaining_below = result_count.saturating_sub(window_end);

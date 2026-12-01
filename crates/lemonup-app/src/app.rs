@@ -30,6 +30,7 @@ use lemonup_core::{
 use tokio::sync::mpsc;
 
 use crate::action::AppAction;
+use crate::app::install_marks::{BatchSummary, InstallBatch, InstallMarks, MarkedAddon};
 use crate::app::text_input::{TextEdit, TextInput, sanitize_single_line_paste};
 use crate::backup::{
     BackupDeleteOutcome, BackupEntry, BackupRestoreOutcome, BackupRunOutcome,
@@ -68,6 +69,7 @@ mod dialog;
 mod direct_install;
 mod find_sheet;
 mod games;
+mod install_marks;
 mod keymap;
 mod links;
 mod newer_lemonup;
@@ -509,7 +511,13 @@ enum AppMessage {
     SearchSubmit,
     SearchResultNext,
     SearchResultPrevious,
+    /// Enter: the marked results, or the one the cursor is on.
     SearchInstallSelected,
+    /// Space in the results: marks the one the cursor is on, or unmarks it.
+    SearchToggleMark,
+    SearchClearMarks,
+    /// Esc while the marked addons install: stop after the current one.
+    SearchStopBatch,
     SearchConfirmDirectInstall,
     SearchCancelDirectInstall,
     WagoConfirmInstall,
@@ -2595,6 +2603,11 @@ pub struct SearchPaneState {
     /// The results are only known addons, shown without a Wago.io search
     /// because no Wago.io key is saved.
     known_only: bool,
+    /// The results marked to install together. They stay while the search
+    /// changes, until the sheet closes.
+    marks: InstallMarks,
+    /// The marked addons installing one at a time. Boxed to keep the pane small.
+    batch: Option<Box<InstallBatch>>,
 }
 
 /// Debug output never shows the Wago.io key in the key box.
@@ -2613,6 +2626,8 @@ impl std::fmt::Debug for SearchPaneState {
             .field("install_state", &self.install_state)
             .field("known_rows", &self.known_rows)
             .field("known_only", &self.known_only)
+            .field("marks", &self.marks)
+            .field("batch", &self.batch)
             .finish()
     }
 }
@@ -2671,6 +2686,8 @@ enum SearchInstallState {
         /// For a source that asked LemonUp to slow down, when it may be asked again.
         retry_at: Option<OffsetDateTime>,
     },
+    /// The marked addons are done installing, or the run stopped.
+    BatchDone(BatchSummary),
 }
 
 impl Default for SearchPaneState {
@@ -2687,8 +2704,19 @@ impl Default for SearchPaneState {
             install_state: SearchInstallState::Idle,
             known_rows: Vec::new(),
             known_only: false,
+            marks: InstallMarks::default(),
+            batch: None,
         }
     }
+}
+
+/// What `with_curseforge_note` added after `base` in `status`, if anything.
+fn curseforge_note_in(status: &str, base: &str) -> Option<String> {
+    status
+        .strip_prefix(base)
+        .map(|rest| rest.trim_start_matches('.').trim())
+        .filter(|rest| !rest.is_empty())
+        .map(str::to_string)
 }
 
 /// The row id of a known addon. Names are unique on the list.
@@ -2734,6 +2762,7 @@ impl SearchPaneState {
     /// A search or install still running keeps its state.
     fn open_with_mode(&self, presentation_mode: SearchPresentationMode) -> Self {
         let busy = self.in_progress
+            || self.batch.is_some()
             || matches!(
                 self.install_state,
                 SearchInstallState::Checking { .. }
@@ -2791,7 +2820,9 @@ impl SearchPaneState {
         next.focus = SearchFocus::Box;
         if matches!(
             next.install_state,
-            SearchInstallState::Success { .. } | SearchInstallState::Error { .. }
+            SearchInstallState::Success { .. }
+                | SearchInstallState::Error { .. }
+                | SearchInstallState::BatchDone(_)
         ) {
             next.install_state = SearchInstallState::Idle;
         }
@@ -3076,7 +3107,9 @@ impl SearchPaneState {
     }
 
     fn finish_install(&self, summary: &WagoInstallSummary) -> Self {
-        self.finished(SearchInstallState::Success {
+        let mut next = self.clone();
+        next.marks.remove(&summary.addon_id);
+        next.finished(SearchInstallState::Success {
             addon_id: summary.addon_id.clone(),
             addon_name: summary.addon_name.clone(),
             parent_folder: summary.parent_folder.clone(),
@@ -3160,7 +3193,25 @@ impl SearchPaneState {
         request: &DirectInstallRequest,
         outcome: &DirectInstallOutcome,
     ) -> Self {
-        self.finished(SearchInstallState::Success {
+        let mut next = self.clone();
+        // A known addon installed on its own is no longer waiting to install.
+        let installed: Vec<String> = next
+            .marks
+            .items()
+            .iter()
+            .filter(|addon| {
+                addon
+                    .known
+                    .as_ref()
+                    .and_then(known_direct_request)
+                    .is_some_and(|known| known.target == request.target)
+            })
+            .map(|addon| addon.id().to_string())
+            .collect();
+        for id in installed {
+            next.marks.remove(&id);
+        }
+        next.finished(SearchInstallState::Success {
             addon_id: request.target.clone(),
             addon_name: outcome.addon_name.clone(),
             parent_folder: outcome.parent_folder.clone(),
@@ -3207,6 +3258,7 @@ impl SearchPaneState {
     /// Whether a search or an install is running, so enter waits.
     fn busy(&self) -> bool {
         self.in_progress
+            || self.batch.is_some()
             || matches!(
                 self.install_state,
                 SearchInstallState::Checking { .. }
@@ -3246,7 +3298,103 @@ impl SearchPaneState {
                 addon_name,
                 ..
             } => (addon_id.clone(), addon_name.clone()),
+            SearchInstallState::BatchDone(_) => (None, None),
         }
+    }
+
+    /// Marks the addon, or unmarks it when it is marked.
+    fn toggle_mark(&self, addon: MarkedAddon) -> Self {
+        let mut next = self.clone();
+        next.marks.toggle(addon);
+        next
+    }
+
+    fn clear_marks(&self) -> Self {
+        let mut next = self.clone();
+        next.marks.clear();
+        next
+    }
+
+    /// Whether the result with `id` is marked.
+    fn is_marked(&self, id: &str) -> bool {
+        self.marks.contains(id)
+    }
+
+    /// The marked addons start installing, one at a time.
+    fn start_batch(&self) -> Self {
+        let mut next = self.clone();
+        next.key_box = None;
+        next.install_state = SearchInstallState::Idle;
+        next.batch = Some(Box::new(InstallBatch::new(&self.marks)));
+        next
+    }
+
+    /// Whether an addon of a run is installing, or waiting on its question.
+    fn batch_item_running(&self) -> bool {
+        self.batch
+            .as_ref()
+            .is_some_and(|batch| batch.current().is_some())
+    }
+
+    fn with_batch(&self, change: impl FnOnce(&mut InstallBatch)) -> Self {
+        let mut next = self.clone();
+        if let Some(batch) = next.batch.as_mut() {
+            change(batch);
+        }
+        next.install_state = SearchInstallState::Idle;
+        next
+    }
+
+    /// The run's current addon installed. `warning` is what to say about it.
+    fn batch_installed(&self, warning: Option<String>) -> Self {
+        self.with_batch(|batch| batch.installed(warning))
+    }
+
+    /// The run's current addon installed, but the list couldn't be read
+    /// again: the next addon would run against a list LemonUp can't read, so
+    /// the run stops.
+    fn batch_installed_unrefreshed(&self, warning: String) -> Self {
+        self.with_batch(|batch| batch.installed_unrefreshed(warning))
+    }
+
+    /// You said no to replacing the run's current addon's folders.
+    fn batch_skipped(&self) -> Self {
+        self.with_batch(InstallBatch::skipped)
+    }
+
+    /// The run's current addon didn't install. `stop` stops the run, for a
+    /// failure the rest would run into too.
+    fn batch_failed(&self, advice: String, stop: bool) -> Self {
+        self.with_batch(|batch| {
+            batch.failed(advice);
+            if stop {
+                batch.stop();
+            }
+        })
+    }
+
+    /// Esc during a run: nothing more starts once the current addon is done.
+    fn stop_batch(&self) -> Self {
+        let mut next = self.clone();
+        if let Some(batch) = next.batch.as_mut() {
+            batch.stop();
+        }
+        next
+    }
+
+    /// The run is over: what installed or was skipped is unmarked, so enter
+    /// tries the rest again, and the box empties for the next search.
+    fn finish_batch(&self) -> Self {
+        let Some(batch) = &self.batch else {
+            return self.clone();
+        };
+        let summary = batch.summary();
+        let mut next = self.finished(SearchInstallState::BatchDone(summary));
+        for id in batch.settled_ids() {
+            next.marks.remove(id);
+        }
+        next.batch = None;
+        next
     }
 }
 
@@ -4063,6 +4211,10 @@ impl App {
         for action in self.find_replacement_actions() {
             self.apply(action);
         }
+        // The addons marked in Install, one install at a time.
+        for action in self.install_batch_actions() {
+            self.apply(action);
+        }
         self.take_newer_lemonup_answer();
     }
 
@@ -4506,7 +4658,8 @@ impl App {
             DetailMode::Search
                 if self.search_pane.pending_direct_install().is_none()
                     && !self.search_pane.results_focused()
-                    && !self.install_running() =>
+                    && !self.install_running()
+                    && self.search_pane.batch.is_none() =>
             {
                 return Some(TextBox::Search);
             }
@@ -4586,6 +4739,15 @@ impl App {
         }
         let pane = &self.search_pane;
 
+        // While the marked addons install only esc does anything: it stops
+        // the run once the addon installing now is done.
+        if pane.batch.is_some() {
+            return Some(match key.code {
+                KeyCode::Esc => vec![AppMessage::SearchStopBatch],
+                _ => vec![],
+            });
+        }
+
         // While an install runs only esc does anything (ctrl+c quits earlier).
         if pane.key_box.is_none() && self.install_running() {
             return Some(match key.code {
@@ -4638,13 +4800,19 @@ impl App {
             });
         }
 
+        let marked = !pane.marks.is_empty();
         if pane.results_focused() {
             return Some(match key.code {
                 KeyCode::Down => vec![AppMessage::SearchResultNext],
                 KeyCode::Up => vec![AppMessage::SearchResultPrevious],
+                KeyCode::Enter if marked => vec![AppMessage::SearchInstallSelected],
                 // LemonUp can't install a CurseForge-only addon.
                 KeyCode::Enter if self.known_row_cannot_install() => vec![],
                 KeyCode::Enter => vec![AppMessage::SearchInstallSelected],
+                // Space selects, and never types: on a row that can't be
+                // selected it says why instead of jumping to the box.
+                KeyCode::Char(' ') => vec![AppMessage::SearchToggleMark],
+                KeyCode::Esc if marked => vec![AppMessage::SearchClearMarks],
                 KeyCode::Esc => vec![AppMessage::DashboardCloseOverlay],
                 KeyCode::Char('?') => vec![AppMessage::DashboardOpenHelp],
                 KeyCode::Backspace => {
@@ -4658,8 +4826,18 @@ impl App {
             });
         }
 
+        // After a run the summary says esc goes back to the list.
+        let run_over = matches!(
+            pane.install_state,
+            SearchInstallState::BatchDone(_) | SearchInstallState::Success { .. }
+        );
         Some(match key.code {
+            // With the box empty, enter installs the marked addons.
+            KeyCode::Enter if marked && pane.query.is_empty() => {
+                vec![AppMessage::SearchInstallSelected]
+            }
             KeyCode::Enter => vec![AppMessage::SearchSubmit],
+            KeyCode::Esc if marked && !run_over => vec![AppMessage::SearchClearMarks],
             KeyCode::Esc => vec![AppMessage::DashboardCloseOverlay],
             KeyCode::Down if !pane.results.is_empty() => vec![AppMessage::SearchFocusResults],
             // `?` is a letter in a box with text; Help opens from an empty one.
@@ -5579,6 +5757,21 @@ impl App {
                     self.search_pane.select_previous(),
                 )]
             }
+            // After a failed install enter tries that addon again, as the screen says.
+            AppMessage::SearchInstallSelected
+                if !self.search_pane.marks.is_empty()
+                    && !matches!(
+                        self.search_pane.install_state,
+                        SearchInstallState::Error { .. }
+                    ) =>
+            {
+                self.start_batch_actions()
+            }
+            AppMessage::SearchToggleMark => self.toggle_mark_actions(),
+            AppMessage::SearchClearMarks => vec![AppAction::SetSearchPaneState(
+                self.search_pane.clear_marks(),
+            )],
+            AppMessage::SearchStopBatch => self.stop_batch_actions(),
             AppMessage::SearchInstallSelected => {
                 let known = self
                     .search_pane
@@ -5651,7 +5844,11 @@ impl App {
                 }
             }
             AppMessage::SearchCancelReplace => vec![
-                AppAction::SetSearchPaneState(self.search_pane.clear_install_state()),
+                AppAction::SetSearchPaneState(if self.search_pane.batch_item_running() {
+                    self.search_pane.batch_skipped()
+                } else {
+                    self.search_pane.clear_install_state()
+                }),
                 AppAction::SetStatus(self.dashboard_status_for(
                     StatusKind::Quiet,
                     DetailMode::Search,
@@ -5723,7 +5920,13 @@ impl App {
             AppMessage::WagoCancelInstall => vec![
                 AppAction::SetPendingWagoInstallConfirmation(None),
                 AppAction::Find(FindAction::ReplacementFinished),
-                AppAction::SetSearchPaneState(self.search_pane.clear_install_state()),
+                AppAction::SetSearchPaneState(
+                    if self.search_pane.batch_item_running() && self.find.replacing.is_none() {
+                        self.search_pane.batch_skipped()
+                    } else {
+                        self.search_pane.clear_install_state()
+                    },
+                ),
                 AppAction::SetStatus(self.dashboard_status_for(
                     StatusKind::Quiet,
                     self.dashboard.detail_mode,
@@ -6557,14 +6760,21 @@ impl App {
                 AppTaskEvent::WagoInstallFinished(Ok(WagoInstallTaskOutcome::Installed(
                     outcome,
                 ))) => {
+                    let installed = format!("{} is installed", outcome.summary.addon_name);
                     let (status, follow_up) = self.with_curseforge_note(
-                        format!("{} is installed", outcome.summary.addon_name),
+                        installed.clone(),
                         outcome.summary.installed_folders.iter().map(String::as_str),
                     );
+                    let pane = if self.search_pane.batch_item_running() {
+                        // The next addon's status replaces this one: the summary keeps
+                        // the CurseForge note.
+                        self.search_pane
+                            .batch_installed(curseforge_note_in(&status, &installed))
+                    } else {
+                        self.search_pane.finish_install(&outcome.summary)
+                    };
                     let mut actions = vec![
-                        AppAction::SetSearchPaneState(
-                            self.search_pane.finish_install(&outcome.summary),
-                        ),
+                        AppAction::SetSearchPaneState(pane),
                         AppAction::ReplaceDashboardAddons(outcome.sync.addons),
                         AppAction::SetDashboardDriftReport(Some(outcome.sync.drift_report)),
                         AppAction::CompleteAddonScan {
@@ -6594,10 +6804,18 @@ impl App {
                     WagoInstallTaskOutcome::InstalledNotRefreshed { summary, reason },
                 )) => {
                     let text = unrefreshed_text(&reason);
-                    let mut pane = self.search_pane.finish_install(&summary);
-                    if let SearchInstallState::Success { warning, .. } = &mut pane.install_state {
-                        *warning = Some(text.clone());
-                    }
+                    // The next addon would run against a list LemonUp can't read: the run
+                    // stops here.
+                    let pane = if self.search_pane.batch_item_running() {
+                        self.search_pane.batch_installed_unrefreshed(text.clone())
+                    } else {
+                        let mut pane = self.search_pane.finish_install(&summary);
+                        if let SearchInstallState::Success { warning, .. } = &mut pane.install_state
+                        {
+                            *warning = Some(text.clone());
+                        }
+                        pane
+                    };
                     vec![
                         AppAction::SetSearchPaneState(pane),
                         AppAction::SetPendingWagoInstallConfirmation(None),
@@ -6613,6 +6831,17 @@ impl App {
                 // not the Search pane's.
                 AppTaskEvent::WagoInstallFinished(Err(error)) if self.find.replacing.is_some() => {
                     self.find_replacement_failed_actions(&error)
+                }
+                AppTaskEvent::WagoInstallFinished(Err(error))
+                    if self.search_pane.batch_item_running() =>
+                {
+                    vec![
+                        AppAction::SetSearchPaneState(
+                            self.batch_failed_pane(&error, "Wago.io", None),
+                        ),
+                        AppAction::SetPendingWagoInstallConfirmation(None),
+                        AppAction::SetWagoInstallInProgress(false),
+                    ]
                 }
                 AppTaskEvent::WagoInstallFinished(Err(error)) => {
                     let (addon_id, addon_name) = self.search_pane.install_identity();
@@ -6641,21 +6870,28 @@ impl App {
                         .into_iter()
                         .flatten()
                         .chain([outcome.parent_folder.as_str()]);
-                    let (mut status, follow_up) = self.with_curseforge_note(
-                        format!(
-                            "{} is installed from {}",
-                            outcome.addon_name,
-                            request.provider.label()
-                        ),
-                        folders,
+                    let installed = format!(
+                        "{} is installed from {}",
+                        outcome.addon_name,
+                        request.provider.label()
                     );
+                    let (mut status, follow_up) =
+                        self.with_curseforge_note(installed.clone(), folders);
+                    let note = curseforge_note_in(&status, &installed);
                     if let Some(warning) = &outcome.warning {
                         status.push_str(&format!(" | {warning}"));
                     }
+                    let pane = if self.search_pane.batch_item_running() {
+                        let warning = match (outcome.warning.clone(), note) {
+                            (Some(warning), Some(note)) => Some(format!("{warning} {note}")),
+                            (warning, note) => warning.or(note),
+                        };
+                        self.search_pane.batch_installed(warning)
+                    } else {
+                        self.search_pane.finish_direct_install(&request, &outcome)
+                    };
                     let mut actions = vec![
-                        AppAction::SetSearchPaneState(
-                            self.search_pane.finish_direct_install(&request, &outcome),
-                        ),
+                        AppAction::SetSearchPaneState(pane),
                         AppAction::ReplaceDashboardAddons(outcome.sync.addons),
                         AppAction::SetDashboardDriftReport(Some(outcome.sync.drift_report)),
                         AppAction::CompleteAddonScan {
@@ -6684,6 +6920,22 @@ impl App {
                             request,
                             &error.clash.clone().unwrap_or_default(),
                             self.curseforge_now(),
+                        )),
+                        AppAction::SetDirectInstallInProgress(false),
+                    ]
+                }
+                AppTaskEvent::DirectInstallFinished {
+                    request,
+                    result: Err(error),
+                } if self.search_pane.batch_item_running() => {
+                    let token = (request.provider.label() == "GitHub")
+                        .then(crate::github::github_token_source)
+                        .flatten();
+                    vec![
+                        AppAction::SetSearchPaneState(self.batch_failed_pane(
+                            &error,
+                            request.provider.label(),
+                            token,
                         )),
                         AppAction::SetDirectInstallInProgress(false),
                     ]
@@ -10210,6 +10462,7 @@ mod tests {
 
     mod curseforge_mark;
     mod find_sheet;
+    mod install_marks;
     mod newer_lemonup;
     mod source_pauses;
     mod terminal_bar;
@@ -12522,6 +12775,8 @@ mod tests {
             install_state: SearchInstallState::Idle,
             known_rows: Vec::new(),
             known_only: false,
+            marks: Default::default(),
+            batch: None,
         };
         let checking = app
             .search_pane
@@ -12592,6 +12847,8 @@ mod tests {
             install_state: SearchInstallState::Idle,
             known_rows: Vec::new(),
             known_only: false,
+            marks: Default::default(),
+            batch: None,
         };
 
         let actions = app.update(AppMessage::SearchInstallSelected);
@@ -19072,7 +19329,7 @@ pick = "A Pick from TukUI."
                 let raid = row_of(&rows, "Known Raid Tools");
                 assert!(raid.contains("GitHub"), "{context}:\n{screen}");
                 // The linked copy of its repository.
-                assert!(raid.contains("Installed"), "{context}:\n{screen}");
+                assert!(raid.contains("✓ Known Raid Tools"), "{context}:\n{screen}");
                 // No downloads.
                 assert!(
                     !raid.chars().any(|character| character.is_ascii_digit()),
@@ -19086,7 +19343,7 @@ pick = "A Pick from TukUI."
                 assert!(!key_line.contains("enter"), "{context}: {key_line}");
                 let bags = row_of(&rows, "Known Bags");
                 assert!(bags.contains("CurseForge"), "{context}:\n{screen}");
-                assert!(!bags.contains("Installed"), "{context}:\n{screen}");
+                assert!(!bags.contains('✓'), "{context}:\n{screen}");
                 let preview: Vec<String> = app
                     .search_selected_preview_lines(width)
                     .iter()
@@ -19137,7 +19394,7 @@ pick = "A Pick from TukUI."
                 let rows = render_rows(&mut app, width, height);
                 let screen = rows.join("\n");
                 assert!(
-                    !row_of(&rows, "Known Raid Tools").contains("Installed"),
+                    !row_of(&rows, "Known Raid Tools").contains('✓'),
                     "{width}x{height}:\n{screen}"
                 );
                 assert!(
@@ -19926,7 +20183,7 @@ pick = "A Pick from TukUI."
                         "Known Bags",
                         "GitHub",
                         "CurseForge",
-                        "Installed",
+                        "✓ Known Raid Tools",
                         "Result Addon 0",
                         "github.com/RaidOwner/KnownRaidTools",
                     ]),
@@ -21018,6 +21275,18 @@ pick = "A Pick from TukUI."
                 app.search_pane.query = "bigwigs".into();
                 apply_all(app, AppMessage::SearchSubmit);
             }
+            fn install_marked(app: &mut App) {
+                open_install_results(app);
+                let result = app.search_pane.results[1].clone();
+                app.search_pane.marks.toggle(crate::app::MarkedAddon {
+                    result,
+                    known: None,
+                });
+            }
+            fn install_batch_running(app: &mut App) {
+                install_marked(app);
+                app.search_pane = app.search_pane.start_batch();
+            }
             fn install_link(app: &mut App) {
                 install_typing(app);
                 app.search_pane.query = "https://github.com/WeakAuras/WeakAuras2".into();
@@ -21059,6 +21328,10 @@ pick = "A Pick from TukUI."
                     install_typing
                 }
                 (HelpContext::InstallSearch, "Install from a link?") => install_link,
+                (HelpContext::InstallSearch, "With addons selected") => install_marked,
+                (HelpContext::InstallSearch, "While the selected ones install") => {
+                    install_batch_running
+                }
                 (HelpContext::InstallSearch, "Your Wago.io key") => install_key_box,
                 (HelpContext::InstallSearch, "Questions") => {
                     |app| questions_in(open_install_results, app)
@@ -21145,7 +21418,8 @@ pick = "A Pick from TukUI."
                 | HelpWhen::NoJob
                 | HelpWhen::DetailsOverflow
                 | HelpWhen::CurseForgeManages
-                | HelpWhen::InstallableResult => {}
+                | HelpWhen::InstallableResult
+                | HelpWhen::MarkableResult => {}
                 HelpWhen::FirstRunCard => {
                     app.dashboard = DashboardState::from_addons(vec![
                         AddonRecord::new("First", "First", SourceKind::Manual),

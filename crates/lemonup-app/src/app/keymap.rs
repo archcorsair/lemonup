@@ -52,6 +52,7 @@ const HELP: KeyCodes = &[KeyCode::Char('?')];
 /// Settings opens on `s`, and on `,` as before.
 const SETTINGS: KeyCodes = &[KeyCode::Char('s'), KeyCode::Char(',')];
 const SELECT: KeyCodes = &[KeyCode::Char(' '), KeyCode::Char('a')];
+const SPACE: KeyCodes = &[KeyCode::Char(' ')];
 
 /// One entry of the key table, as the key line shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -182,6 +183,9 @@ pub(super) enum HelpWhen {
     /// The Install result the cursor is on can be installed: it is not a
     /// CurseForge-only addon or one whose repository is already linked.
     InstallableResult,
+    /// The Install result the cursor is on can be selected: it can be
+    /// installed and is not installed and linked already.
+    MarkableResult,
 }
 
 /// The left hand side of a Help row.
@@ -602,11 +606,28 @@ static INSTALL_HELP: HelpPage = HelpPage {
                 HelpRow::key("↑ ↓", "move; ↑ on the first goes back to the box", K_ARROWS),
                 HelpRow::key("enter", "install the one you are on", K_ENTER)
                     .when(HelpWhen::InstallableResult),
+                HelpRow::key("space", "select or unselect", &[ch(' ')])
+                    .when(HelpWhen::MarkableResult),
                 HelpRow::key("letters", "go back to the box and type", &[ch('w')]),
                 HelpRow::key("PgUp PgDn", "scroll", K_PAGE),
                 HelpRow::key("Home End", "top, bottom", K_ENDS),
                 HelpRow::key("esc", "close Install", K_ESC),
             ],
+        },
+        HelpSection {
+            title: "With addons selected",
+            rows: &[
+                HelpRow::key("enter", "install the selected ones, one at a time", K_ENTER),
+                HelpRow::key("esc", "clear the selection", K_ESC),
+            ],
+        },
+        HelpSection {
+            title: "While the selected ones install",
+            rows: &[HelpRow::key(
+                "esc",
+                "stop after the one installing now",
+                K_ESC,
+            )],
         },
         QUESTIONS,
         HelpSection {
@@ -1380,6 +1401,21 @@ impl App {
             hints.extend(self.text_box_hints());
             return hints;
         }
+        if let Some(batch) = &pane.batch {
+            if batch.stopping() {
+                return vec![KeyHint::text("Stopping after this one.")];
+            }
+            return vec![
+                KeyHint::text(format!(
+                    "Installing {} of {}.",
+                    batch.shown_position(),
+                    batch.total()
+                )),
+                KeyHint::key(Id::Cancel, "esc", "stop after this one", ESC)
+                    .short("stop")
+                    .kept(),
+            ];
+        }
         if pane.busy() {
             return vec![
                 KeyHint::text(if pane.in_progress {
@@ -1391,6 +1427,34 @@ impl App {
             ];
         }
         let failed = matches!(pane.install_state, SearchInstallState::Error { .. });
+        let marked = pane.marks.len();
+        // Space marks the row the cursor is on, or unmarks it.
+        let space = || {
+            self.cursor_space_works().then(|| {
+                let on_marked = pane
+                    .selected_result()
+                    .is_some_and(|result| pane.is_marked(&result.id));
+                KeyHint::key(
+                    Id::Toggle,
+                    "space",
+                    if on_marked { "unselect" } else { "select" },
+                    SPACE,
+                )
+            })
+        };
+        let clear = || KeyHint::key(Id::Clear, "esc", "clear selection", ESC).short("clear");
+        if pane.results_focused() && !failed && marked > 0 {
+            let mut hints = vec![
+                KeyHint::text(format!("{marked} selected:")),
+                KeyHint::key(Id::Install, "enter", "install", ENTER).main(),
+            ];
+            hints.extend(space());
+            hints.push(KeyHint::key(Id::Results, "↑/↓", "choose", ARROWS));
+            hints.push(clear());
+            hints.extend(self.sheet_scroll_hint(false));
+            hints.push(self.help_hint());
+            return hints;
+        }
         if pane.results_focused() && !failed {
             let mut hints = vec![
                 KeyHint::text("type to change the search"),
@@ -1399,6 +1463,7 @@ impl App {
             if !self.known_row_cannot_install() {
                 hints.push(KeyHint::key(Id::Install, "enter", "install", ENTER).main());
             }
+            hints.extend(space());
             hints.push(close("close"));
             hints.extend(self.sheet_scroll_hint(false));
             hints.push(self.help_hint());
@@ -1406,9 +1471,19 @@ impl App {
         }
         let empty = pane.query.is_empty();
         match &pane.install_state {
+            SearchInstallState::BatchDone(_) if empty => {
+                let mut hints = vec![
+                    KeyHint::key(Id::Install, "enter", self.finished_enter_label(), ENTER).main(),
+                    close("back to my addons"),
+                ];
+                // A long summary scrolls.
+                hints.extend(self.sheet_scroll_hint(false));
+                hints.push(self.help_hint());
+                return hints;
+            }
             SearchInstallState::Success { .. } if empty => {
                 return vec![
-                    KeyHint::key(Id::Install, "enter", "install another", ENTER).main(),
+                    KeyHint::key(Id::Install, "enter", self.finished_enter_label(), ENTER).main(),
                     close("back to my addons"),
                     self.help_hint(),
                 ];
@@ -1427,10 +1502,18 @@ impl App {
             _ => {}
         }
         let mut hints = Vec::new();
-        if empty {
+        // With text in the box enter acts on the text, so the count shows only
+        // while the box is empty.
+        if marked > 0 && empty {
+            hints.push(KeyHint::text(format!("{marked} selected:")));
+        } else if empty {
             hints.push(KeyHint::text("type or paste"));
         }
         match classify_search_input(pane.query.value()) {
+            // With the box empty, enter installs the marked addons.
+            SearchInputIntent::Empty if marked > 0 => {
+                hints.push(KeyHint::key(Id::Install, "enter", "install", ENTER).main());
+            }
             SearchInputIntent::Direct(_) | SearchInputIntent::WagoUrl(_) => {
                 hints.push(KeyHint::key(Id::Install, "enter", "install", ENTER).main());
             }
@@ -1442,7 +1525,7 @@ impl App {
         if !pane.results.is_empty() {
             hints.push(KeyHint::key(Id::Results, "↓", "results", &[KeyCode::Down]));
         }
-        hints.push(close("close"));
+        hints.push(if marked > 0 { clear() } else { close("close") });
         if empty {
             hints.push(self.help_hint());
         } else {

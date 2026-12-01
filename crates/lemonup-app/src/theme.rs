@@ -174,6 +174,9 @@ pub(crate) struct ColorRoles {
     pub(crate) selected_row: Color,
     /// Background of a sheet (an overlay such as Help or Settings).
     pub(crate) sheet: Color,
+    /// A row marked with space on a sheet: a lemon wash, since
+    /// `selected_row` is too close to the sheet's own background.
+    pub(crate) sheet_selected_row: Color,
     /// The outline of a sheet.
     pub(crate) border: Color,
     /// The cursor row is reverse video and bold, not a background color:
@@ -196,6 +199,7 @@ impl ColorRoles {
             cursor_row: Color::Rgb(0x32, 0x38, 0x56),
             selected_row: Color::Rgb(0x2c, 0x31, 0x48),
             sheet: Color::Rgb(0x29, 0x2e, 0x45),
+            sheet_selected_row: Color::Rgb(0x49, 0x47, 0x48),
             border: Color::Rgb(0x5d, 0x66, 0x94),
             reverse_cursor: false,
         }
@@ -217,6 +221,7 @@ impl ColorRoles {
             cursor_row: Color::Rgb(0xcf, 0xd4, 0xe3),
             selected_row: Color::Rgb(0xd8, 0xdb, 0xe6),
             sheet: Color::Rgb(0xee, 0xef, 0xf4),
+            sheet_selected_row: Color::Rgb(0xe0, 0xdd, 0xd7),
             border: Color::Rgb(0x7f, 0x88, 0xad),
             reverse_cursor: false,
         }
@@ -239,6 +244,7 @@ impl ColorRoles {
             cursor_row: Color::Reset,
             selected_row: Color::Reset,
             sheet: Color::Reset,
+            sheet_selected_row: Color::Reset,
             border: Color::DarkGray,
             reverse_cursor: true,
         }
@@ -259,6 +265,15 @@ impl ColorRoles {
             Style::default().add_modifier(Modifier::BOLD)
         } else {
             Style::default().bg(self.selected_row)
+        }
+    }
+
+    /// A row marked with space on a sheet.
+    pub(crate) fn sheet_selected_row_style(self) -> Style {
+        if self.reverse_cursor {
+            Style::default().add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().bg(self.sheet_selected_row)
         }
     }
 
