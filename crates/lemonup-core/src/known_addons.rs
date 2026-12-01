@@ -173,7 +173,7 @@ fn check_entry(raw: RawAddon) -> Result<KnownAddon, String> {
         None => None,
         Some(line) => {
             let line = line.trim().to_string();
-            if line.is_empty() || line.contains(['\n', '\r']) {
+            if line.is_empty() || line.chars().any(char::is_control) {
                 return Err(format!(
                     "known addons list: '{name}' needs its pick on one line, not empty"
                 ));
@@ -214,7 +214,8 @@ fn check_entry(raw: RawAddon) -> Result<KnownAddon, String> {
             ));
         }
         let id = match raw.wago_id {
-            Some(id) if is_wago_id(&id) => id,
+            // The slug pasted as the id is the easy mistake: both are letters.
+            Some(id) if is_wago_id(&id) && !id.eq_ignore_ascii_case(&slug) => id,
             _ => {
                 return Err(format!(
                     "known addons list: '{name}' needs the wago_id Wago.io gives the addon"
@@ -232,9 +233,10 @@ fn check_entry(raw: RawAddon) -> Result<KnownAddon, String> {
         return only_pick(name, KnownSource::WoWInterface { id }, raw.games, pick);
     }
     if let Some(slug) = raw.tukui {
-        if !is_slug(&slug) {
+        // The two packages LemonUp installs from TukUI.
+        if !TUKUI_SLUGS.contains(&slug.as_str()) {
             return Err(format!(
-                "known addons list: '{name}' tukui '{slug}' is not a TukUI slug"
+                "known addons list: '{name}' tukui '{slug}' is not elvui or tukui"
             ));
         }
         return only_pick(name, KnownSource::TukUi { slug }, raw.games, pick);
@@ -307,8 +309,11 @@ fn only_pick(
     })
 }
 
+/// The TukUI slugs LemonUp can install.
+const TUKUI_SLUGS: [&str; 2] = ["elvui", "tukui"];
+
 /// Lowercase ASCII letters, digits and single dashes inside, as in
-/// `addons.wago.io/addons/dungeon-journal` or TukUI's `elvui`.
+/// `addons.wago.io/addons/dungeon-journal`.
 fn is_slug(text: &str) -> bool {
     !text.is_empty()
         && text.chars().all(|character| {
@@ -780,6 +785,12 @@ pick = "A whole new interface."
     fn install_search_does_not_list_wago_wowinterface_or_tukui_picks_by_name() {
         let list = picks_sample();
         for query in ["dungeon journal", "training", "elvui"] {
+            // The names have the words; only their kind keeps them out.
+            assert!(list.iter().any(|addon| any_name_has_every_word(
+                query,
+                &GAME_WORDS,
+                &[addon.name.as_str()]
+            )));
             assert!(
                 matching_known_addons(&list, query, GameFlavor::Forever).is_empty(),
                 "'{query}' matched"
@@ -814,7 +825,7 @@ pick = "A whole new interface."
 
     #[test]
     fn a_pick_must_be_one_line_and_not_empty() {
-        for pick in ["\"\"", "\"   \"", "\"one\\ntwo\""] {
+        for pick in ["\"\"", "\"   \"", "\"one\\ntwo\"", "\"one\\ttwo\""] {
             let text = format!(
                 "[[addon]]\nname = \"A\"\ntukui = \"elvui\"\ngames = [\"forever\"]\npick = {pick}\n"
             );
@@ -847,6 +858,8 @@ pick = "A whole new interface."
             "wago = \"layerswap\"",
             "wago = \"layerswap\"\nwago_id = \"\"",
             "wago = \"layerswap\"\nwago_id = \"BK-pE\"",
+            "wago = \"layerswap\"\nwago_id = \"layerswap\"",
+            "wago = \"layerswap\"\nwago_id = \"LayerSwap\"",
             "wago = \"LayerSwap\"\nwago_id = \"BKpEqZGE\"",
             "wago = \"layer swap\"\nwago_id = \"BKpEqZGE\"",
             "wago = \"-layerswap\"\nwago_id = \"BKpEqZGE\"",
@@ -866,7 +879,12 @@ pick = "A whole new interface."
         let entry = |source: &str| {
             format!("[[addon]]\nname = \"A\"\n{source}\ngames = [\"forever\"]\npick = \"P.\"\n")
         };
-        for bad in ["wowinterface = 0", "tukui = \"\"", "tukui = \"ElvUI\""] {
+        for bad in [
+            "wowinterface = 0",
+            "tukui = \"\"",
+            "tukui = \"ElvUI\"",
+            "tukui = \"addonskins\"",
+        ] {
             assert!(
                 parse_known_addons(&entry(bad)).is_err(),
                 "{bad} was accepted"
