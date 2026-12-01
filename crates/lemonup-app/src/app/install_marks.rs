@@ -416,7 +416,8 @@ impl App {
         provider: &str,
         github_token: Option<GithubTokenSource>,
     ) -> SearchPaneState {
-        let advice = install_error_advice(error.kind, provider, error.clash.as_ref(), github_token);
+        let advice =
+            install_error_advice(error.kind, provider, error.clash.as_deref(), github_token);
         let mut pane = self.search_pane.clone();
         let Some(batch) = pane.batch.as_mut() else {
             return pane;

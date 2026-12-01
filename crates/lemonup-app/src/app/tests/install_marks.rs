@@ -519,7 +519,7 @@ fn a_known_addons_folders_in_the_way_still_ask_and_name_them() {
         ..FolderClash::default()
     };
     let mut error = SourceError::new(SourceErrorKind::FoldersInTheWay, "in the way");
-    error.clash = Some(clash);
+    error.clash = Some(Box::new(clash));
     apply_all(
         &mut app,
         AppMessage::BackgroundTask(AppTaskEvent::DirectInstallFinished {
