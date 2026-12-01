@@ -3,7 +3,9 @@ use ratatui::widgets::Widget;
 
 use super::direct_install::DirectInstallProvider;
 use super::install_marks::{RunRow, RunState};
-use super::sheet::{SheetBody, SheetRoom, render_stateful, text_height, wrap_lines_hanging};
+use super::sheet::{
+    SheetBody, SheetRoom, render_stateful, text_height, wrap_lines, wrap_lines_hanging,
+};
 use super::*;
 use crate::github::GithubTokenSource;
 use crate::source_error::FolderClash;
@@ -269,9 +271,8 @@ impl App {
             });
             return body;
         }
-        // While the selected ones install, a row for each, unless a
-        // question about one of them is open.
-        // A question about one of them shows over the list.
+        // While the selected ones install, a row for each. A question about
+        // one of them shows over the list.
         if pane.batch.is_some() {
             body.text(self.batch_run_lines(width, max_height.saturating_sub(5)));
             return body;
@@ -514,7 +515,8 @@ impl App {
                 | SearchInstallState::Installing { .. }
                 | SearchInstallState::InstallingDirect { .. }
         ) || pane.in_progress;
-        if self.install_running() && pane.key_box.is_none() {
+        // During a run, also while a question waits between two installs.
+        if (self.install_running() || pane.batch.is_some()) && pane.key_box.is_none() {
             return Line::from(Span::styled(
                 "Installing. You can type again when it's done.",
                 muted,
@@ -687,39 +689,16 @@ impl App {
             ));
             vec![Line::from(spans)]
         };
-        // While marked addons install: which one of how many, and when esc
-        // stopped the run, that it stops after this one.
-        let installing = |name: &str, from: &str| {
-            let Some(batch) = &pane.batch else {
-                return working(format!("Installing {name} from {from}…"));
-            };
-            let mut lines = working(format!(
-                "Installing {} of {}: {name} from {from}…",
-                batch.position(),
-                batch.total()
-            ));
-            if batch.stopping() {
-                lines.push(Line::from(""));
-                lines.push(Line::from(Span::styled(
-                    format!("  Stopping after {name}."),
-                    self.ui_theme.roles.muted,
-                )));
-            }
-            lines
-        };
+        // A run of selected addons shows its own rows (`batch_run_lines`).
+        let installing =
+            |name: &str, from: &str| working(format!("Installing {name} from {from}…"));
         match &pane.install_state {
             SearchInstallState::Checking { addon_name, .. }
             | SearchInstallState::Installing { addon_name, .. } => {
                 return Some(installing(addon_name, "Wago.io"));
             }
             SearchInstallState::InstallingDirect { request } => {
-                // A marked known addon shows by its name on the list.
-                let name = pane
-                    .batch
-                    .as_ref()
-                    .and_then(|batch| batch.current())
-                    .map_or_else(|| request.name(), |addon| addon.name().to_string());
-                return Some(installing(&name, request.provider.label()));
+                return Some(installing(&request.name(), request.provider.label()));
             }
             SearchInstallState::BatchDone(summary) => {
                 return Some(self.batch_summary_lines(summary, width));
@@ -849,6 +828,18 @@ impl App {
     /// source, and a word on how it went. A failure's advice wraps under
     /// the word.
     fn batch_rows_lines(&self, rows: &[RunRow], width: u16) -> Vec<Line<'static>> {
+        let (groups, shared) = self.batch_row_groups(rows, width, None);
+        groups.into_iter().flatten().chain(shared).collect()
+    }
+
+    /// `batch_rows_lines`, as the wrapped lines of each row, then the advice
+    /// said once under them. The row with id `asking` has a question open.
+    fn batch_row_groups(
+        &self,
+        rows: &[RunRow],
+        width: u16,
+        asking: Option<&str>,
+    ) -> (Vec<Vec<Line<'static>>>, Vec<Line<'static>>) {
         // Advice that several failed the same way for is said once, under
         // the list; their rows just say they didn't install.
         let shared = |advice: &str| {
@@ -857,29 +848,29 @@ impl App {
                 .count()
                 > 1
         };
-        let asking = self.pending_wago_install_confirmation.is_some()
-            || self.search_pane.pending_direct_replace().is_some()
-            || self.curseforge_mark.is_some();
         let roles = self.ui_theme.roles;
         let symbols = self.ui_theme.symbols;
         let muted = roles.muted;
         let glyph_width = if symbols.simple { 4 } else { 2 };
         let longest = rows.iter().map(|row| cells(&row.name)).max().unwrap_or(0);
-        // Room for the indent, the mark, the source and the gaps, and a word.
+        // The indent, the mark, and the source with its gaps.
+        let chrome = 2 + glyph_width + 2 + 7 + 2;
+        // The words and advice start before the middle, so they keep at
+        // least half the width and wrap under themselves.
         let name_width = longest
-            .min(usize::from(width).saturating_sub(2 + glyph_width + 2 + 7 + 2 + 12))
+            .min((usize::from(width) / 2).saturating_sub(1 + chrome))
             .max(8);
-        let word_at = 2 + glyph_width + name_width + 2 + 7 + 2;
-        let mut lines = Vec::new();
+        let word_at = chrome + name_width;
+        let mut groups = Vec::new();
         for row in rows {
             let (glyph, glyph_style, word, word_style) = match &row.state {
-                RunState::Waiting => ("○", muted, String::new(), muted),
-                RunState::Installing if asking => (
+                _ if asking == Some(row.id.as_str()) => (
                     "?",
                     Style::default().fg(roles.lemon),
                     "Needs your answer".to_string(),
                     Style::default().fg(roles.lemon),
                 ),
+                RunState::Waiting => ("○", muted, String::new(), muted),
                 RunState::Installing => (
                     self.spinner_frame(),
                     Style::default().fg(roles.lemon),
@@ -936,7 +927,7 @@ impl App {
                 Span::styled(format!("{:<7}  ", row.source), muted),
                 Span::styled(word, word_style),
             ]);
-            lines.extend(wrap_lines_hanging(
+            groups.push(wrap_lines_hanging(
                 &[line],
                 width,
                 u16::try_from(word_at).unwrap_or(u16::MAX),
@@ -951,6 +942,7 @@ impl App {
                 said.push(advice);
             }
         }
+        let mut lines = Vec::new();
         if !said.is_empty() {
             lines.push(Line::from(""));
             let advice: Vec<Line<'static>> = said
@@ -959,50 +951,71 @@ impl App {
                 .collect();
             lines.extend(wrap_lines_hanging(&advice, width, 2));
         }
-        lines
+        (groups, lines)
     }
 
     /// While the selected addons install: which one of how many, then a row
     /// for each, kept to `height` rows around the one installing now.
-    fn batch_run_lines(&self, width: u16, height: u16) -> Vec<Line<'static>> {
+    pub(super) fn batch_run_lines(&self, width: u16, height: u16) -> Vec<Line<'static>> {
         let Some(batch) = &self.search_pane.batch else {
             return Vec::new();
         };
         let header = match (batch.stopping(), batch.current()) {
             (true, Some(current)) => format!(
                 "Installing {} of {}. Stopping after {}.",
-                batch.position(),
+                batch.shown_position(),
                 batch.total(),
                 current.name()
             ),
-            _ => format!("Installing {} of {}", batch.position(), batch.total()),
+            _ => format!("Installing {} of {}", batch.shown_position(), batch.total()),
         };
-        let mut lines = vec![
-            Line::from(Span::styled(
+        let mut lines = wrap_lines(
+            &[Line::from(Span::styled(
                 header,
                 Style::default()
                     .fg(self.ui_theme.roles.text)
                     .add_modifier(Modifier::BOLD),
-            )),
-            Line::from(""),
-        ];
-        let rows = self.batch_rows_lines(batch.rows(), width);
+            ))],
+            width,
+        );
+        lines.push(Line::from(""));
+        // A question about the one installing now, or the CurseForge one
+        // about the one that just installed.
+        let question = self.pending_wago_install_confirmation.is_some()
+            || self.search_pane.pending_direct_replace().is_some()
+            || self.curseforge_mark.is_some();
+        let asking = if question { batch.focus_id() } else { None };
+        let (groups, shared) = self.batch_row_groups(batch.rows(), width, asking);
         let room = usize::from(height).saturating_sub(lines.len()).max(1);
-        if rows.len() <= room {
-            lines.extend(rows);
+        let total = groups.iter().map(Vec::len).sum::<usize>() + shared.len();
+        if total <= room {
+            lines.extend(groups.into_iter().flatten().chain(shared));
             return lines;
         }
-        // Too many to show: keep the one installing now in view, a few
-        // done ones above it.
-        let current = batch
-            .rows()
-            .iter()
-            .position(|row| row.state == RunState::Installing)
+        // Too many to show: keep the addon the screen is about in view, with
+        // up to two rows above it, and fill the rest below.
+        let focus = batch
+            .focus_id()
+            .and_then(|id| batch.rows().iter().position(|row| row.id == id))
             .unwrap_or(0);
-        let start = current
-            .saturating_sub(2)
-            .min(rows.len().saturating_sub(room));
-        lines.extend(rows.into_iter().skip(start).take(room));
+        let height_of =
+            |from: usize, to: usize| -> usize { groups[from..to].iter().map(Vec::len).sum() };
+        let mut first = focus.saturating_sub(2);
+        while first < focus && height_of(first, focus + 1) > room {
+            first += 1;
+        }
+        // Near the end, show more done rows rather than leave room empty.
+        while first > 0 && height_of(first - 1, groups.len()) + shared.len() <= room {
+            first -= 1;
+        }
+        lines.extend(
+            groups
+                .into_iter()
+                .skip(first)
+                .flatten()
+                .chain(shared)
+                .take(room),
+        );
         lines
     }
 
@@ -1038,6 +1051,15 @@ impl App {
             (
                 format!("! Installed {installed} addon{}.", plural_suffix(installed)),
                 roles.amber,
+            )
+        } else if summary.all_well() {
+            // The rest were copies you chose to keep: nothing went wrong.
+            (
+                format!(
+                    "{} Installed {installed} of {}.",
+                    symbols.done, summary.total
+                ),
+                roles.green,
             )
         } else if installed == 0 && summary.total == 1 {
             ("! Didn't install it.".to_string(), roles.red)

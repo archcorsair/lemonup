@@ -496,7 +496,9 @@ fn no_to_replacing_a_not_linked_copy_skips_it_and_the_run_goes_on() {
     wago_installed(&mut app, "adi", "AdiBags");
     pump(&mut app);
     let text = screen(&mut app);
-    assert!(text.contains("! Installed 1 of 2."), "{text}");
+    // Keeping your copy is no problem: the sheet agrees with the status bar.
+    assert!(text.contains("✓ Installed 1 of 2."), "{text}");
+    assert_eq!(app.status_line.kind, StatusKind::Done);
     assert!(
         run_row(&text, "Bagnon").contains("Kept your copy"),
         "{text}"
@@ -1159,4 +1161,209 @@ fn a_long_run_keeps_the_addon_installing_now_in_view() {
     assert!(text.contains("Installing 20 of 30"), "{text}");
     assert!(run_row(&text, "Addon 20").contains("Installing"), "{text}");
     assert!(!text.contains("Addon 01"), "{text}");
+}
+
+/// Marks the addons named `names` (searched as `addon`) and starts the run.
+fn start_run_of(app: &mut App, names: &[String]) {
+    search(
+        app,
+        "addon",
+        names
+            .iter()
+            .map(|name| result(&name.to_lowercase(), name))
+            .collect(),
+    );
+    for name in names {
+        mark(app, name);
+    }
+    press(app, KeyCode::Enter);
+}
+
+/// The current Wago.io addon failed on folders of a linked addon named after `folder`,
+/// so each failure has its own advice.
+fn wago_failed_on_folder(app: &mut App, folder: &str) {
+    let clash = FolderClash {
+        linked: vec![(folder.to_string(), format!("{folder} Linked"))],
+        ..FolderClash::default()
+    };
+    apply_all(
+        app,
+        AppMessage::BackgroundTask(AppTaskEvent::WagoInstallFinished(Err(
+            SourceError::folders(SourceErrorKind::FoldersOfLinkedAddon, "linked", clash),
+        ))),
+    );
+}
+
+/// The run's lines at `width` columns, without the question drawn over them.
+fn run_lines(app: &App, width: u16) -> Vec<String> {
+    app.batch_run_lines(width, 40)
+        .iter()
+        .map(|line| {
+            line.spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect()
+        })
+        .collect()
+}
+
+fn curseforge_asks_about(app: &mut App, name: &str) {
+    app.curseforge_mark = Some(crate::app::CurseForgeMark {
+        names: vec![name.to_string()],
+        folders: vec![name.to_string()],
+    });
+}
+
+#[test]
+fn the_curseforge_question_in_a_run_stays_on_the_addon_it_asks_about() {
+    let mut app = install_app();
+    let names: Vec<String> = ["Bagnon", "AdiBags", "Plater"]
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    start_run_of(&mut app, &names);
+    pump(&mut app);
+    wago_installed(&mut app, "bagnon", "Bagnon");
+    curseforge_asks_about(&mut app, "Bagnon");
+    // Nothing starts while the question is open, and the screen stays on Bagnon.
+    assert_eq!(pump(&mut app), None);
+    let text = run_lines(&app, 78).join("\n");
+    assert!(text.starts_with("Installing 1 of 3"), "{text}");
+    assert!(
+        run_row(&text, "Bagnon").contains("Needs your answer"),
+        "{text}"
+    );
+    assert!(!run_row(&text, "AdiBags").contains("Installing"), "{text}");
+    // The hint under the box still says the run is on, not the search's count.
+    let text = render_rows(&mut app, 140, 40).join("\n");
+    assert!(text.contains("Installing. You can type"), "{text}");
+
+    app.curseforge_mark = None;
+    assert_eq!(started_wago_target(pump(&mut app)), "adibags");
+    assert!(screen(&mut app).contains("Installing 2 of 3"));
+}
+
+#[test]
+fn the_run_waits_for_the_curseforge_question_about_its_last_addon() {
+    let mut app = install_app();
+    let names = vec!["Bagnon".to_string(), "AdiBags".to_string()];
+    start_run_of(&mut app, &names);
+    pump(&mut app);
+    wago_installed(&mut app, "bagnon", "Bagnon");
+    pump(&mut app);
+    wago_installed(&mut app, "adibags", "AdiBags");
+    curseforge_asks_about(&mut app, "AdiBags");
+    pump(&mut app);
+    assert!(
+        app.search_pane.batch.is_some(),
+        "the run ended with the question open"
+    );
+    let text = run_lines(&app, 78).join("\n");
+    assert!(text.starts_with("Installing 2 of 2"), "{text}");
+    assert!(
+        run_row(&text, "AdiBags").contains("Needs your answer"),
+        "{text}"
+    );
+
+    app.curseforge_mark = None;
+    pump(&mut app);
+    assert!(app.search_pane.batch.is_none());
+    assert!(screen(&mut app).contains("Installed 2 addons."));
+}
+
+#[test]
+fn a_long_run_keeps_the_addon_installing_now_in_view_after_long_failures() {
+    let mut app = install_app();
+    let names: Vec<String> = (1..=30).map(|n| format!("Addon {n:02}")).collect();
+    start_run_of(&mut app, &names);
+    for n in 1..=12 {
+        pump(&mut app);
+        wago_failed_on_folder(&mut app, &format!("Folder{n:02}"));
+    }
+    pump(&mut app);
+    let text = screen(&mut app);
+    assert!(text.contains("Installing 13 of 30"), "{text}");
+    assert!(run_row(&text, "Addon 13").contains("Installing"), "{text}");
+    // The list starts at a row, not inside an earlier row's advice.
+    let first = text
+        .lines()
+        .skip_while(|line| !line.contains("Installing 13 of 30"))
+        .skip(2)
+        .find(|line| !line.trim().is_empty())
+        .expect("a row");
+    assert!(first.contains("Addon "), "{text}");
+}
+
+#[test]
+fn long_names_keep_the_words_and_advice_in_their_column() {
+    let long = "A Very Long Addon Name That Goes On And On Forever".to_string();
+    for simple in [false, true] {
+        let mut app = install_app();
+        if simple {
+            app.ui_theme.symbols = crate::theme::Symbols::SIMPLE;
+        }
+        let names = vec![long.clone(), "Bagnon".to_string(), "AdiBags".to_string()];
+        start_run_of(&mut app, &names);
+        pump(&mut app);
+        wago_failed_on_folder(&mut app, "Folder01");
+        let request = PendingWagoInstallRequest {
+            target: started_wago_target(pump(&mut app)),
+            source: WagoInstallSource::SearchResult,
+        };
+        apply_all(
+            &mut app,
+            AppMessage::BackgroundTask(AppTaskEvent::WagoInstallFinished(Ok(
+                WagoInstallTaskOutcome::NeedsConfirmation {
+                    request,
+                    inspection: WagoInstallInspection {
+                        addon_id: "bagnon".to_string(),
+                        addon_name: "Bagnon".to_string(),
+                        parent_folder: "Bagnon".to_string(),
+                        installed_folders: vec!["Bagnon".to_string()],
+                        stability: crate::wago::WagoStability::Stable,
+                        version: None,
+                        existing_folders: vec!["Bagnon".to_string()],
+                        tracked_parent: None,
+                    },
+                },
+            ))),
+        );
+        for width in [78, 138] {
+            let rows = run_lines(&app, width);
+            let text = rows.join("\n");
+            let failed = rows
+                .iter()
+                .position(|line| line.contains("A Very Long"))
+                .unwrap_or_else(|| panic!("no long row:\n{text}"));
+            // The advice wraps under itself, never back to the left edge.
+            let row = &rows[failed];
+            let word_at = row[..row.find("Folder01").expect("advice")].chars().count();
+            let next = &rows[failed + 1];
+            assert_eq!(
+                next.len() - next.trim_start().len(),
+                word_at,
+                "{width}:\n{text}"
+            );
+            // The words of a row stay on it.
+            assert!(
+                run_row(&text, "Bagnon").ends_with("Needs your answer"),
+                "{width}:\n{text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn stopping_after_a_long_name_still_fits_at_80x24() {
+    let mut app = install_app();
+    let long = "A Very Long Addon Name That Goes On And On Forever".to_string();
+    let mut names = vec![long.clone()];
+    names.extend((1..=12).map(|n| format!("Addon {n:02}")));
+    start_run_of(&mut app, &names);
+    pump(&mut app);
+    press(&mut app, KeyCode::Esc);
+    let text = screen(&mut app);
+    assert!(text.contains("Stopping after"), "{text}");
+    assert!(!text.contains(" more"), "{text}");
+    assert!(run_row(&text, "Addon 06").contains("Wago.io"), "{text}");
 }
