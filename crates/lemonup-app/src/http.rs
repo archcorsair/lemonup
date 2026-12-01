@@ -3,8 +3,10 @@
 
 use std::time::Duration;
 
-use reqwest::header::{HeaderValue, LOCATION};
+use lemonup_core::SourceKind;
+use reqwest::header::{HeaderMap, HeaderValue, LOCATION, RETRY_AFTER};
 use reqwest::{ClientBuilder, Response, StatusCode, Url};
+use time::OffsetDateTime;
 
 use crate::source_error::{SourceError, SourceErrorKind};
 
@@ -23,6 +25,35 @@ fn client_builder_with(connect: Duration, read: Duration) -> ClientBuilder {
         .user_agent("LemonUp/2 (+https://github.com/archcorsair/lemonup)")
         .connect_timeout(connect)
         .read_timeout(read)
+}
+
+/// `response` when its status is a success, else the error `map_error` makes of it. A source
+/// that asks LemonUp to slow down (429) gives a `SlowDown` with the time its `Retry-After`
+/// names, if any, and `source` is paused until then.
+pub(crate) fn ensure_success(
+    response: Response,
+    source: SourceKind,
+    map_error: fn(reqwest::Error) -> SourceError,
+) -> Result<Response, SourceError> {
+    let retry_at = retry_after(response.headers(), OffsetDateTime::now_utc());
+    let mut error = match response.error_for_status() {
+        Ok(response) => return Ok(response),
+        Err(error) => map_error(error),
+    };
+    if error.kind == SourceErrorKind::SlowDown {
+        error.retry_at = retry_at;
+        crate::source_pause::note(source, &error);
+    }
+    Err(error)
+}
+
+/// The time a `Retry-After` header names: a number of seconds from `now`, or an HTTP date.
+fn retry_after(headers: &HeaderMap, now: OffsetDateTime) -> Option<OffsetDateTime> {
+    let value = headers.get(RETRY_AFTER)?.to_str().ok()?.trim();
+    if let Ok(seconds) = value.parse::<u32>() {
+        return Some(now + time::Duration::seconds(i64::from(seconds)));
+    }
+    OffsetDateTime::parse(value, &time::format_description::well_known::Rfc2822).ok()
 }
 
 /// How many redirects `follow_download_redirects` follows itself, as many as reqwest does.
@@ -156,6 +187,91 @@ mod tests {
             SourceErrorKind::NoConnection
         );
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_429_pauses_the_source_until_its_retry_after() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        crate::source_pause::use_file(dir.path().join("source-pauses.json"));
+        let server = test_server::serve(vec![test_server::response(
+            "429 Too Many Requests",
+            &["Retry-After: 120"],
+            b"slow down",
+        )]);
+        let client = client_builder().build().expect("client builds");
+        let response = client
+            .get(server.url("/addons"))
+            .send()
+            .await
+            .expect("send");
+        let before = OffsetDateTime::now_utc();
+        let error = ensure_success(response, SourceKind::Wago, SourceError::from_reqwest)
+            .expect_err("a 429 is an error");
+
+        assert_eq!(error.kind, SourceErrorKind::SlowDown);
+        assert!(!error.skipped);
+        let retry_at = error.retry_at.expect("Retry-After names a time");
+        let wait = retry_at - before;
+        assert!(
+            wait > time::Duration::seconds(110) && wait <= time::Duration::seconds(121),
+            "{wait}"
+        );
+        // The next request to Wago.io is not sent.
+        let skipped = crate::source_pause::guard(SourceKind::Wago).expect_err("paused");
+        assert!(skipped.skipped);
+        assert!(crate::source_pause::guard(SourceKind::Tukui).is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_429_without_retry_after_pauses_nothing_across_runs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        crate::source_pause::use_file(dir.path().join("source-pauses.json"));
+        let server = test_server::serve(vec![
+            test_server::response("429 Too Many Requests", &[], b"slow down"),
+            test_server::response("500 Internal Server Error", &["Retry-After: 60"], b"oops"),
+        ]);
+        let client = client_builder().build().expect("client builds");
+        let response = client.get(server.url("/a")).send().await.expect("send");
+        let error = ensure_success(
+            response,
+            SourceKind::Tukui,
+            SourceError::from_keyless_reqwest,
+        )
+        .expect_err("a 429 is an error");
+        assert_eq!(error.kind, SourceErrorKind::SlowDown);
+        assert_eq!(error.retry_at, None);
+        assert!(crate::source_pause::guard(SourceKind::Tukui).is_ok());
+
+        // Only a 429 asks LemonUp to slow down, whatever else a response sends.
+        let response = client.get(server.url("/b")).send().await.expect("send");
+        let error = ensure_success(
+            response,
+            SourceKind::Tukui,
+            SourceError::from_keyless_reqwest,
+        )
+        .expect_err("a 500 is an error");
+        assert_eq!(error.kind, SourceErrorKind::Other);
+        assert!(crate::source_pause::guard(SourceKind::Tukui).is_ok());
+    }
+
+    #[test]
+    fn retry_after_reads_seconds_and_http_dates() {
+        let now = OffsetDateTime::from_unix_timestamp(1_700_000_000).expect("now");
+        let headers = |value: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(RETRY_AFTER, HeaderValue::from_str(value).expect("header"));
+            headers
+        };
+        assert_eq!(
+            retry_after(&headers("30"), now),
+            Some(now + time::Duration::seconds(30))
+        );
+        assert_eq!(
+            retry_after(&headers("Tue, 14 Nov 2023 22:20:00 GMT"), now),
+            Some(OffsetDateTime::from_unix_timestamp(1_700_000_400).expect("date"))
+        );
+        assert_eq!(retry_after(&headers("soon"), now), None);
+        assert_eq!(retry_after(&HeaderMap::new(), now), None);
     }
 
     #[tokio::test]

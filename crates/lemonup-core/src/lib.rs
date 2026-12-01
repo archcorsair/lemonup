@@ -15,6 +15,7 @@ pub mod profiles;
 pub mod scan;
 pub mod search_rank;
 pub mod shared;
+pub mod source_pauses;
 pub mod storage;
 pub mod toc_conditions;
 pub mod toc_edit;

@@ -256,10 +256,17 @@ impl App {
             )],
             RowStatus::CheckFailed => {
                 let failure = self.dashboard.check_failure(&item.folder);
+                let now = OffsetDateTime::now_utc();
                 check_failed_sentence(
                     failure.map(|failure| failure.kind),
                     item.source,
                     failure.and_then(|failure| failure.github_token),
+                    self.rate_limit_holding(
+                        item.source,
+                        failure.and_then(|failure| failure.rate_limit),
+                        now,
+                    ),
+                    now,
                 )
                 .into_iter()
                 .map(|(part, is_key)| {
@@ -667,13 +674,27 @@ fn spans_text_width(spans: &[Span<'_>]) -> usize {
 /// (`true`): the cause in plain words when LemonUp knows it, otherwise the
 /// plain fact. `github_token` is where the GitHub token in use comes from, if
 /// one is sent.
+///
+/// While the source's rate limit (`rate_limit`) still holds at `now`, the sentence says until
+/// when, and names no key: a check would skip the addon again.
 pub(super) fn check_failed_sentence(
     kind: Option<SourceErrorKind>,
     source: SourceKind,
     github_token: Option<crate::github::GithubTokenSource>,
+    rate_limit: Option<crate::source_error::RateLimit>,
+    now: OffsetDateTime,
 ) -> Vec<(String, bool)> {
     use crate::github::GithubTokenSource;
     let name = dashboard_source_name(source, true);
+    if kind == Some(SourceErrorKind::SlowDown)
+        && let Some(limit) = rate_limit.filter(|limit| limit.retry_at.is_some_and(|at| at > now))
+    {
+        let mut sentence = crate::source_pause::rate_limit_note(name, limit, now);
+        if source == SourceKind::GitHub && github_token.is_none() {
+            sentence.push_str(" Add a GitHub token in Settings to raise the limit.");
+        }
+        return vec![(sentence, false)];
+    }
     let try_again = |before: String, after: &str| {
         vec![
             (before, false),

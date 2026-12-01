@@ -33,12 +33,21 @@ pub(crate) fn failure(error: &SourceError, request: InstallRequest) -> (String, 
         ..
     } = request;
     let advice = || {
-        crate::app::render_install_search::install_error_advice(
+        crate::app::render_install_search::rate_limited_advice(
             error.kind,
             super::source_label(source),
-            error.clash.as_ref(),
+            error.retry_at,
             github_token,
+            time::OffsetDateTime::now_utc(),
         )
+        .unwrap_or_else(|| {
+            crate::app::render_install_search::install_error_advice(
+                error.kind,
+                super::source_label(source),
+                error.clash.as_deref(),
+                github_token,
+            )
+        })
     };
     // The addon itself is there already, and linked: installing it again is an update. This
     // comes as folders of a linked addon, or from Wago.io as folders in the way.
@@ -615,13 +624,13 @@ mod tests {
 
         // Folders of another linked addon are named with the addon they belong to.
         let mut linked = SourceError::new(SourceErrorKind::FoldersOfLinkedAddon, "raw");
-        linked.clash = Some(FolderClash {
+        linked.clash = Some(Box::new(FolderClash {
             linked: vec![
                 ("Kui_Media".to_string(), "Kui Nameplates".to_string()),
                 ("Kui_Nameplates".to_string(), "Kui Nameplates".to_string()),
             ],
             ..FolderClash::default()
-        });
+        }));
         assert_eq!(
             super::failure(&linked, request(SourceKind::GitHub, "x")),
             said(
@@ -635,10 +644,10 @@ mod tests {
             super::failure(&in_the_way, request(SourceKind::GitHub, "x")),
             said("raw words")
         );
-        in_the_way.clash = Some(FolderClash {
+        in_the_way.clash = Some(Box::new(FolderClash {
             replaceable: vec!["Pawn".to_string(), "PawnExtras".to_string()],
             ..FolderClash::default()
-        });
+        }));
         assert_eq!(
             super::failure(&in_the_way, request(SourceKind::GitHub, "x")),
             said("Its folders are already in your AddOns folder: Pawn, PawnExtras")
@@ -654,7 +663,7 @@ mod tests {
     ) -> crate::source_error::SourceError {
         use crate::source_error::{FolderClash, InstalledAddon, SourceError};
         let mut error = SourceError::new(kind, "raw");
-        error.clash = Some(FolderClash {
+        error.clash = Some(Box::new(FolderClash {
             linked: vec![(folder.to_string(), name.to_string())],
             replaceable: vec![folder.to_string()],
             installed: Some(Box::new(InstalledAddon {
@@ -663,7 +672,7 @@ mod tests {
                 source: linked,
             })),
             ..FolderClash::default()
-        });
+        }));
         error
     }
 

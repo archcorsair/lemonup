@@ -2,6 +2,7 @@
 
 use lemonup_core::{AddonRecord, DEFAULT_PROFILE, SourceKind, UpdateStatus};
 use serde::{Serialize, Serializer};
+use time::OffsetDateTime;
 
 use super::{
     Entry, Paint, Report, Tone, context_line, count_headings, display_version, rows_by_folder,
@@ -71,6 +72,11 @@ struct CheckRow {
     message: Option<String>,
     #[serde(serialize_with = "super::serialize_error_kind")]
     error_kind: Option<SourceErrorKind>,
+    /// The source had asked LemonUp to slow down, so it wasn't asked about this addon.
+    skipped: bool,
+    /// When a source that asked LemonUp to slow down said it may be asked again.
+    #[serde(with = "time::serde::rfc3339::option")]
+    retry_at: Option<OffsetDateTime>,
 }
 
 impl CheckRow {
@@ -137,6 +143,8 @@ impl CheckReport {
                     remote_version: check.remote_version.clone(),
                     message: check.message.clone(),
                     error_kind: check.error_kind,
+                    skipped: check.rate_limit.is_some_and(|limit| limit.skipped),
+                    retry_at: check.rate_limit.and_then(|limit| limit.retry_at),
                 }
             })
             .collect::<Vec<_>>();
@@ -272,6 +280,16 @@ fn failure_note(row: &CheckRow, github_token: Option<GithubTokenSource>) -> Opti
         SourceErrorKind::NotFound => {
             format!(
                 "{first} doesn't list this addon anymore. It may have moved or been taken down."
+            )
+        }
+        // Skipped, or the source named when it may be asked again.
+        SourceErrorKind::SlowDown if row.skipped || row.retry_at.is_some() => {
+            super::rate_limit_note(
+                row.source,
+                row.skipped,
+                row.retry_at,
+                github_token.is_none(),
+                OffsetDateTime::now_utc(),
             )
         }
         SourceErrorKind::SlowDown
@@ -476,6 +494,7 @@ mod tests {
 
     fn check(folder: &str, status: UpdateStatus, remote: Option<&str>) -> CheckResult {
         CheckResult {
+            rate_limit: None,
             addon_name: folder.to_string(),
             status,
             remote_version: remote.map(str::to_string),
@@ -829,6 +848,52 @@ mod tests {
     }
 
     #[test]
+    fn a_skipped_check_says_until_when_its_source_is_limited() {
+        use crate::github::GithubTokenSource;
+        use crate::source_error::RateLimit;
+        let addons = vec![addon("Postal", "Postal", SourceKind::GitHub, Some("3.0"))];
+        let retry_at = time::OffsetDateTime::now_utc() + time::Duration::minutes(23);
+        let mut skipped = check("Postal", UpdateStatus::Error, None);
+        skipped.error_kind = Some(SourceErrorKind::SlowDown);
+        skipped.message = Some("raw words".to_string());
+        skipped.rate_limit = Some(RateLimit {
+            retry_at: Some(retry_at),
+            skipped: true,
+        });
+        let note = |token| {
+            CheckReport::new(
+                None,
+                "default",
+                false,
+                std::slice::from_ref(&skipped),
+                &addons,
+            )
+            .with_github_token(token)
+            .human(Paint::PLAIN.with_width(200))[2]
+                .trim()
+                .to_string()
+        };
+        // No token sent: say until when, then how to raise the limit.
+        let without = note(None);
+        assert!(
+            without.starts_with("Skipped: GitHub is rate limited ")
+                && without.contains(" min). ")
+                && without.ends_with(crate::output::GITHUB_TOKEN_HINT),
+            "{without}"
+        );
+        // A token sent: never ask for one.
+        let with = note(Some(GithubTokenSource::Settings));
+        assert!(
+            with.starts_with("Skipped: GitHub is rate limited ") && with.ends_with(" min)."),
+            "{with}"
+        );
+        // JSON says it was skipped and when to ask again.
+        let report = CheckReport::new(None, "default", false, &[skipped], &addons);
+        let json = serde_json::to_string(&report).expect("json");
+        assert!(json.contains(r#""skipped":true,"retry_at":""#), "{json}");
+    }
+
+    #[test]
     fn a_repository_with_a_new_owner_keeps_its_own_kind_and_detail() {
         let addons = vec![addon("Postal", "Postal", SourceKind::GitHub, Some("3.0"))];
         let mut moved = check("Postal", UpdateStatus::Error, None);
@@ -1076,14 +1141,14 @@ mod tests {
                 r#""addon_dir":"/games/wow/_retail_/Interface/AddOns","#,
                 r#""summary":{"checked":8,"up_to_date":2,"update_available":2,"remote_older":1,"unknown":2,"errors":1},"#,
                 r#""addons":["#,
-                r#"{"name":"Bagnon","folder":"Bagnon","source":"wowinterface","status":"error","installed_version":"11.0.1","remote_version":null,"message":"connection reset","error_kind":"no_connection"},"#,
-                r#"{"name":"Deadly Boss Mods","folder":"DBM-Core","source":"wago","status":"update_available","installed_version":"12.0.8","remote_version":"12.0.10","message":null,"error_kind":null},"#,
-                r#"{"name":"Details","folder":"Details","source":"github","status":"update_available","installed_version":"v1.2","remote_version":"v1.3","message":null,"error_kind":null},"#,
-                r#"{"name":"HandyNotes","folder":"HandyNotes","source":"manual","status":"unknown","installed_version":"1.0","remote_version":null,"message":"addons that are not linked cannot be checked yet","error_kind":null},"#,
-                r#"{"name":"Pawn","folder":"Pawn","source":"wowinterface","status":"remote_older","installed_version":"2.11.4","remote_version":"2.11.2","message":null,"error_kind":null},"#,
-                r#"{"name":"Postal","folder":"Postal","source":"tukui","status":"up_to_date","installed_version":"3.6","remote_version":"3.6","message":null,"error_kind":null},"#,
-                r#"{"name":"Questie","folder":"Questie","source":"github","status":"up_to_date","installed_version":"10.1","remote_version":"10.1","message":null,"error_kind":null},"#,
-                r#"{"name":"WeakAuras","folder":"WeakAuras","source":"wago","status":"unknown","installed_version":null,"remote_version":null,"message":"Wago API key not configured","error_kind":null}"#,
+                r#"{"name":"Bagnon","folder":"Bagnon","source":"wowinterface","status":"error","installed_version":"11.0.1","remote_version":null,"message":"connection reset","error_kind":"no_connection","skipped":false,"retry_at":null},"#,
+                r#"{"name":"Deadly Boss Mods","folder":"DBM-Core","source":"wago","status":"update_available","installed_version":"12.0.8","remote_version":"12.0.10","message":null,"error_kind":null,"skipped":false,"retry_at":null},"#,
+                r#"{"name":"Details","folder":"Details","source":"github","status":"update_available","installed_version":"v1.2","remote_version":"v1.3","message":null,"error_kind":null,"skipped":false,"retry_at":null},"#,
+                r#"{"name":"HandyNotes","folder":"HandyNotes","source":"manual","status":"unknown","installed_version":"1.0","remote_version":null,"message":"addons that are not linked cannot be checked yet","error_kind":null,"skipped":false,"retry_at":null},"#,
+                r#"{"name":"Pawn","folder":"Pawn","source":"wowinterface","status":"remote_older","installed_version":"2.11.4","remote_version":"2.11.2","message":null,"error_kind":null,"skipped":false,"retry_at":null},"#,
+                r#"{"name":"Postal","folder":"Postal","source":"tukui","status":"up_to_date","installed_version":"3.6","remote_version":"3.6","message":null,"error_kind":null,"skipped":false,"retry_at":null},"#,
+                r#"{"name":"Questie","folder":"Questie","source":"github","status":"up_to_date","installed_version":"10.1","remote_version":"10.1","message":null,"error_kind":null,"skipped":false,"retry_at":null},"#,
+                r#"{"name":"WeakAuras","folder":"WeakAuras","source":"wago","status":"unknown","installed_version":null,"remote_version":null,"message":"Wago API key not configured","error_kind":null,"skipped":false,"retry_at":null}"#,
                 r#"],"warnings":[]}"#,
                 "\n"
             )

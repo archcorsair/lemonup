@@ -688,7 +688,48 @@ impl App {
             first.push(Span::raw(" ".repeat(pad)));
             first.extend(badge);
         }
-        second.extend(self.dashboard_answer_spans(now));
+        let mut answer = self.dashboard_answer_spans(now);
+        // A source that asked LemonUp to slow down, while its pause holds.
+        let pauses = self.paused_sources(now);
+        let paused_spans = |with_time: bool| {
+            let mut spans = Vec::new();
+            for &(source, until) in &pauses {
+                let name = dashboard_source_name(source, true);
+                spans.push(Span::styled(" · ", Style::default().fg(roles.dim)));
+                spans.push(Span::styled(
+                    if with_time {
+                        let until = crate::source_pause::until_clock(until, now);
+                        format!("{name} limited {until}")
+                    } else {
+                        format!("{name} limited")
+                    },
+                    Style::default().fg(roles.amber),
+                ));
+            }
+            spans
+        };
+        let mut paused = paused_spans(true);
+        let fits = |answer: &[Span], paused: &[Span]| {
+            spans_width(&second) + spans_width(answer) + spans_width(paused) <= usize::from(width)
+        };
+        // Where all doesn't fit, the pause wins over "checked 5 min ago", then loses its time
+        // (Details and the line a check ends with still say it).
+        let checked = (self.dashboard.items.iter())
+            .filter_map(|item| item.last_checked_at)
+            .max()
+            .map(|checked_at| checked_ago_label(now, checked_at));
+        if !paused.is_empty()
+            && !fits(&answer, &paused)
+            && answer.len() > 2
+            && checked.is_some_and(|label| answer.last().is_some_and(|span| span.content == label))
+        {
+            answer.truncate(answer.len() - 2);
+        }
+        if !paused.is_empty() && !fits(&answer, &paused) {
+            paused = paused_spans(false);
+        }
+        second.extend(answer);
+        second.extend(paused);
         if let Some(warning) = self.profile_warning() {
             second.push(Span::styled(" · ", Style::default().fg(roles.dim)));
             second.push(Span::styled(

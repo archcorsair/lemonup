@@ -9,6 +9,7 @@ use lemonup_core::{
 use lemonup_core::{ScannedAddon, scan_addons_dir};
 use time::OffsetDateTime;
 
+use crate::source_error::SourceError;
 use crate::source_limits::SourceLimits;
 use crate::update_targets::ReplaceNotLinked;
 
@@ -20,6 +21,9 @@ pub(crate) struct CheckResult {
     pub(crate) message: Option<String>,
     /// What kind of trouble a failed live check ran into.
     pub(crate) error_kind: Option<crate::source_error::SourceErrorKind>,
+    /// The source asked LemonUp to slow down: when it may be asked again, and whether this
+    /// addon was skipped.
+    pub(crate) rate_limit: Option<crate::source_error::RateLimit>,
 }
 
 #[cfg(test)]
@@ -70,6 +74,9 @@ pub(crate) struct LiveUpdateResult {
     pub(crate) not_linked: Vec<String>,
     /// Those of `not_linked` that hold a `.git` entry (likely a developer's copy).
     pub(crate) dev_copies: Vec<String>,
+    /// The source asked LemonUp to slow down: when it may be asked again, and whether this
+    /// addon was skipped.
+    pub(crate) rate_limit: Option<crate::source_error::RateLimit>,
 }
 
 #[derive(Debug, Default)]
@@ -91,6 +98,7 @@ pub(crate) fn build_update_checks(
         .map(|addon| {
             let (status, message) = determine_update_status(addon);
             CheckResult {
+                rate_limit: None,
                 addon_name: addon.folder.clone(),
                 status,
                 remote_version: addon.remote_version.clone(),
@@ -129,6 +137,7 @@ fn record_check(
     };
     let (status, message) = determine_update_status(&stored);
     Ok(Some(CheckResult {
+        rate_limit: None,
         addon_name: stored.folder.clone(),
         status,
         remote_version: stored.remote_version.clone(),
@@ -261,6 +270,7 @@ where
             SourceKind::Manual => {
                 let (status, message) = determine_update_status(addon);
                 let result = CheckResult {
+                    rate_limit: None,
                     addon_name: addon.folder.clone(),
                     status,
                     remote_version: addon.remote_version.clone(),
@@ -273,6 +283,7 @@ where
             SourceKind::Wago => {
                 let Some(api_key) = wago_api_key else {
                     let result = CheckResult {
+                        rate_limit: None,
                         addon_name: addon.folder.clone(),
                         status: UpdateStatus::Unknown,
                         remote_version: addon.remote_version.clone(),
@@ -301,7 +312,7 @@ where
             Err(detail) => {
                 // No request went out, so there is no `Started`.
                 let error = crate::source_error::SourceError::from(detail.clone());
-                let result = error_result(addon, error.kind, error.detail);
+                let result = error_result(addon, error);
                 finish(&mut slots, &mut on_event, index, addon, Some(result));
                 continue;
             }
@@ -430,7 +441,7 @@ where
                         remote.source_url,
                         remote.name,
                     )?,
-                    Err(error) => Some(error_result(addon, error.kind, error.detail)),
+                    Err(error) => Some(error_result(addon, error)),
                 };
                 finish(&mut slots, &mut on_event, index, addon, result);
             }
@@ -441,7 +452,7 @@ where
     for (index, addon) in selected.iter().enumerate() {
         if pending[index] {
             let error = stopped_unexpectedly();
-            let result = error_result(addon, error.kind, error.detail);
+            let result = error_result(addon, error);
             finish(&mut slots, &mut on_event, index, addon, Some(result));
         }
     }
@@ -458,17 +469,14 @@ fn stopped_unexpectedly() -> crate::source_error::SourceError {
 }
 
 /// The result of a check that failed for `addon`.
-fn error_result(
-    addon: &AddonRecord,
-    kind: crate::source_error::SourceErrorKind,
-    detail: String,
-) -> CheckResult {
+fn error_result(addon: &AddonRecord, error: crate::source_error::SourceError) -> CheckResult {
     CheckResult {
         addon_name: addon.folder.clone(),
         status: UpdateStatus::Error,
         remote_version: addon.remote_version.clone(),
-        error_kind: Some(kind),
-        message: Some(detail),
+        error_kind: Some(error.kind),
+        rate_limit: error.rate_limit(),
+        message: Some(error.detail),
     }
 }
 
@@ -504,9 +512,17 @@ fn spawn_check(
     join_set
         .spawn(async move {
             let permit = limits.acquire(source).await;
+            // A source that asked LemonUp to slow down is not asked; no request, no `Started`.
+            if let Some(skipped) = limits.skip(source) {
+                return (index, Err(skipped));
+            }
             // The engine stops listening only when it gave up on the run; the check still ends.
             let _ = started_tx.send(folder);
             let remote = fetch.await;
+            // Before the permit goes back, so an addon waiting for it knows.
+            if let Err(error) = &remote {
+                limits.note(source, error);
+            }
             drop(permit);
             (index, remote)
         })
@@ -625,7 +641,9 @@ pub(crate) async fn apply_live_updates(
 }
 
 /// The network part of one addon's update, from the addon's own source.
-pub(crate) async fn prepare_update(request: PrepareRequest) -> Result<PreparedUpdate, String> {
+pub(crate) async fn prepare_update(
+    request: PrepareRequest,
+) -> Result<PreparedUpdate, crate::source_error::SourceError> {
     let PrepareRequest {
         addon,
         client,
@@ -648,7 +666,7 @@ pub(crate) async fn prepare_update(request: PrepareRequest) -> Result<PreparedUp
         SourceKind::GitHub => {
             crate::github::prepare_github_update(client, addon, flavor, force, dry_run).await
         }
-        SourceKind::Manual => Err("addons that are not linked cannot be updated yet".to_string()),
+        SourceKind::Manual => Err("addons that are not linked cannot be updated yet".into()),
     }
 }
 
@@ -657,7 +675,7 @@ pub(crate) async fn prepare_update(request: PrepareRequest) -> Result<PreparedUp
 enum UpdateTurn {
     Manual,
     NoApiKey,
-    Prepared(Result<PreparedUpdate, String>),
+    Prepared(Result<PreparedUpdate, crate::source_error::SourceError>),
 }
 
 /// The update engine. `prepare` builds the network part of one addon's update; it runs here,
@@ -680,7 +698,7 @@ pub(crate) async fn apply_live_updates_in<F, Fut>(
 ) -> Result<LiveUpdateRun, LemonupError>
 where
     F: FnMut(PrepareRequest) -> Fut,
-    Fut: Future<Output = Result<PreparedUpdate, String>> + Send + 'static,
+    Fut: Future<Output = Result<PreparedUpdate, crate::source_error::SourceError>> + Send + 'static,
 {
     let installed = database.list_addons()?;
     let selected = resolve_selected_addons(&installed, selectors)?
@@ -752,7 +770,7 @@ where
                 Ok(client) => client.clone(),
                 Err(detail) => {
                     // No request goes out, so there is no `Started`.
-                    turns[index] = Some(UpdateTurn::Prepared(Err(detail.clone())));
+                    turns[index] = Some(UpdateTurn::Prepared(Err(detail.clone().into())));
                     continue;
                 }
             };
@@ -782,6 +800,7 @@ where
                 UpdateTurn::Manual => {
                     summary.skipped_manual += 1;
                     results.push(LiveUpdateResult {
+                        rate_limit: None,
                         addon_name: addon.folder.clone(),
                         source: addon.source,
                         status: LiveUpdateStatus::SkippedManual,
@@ -797,6 +816,7 @@ where
                 UpdateTurn::NoApiKey => {
                     summary.skipped_no_api_key += 1;
                     results.push(LiveUpdateResult {
+                        rate_limit: None,
                         addon_name: addon.folder.clone(),
                         source: addon.source,
                         status: LiveUpdateStatus::SkippedNoApiKey,
@@ -808,6 +828,7 @@ where
                     });
                 }
                 UpdateTurn::Prepared(prepared) => {
+                    let rate_limit = prepared.as_ref().err().and_then(SourceError::rate_limit);
                     let outcome =
                         apply_prepared(database, addon_dir, addon, prepared, agree, dry_run);
                     record_provider_result(
@@ -818,6 +839,9 @@ where
                         addon_dir,
                         outcome,
                     );
+                    if let Some(result) = results.last_mut() {
+                        result.rate_limit = rate_limit;
+                    }
                 }
             }
             if spawned[next_apply] {
@@ -881,8 +905,8 @@ where
 }
 
 /// Why an update whose task stopped without a result failed.
-fn update_stopped_unexpectedly() -> String {
-    "the update stopped unexpectedly".to_string()
+fn update_stopped_unexpectedly() -> crate::source_error::SourceError {
+    "the update stopped unexpectedly".into()
 }
 
 /// The name an update shows for `addon`: its name, else its folder.
@@ -904,7 +928,7 @@ fn apply_prepared(
     database: &mut StateDatabase,
     addon_dir: &Path,
     snapshot: &AddonRecord,
-    prepared: Result<PreparedUpdate, String>,
+    prepared: Result<PreparedUpdate, crate::source_error::SourceError>,
     agree: ReplaceNotLinked<'_>,
     dry_run: bool,
 ) -> Result<(ProviderOutcome, Option<HeldPackage>), String> {
@@ -964,12 +988,17 @@ fn apply_prepared(
 /// then waits for the source, and gives the permits back before it ends. The task does no
 /// database work. Returns the task's id.
 fn spawn_prepare(
-    join_set: &mut tokio::task::JoinSet<(usize, Result<PreparedUpdate, String>)>,
+    join_set: &mut tokio::task::JoinSet<(
+        usize,
+        Result<PreparedUpdate, crate::source_error::SourceError>,
+    )>,
     limits: &SourceLimits,
     started_tx: &tokio::sync::mpsc::UnboundedSender<String>,
     index: usize,
     addon: &AddonRecord,
-    prepared: impl Future<Output = Result<PreparedUpdate, String>> + Send + 'static,
+    prepared: impl Future<Output = Result<PreparedUpdate, crate::source_error::SourceError>>
+    + Send
+    + 'static,
 ) -> tokio::task::Id {
     let limits = limits.clone();
     let started_tx = started_tx.clone();
@@ -978,9 +1007,17 @@ fn spawn_prepare(
     join_set
         .spawn(async move {
             let permit = limits.acquire(source).await;
+            // A source that asked LemonUp to slow down is not asked; no request, no `Started`.
+            if let Some(skipped) = limits.skip(source) {
+                return (index, Err(skipped));
+            }
             // The engine stops listening only when it gave up on the run; the task still ends.
             let _ = started_tx.send(folder);
             let prepared = prepared.await;
+            // Before the permit goes back, so an addon waiting for it knows.
+            if let Err(error) = &prepared {
+                limits.note(source, error);
+            }
             drop(permit);
             (index, prepared)
         })
@@ -1132,6 +1169,7 @@ impl HeldUpdate {
     /// agreed to, then removes the package.
     pub(crate) fn apply(self, database: &mut StateDatabase, addon_dir: &Path) -> LiveUpdateResult {
         let mut result = LiveUpdateResult {
+            rate_limit: None,
             addon_name: self.folder.clone(),
             source: self.source,
             status: LiveUpdateStatus::Error,
@@ -1245,6 +1283,7 @@ fn record_provider_result(
     outcome: Result<(ProviderOutcome, Option<HeldPackage>), String>,
 ) {
     let base = |status, previous_version, remote_version, message| LiveUpdateResult {
+        rate_limit: None,
         addon_name: addon.folder.clone(),
         source: addon.source,
         status,
@@ -1338,6 +1377,7 @@ fn remote_older_result(
         remote_version.as_deref().unwrap_or("<unknown>"),
     );
     LiveUpdateResult {
+        rate_limit: None,
         addon_name: addon.folder.clone(),
         source: addon.source,
         status: LiveUpdateStatus::RemoteOlder,
@@ -3320,7 +3360,11 @@ mod tests {
     }
 
     type PrepareFuture = std::pin::Pin<
-        Box<dyn Future<Output = Result<super::PreparedUpdate, String>> + Send + 'static>,
+        Box<
+            dyn Future<Output = Result<super::PreparedUpdate, crate::source_error::SourceError>>
+                + Send
+                + 'static,
+        >,
     >;
 
     /// An update that found the addon at 1.0, as the source lists it.
@@ -3449,7 +3493,7 @@ mod tests {
                 if let Some(release) = release {
                     let _ = release.send(());
                 }
-                package.ok_or_else(|| format!("no package for {folder}"))
+                package.ok_or_else(|| format!("no package for {folder}").into())
             })
         }
     }
@@ -3466,7 +3510,9 @@ mod tests {
     ) -> super::LiveUpdateRun
     where
         F: FnMut(super::PrepareRequest) -> Fut,
-        Fut: Future<Output = Result<super::PreparedUpdate, String>> + Send + 'static,
+        Fut: Future<Output = Result<super::PreparedUpdate, crate::source_error::SourceError>>
+            + Send
+            + 'static,
     {
         let selectors = selectors
             .iter()
@@ -4318,5 +4364,161 @@ mod tests {
                 ("Keyless".to_string(), LiveUpdateStatus::SkippedNoApiKey)
             ]
         );
+    }
+
+    /// Once a source asks LemonUp to slow down, the addons still waiting for it are skipped:
+    /// nothing more is sent to it, and each says so.
+    #[tokio::test]
+    async fn a_check_skips_a_source_once_it_asks_to_slow_down() {
+        let temp = tempdir().expect("tempdir");
+        let mut database = database_with_wago_addons(&temp, &["A", "B", "C", "D"]);
+        // One Wago.io request at a time, so the first answer comes before the next request.
+        let limits = SourceLimits::new(6, 3, 1, 4, 2);
+        let asked = Arc::new(AtomicUsize::new(0));
+        let fetch = {
+            let asked = Arc::clone(&asked);
+            move |_client, _addon, _api_key| {
+                let asked = Arc::clone(&asked);
+                async move {
+                    asked.fetch_add(1, AtomicOrdering::SeqCst);
+                    Err(crate::source_error::SourceError::slow_down("429", None))
+                }
+            }
+        };
+        let mut started = Vec::new();
+        let checks = refresh_live_update_checks_in(
+            &mut database,
+            &[],
+            Some("fake-key"),
+            None,
+            &limits,
+            fetch,
+            |event| {
+                if let super::CheckEvent::Started { folder } = event {
+                    started.push(folder);
+                }
+            },
+        )
+        .await
+        .expect("refresh checks");
+
+        assert_eq!(asked.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(started.len(), 1, "{started:?}");
+        assert_eq!(checks.len(), 4);
+        let limits = checks
+            .iter()
+            .map(|check| {
+                assert_eq!(check.status, UpdateStatus::Error);
+                assert_eq!(
+                    check.error_kind,
+                    Some(crate::source_error::SourceErrorKind::SlowDown)
+                );
+                check.rate_limit.expect("rate limited")
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(limits.iter().filter(|limit| limit.skipped).count(), 3);
+        assert!(limits.iter().all(|limit| limit.retry_at.is_none()));
+    }
+
+    /// An update run skips a source that asked LemonUp to slow down, and each skipped addon
+    /// says until when.
+    #[tokio::test]
+    async fn an_update_skips_a_source_once_it_asks_to_slow_down() {
+        let temp = tempdir().expect("tempdir");
+        let (addon_dir, mut database) = linked_addons(&temp, &["A", "B", "C"], &[]);
+        let limits = SourceLimits::new(6, 3, 4, 1, 2);
+        let until = time::OffsetDateTime::now_utc() + time::Duration::minutes(20);
+        let asked = Arc::new(AtomicUsize::new(0));
+        let run = super::apply_live_updates_in(
+            &mut database,
+            &addon_dir,
+            &[],
+            None,
+            false,
+            false,
+            false,
+            &limits,
+            |_request: super::PrepareRequest| {
+                let asked = Arc::clone(&asked);
+                async move {
+                    asked.fetch_add(1, AtomicOrdering::SeqCst);
+                    Err(crate::source_error::SourceError::slow_down(
+                        "429",
+                        Some(until),
+                    ))
+                }
+            },
+            |_| {},
+        );
+        let run = tokio::time::timeout(Duration::from_secs(10), run)
+            .await
+            .expect("the run ends")
+            .expect("the run");
+
+        assert_eq!(asked.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(
+            statuses(&run),
+            ["A", "B", "C"].map(|folder| (folder.to_string(), LiveUpdateStatus::Error))
+        );
+        let limits = run
+            .results
+            .iter()
+            .map(|result| result.rate_limit.expect("rate limited"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            limits.iter().map(|limit| limit.skipped).collect::<Vec<_>>(),
+            [false, true, true]
+        );
+        assert!(limits.iter().all(|limit| limit.retry_at == Some(until)));
+        // Other failures don't carry a rate limit.
+        assert!(
+            run.results
+                .iter()
+                .all(|result| result.message.as_deref().is_some())
+        );
+    }
+
+    /// A pause another run left (one with a named time) holds: the check sends nothing.
+    #[tokio::test]
+    async fn a_check_sends_nothing_to_a_paused_source() {
+        let temp = tempdir().expect("tempdir");
+        let mut database = database_with_wago_addons(&temp, &["A", "B"]);
+        crate::source_pause::use_file(temp.path().join("source-pauses.json"));
+        crate::source_pause::note(
+            SourceKind::Wago,
+            &crate::source_error::SourceError::slow_down(
+                "429",
+                Some(time::OffsetDateTime::now_utc() + time::Duration::minutes(5)),
+            ),
+        );
+        let asked = Arc::new(AtomicUsize::new(0));
+        let fetch = {
+            let asked = Arc::clone(&asked);
+            move |_client, _addon, _api_key| {
+                let asked = Arc::clone(&asked);
+                async move {
+                    asked.fetch_add(1, AtomicOrdering::SeqCst);
+                    wago_version("2.0")
+                }
+            }
+        };
+        let checks = refresh_live_update_checks_in(
+            &mut database,
+            &[],
+            Some("fake-key"),
+            None,
+            &SourceLimits::standard(),
+            fetch,
+            |_| {},
+        )
+        .await
+        .expect("refresh checks");
+
+        assert_eq!(asked.load(AtomicOrdering::SeqCst), 0);
+        assert!(checks.iter().all(|check| {
+            check
+                .rate_limit
+                .is_some_and(|limit| limit.skipped && limit.retry_at.is_some())
+        }));
     }
 }

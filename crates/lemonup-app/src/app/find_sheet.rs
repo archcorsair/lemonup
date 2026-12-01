@@ -1123,12 +1123,21 @@ impl App {
     /// why, and stops, so the next one doesn't fail the same way unseen.
     pub(super) fn find_replacement_failed_actions(&self, error: &SourceError) -> Vec<AppAction> {
         let name = self.find.replacing.clone().unwrap_or_default();
-        let advice = super::render_install_search::install_error_advice(
+        let advice = super::render_install_search::rate_limited_advice(
             error.kind,
             "Wago.io",
-            error.clash.as_ref(),
+            error.retry_at,
             None,
-        );
+            OffsetDateTime::now_utc(),
+        )
+        .unwrap_or_else(|| {
+            super::render_install_search::install_error_advice(
+                error.kind,
+                "Wago.io",
+                error.clash.as_deref(),
+                None,
+            )
+        });
         let mut text = format!("{name} wasn't replaced: {advice} Its folders weren't changed.");
         if let Some(rest) = self.replacements_left() {
             text.push_str(&format!(

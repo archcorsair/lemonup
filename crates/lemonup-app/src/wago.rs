@@ -452,9 +452,9 @@ pub(crate) async fn prepare_wago_update(
     flavor: GameFlavor,
     force: bool,
     dry_run: bool,
-) -> Result<PreparedUpdate, String> {
+) -> Result<PreparedUpdate, crate::source_error::SourceError> {
     if tracked.source != SourceKind::Wago {
-        return Err(format!("addon '{}' is not linked to Wago", tracked.folder));
+        return Err(format!("addon '{}' is not linked to Wago", tracked.folder).into());
     }
     // No ownership gate: an addon without authoritative ownership (for example migrated from
     // v1) is updated like a fresh install, taking its folder set from the package; see
@@ -878,6 +878,7 @@ async fn download_wago_release_bytes(
     download_url: &Url,
     api_key: &str,
 ) -> Result<Vec<u8>, SourceError> {
+    crate::source_pause::guard(SourceKind::Wago)?;
     let response = client
         .get(download_url.clone())
         .bearer_auth(api_key)
@@ -885,10 +886,9 @@ async fn download_wago_release_bytes(
         .send()
         .await
         .map_err(SourceError::from_reqwest)?;
-    crate::http::follow_download_redirects(response, SourceError::from_reqwest)
-        .await?
-        .error_for_status()
-        .map_err(SourceError::from_reqwest)?
+    let response =
+        crate::http::follow_download_redirects(response, SourceError::from_reqwest).await?;
+    crate::http::ensure_success(response, SourceKind::Wago, SourceError::from_reqwest)?
         .bytes()
         .await
         .map(|bytes| bytes.to_vec())
@@ -937,6 +937,7 @@ async fn fetch_addon_details(
     api_key: &str,
     flavor: GameFlavor,
 ) -> Result<WagoAddonSummary, SourceError> {
+    crate::source_pause::guard(SourceKind::Wago)?;
     let url = addon_details_url(addon_id, flavor);
     let response = client
         .get(url)
@@ -944,9 +945,9 @@ async fn fetch_addon_details(
         .header(reqwest::header::ACCEPT, "application/json")
         .send()
         .await
-        .map_err(SourceError::from_reqwest)?
-        .error_for_status()
         .map_err(SourceError::from_reqwest)?;
+    let response =
+        crate::http::ensure_success(response, SourceKind::Wago, SourceError::from_reqwest)?;
 
     let parsed = response
         .json::<WagoAddonDetailsResponse>()
@@ -961,6 +962,7 @@ async fn fetch_addon_search_results(
     api_key: &str,
     flavor: GameFlavor,
 ) -> Result<Vec<WagoAddonSummary>, SourceError> {
+    crate::source_pause::guard(SourceKind::Wago)?;
     let url = addon_search_url(query, flavor)?;
     let response = client
         .get(url)
@@ -968,9 +970,9 @@ async fn fetch_addon_search_results(
         .header(reqwest::header::ACCEPT, "application/json")
         .send()
         .await
-        .map_err(SourceError::from_reqwest)?
-        .error_for_status()
         .map_err(SourceError::from_reqwest)?;
+    let response =
+        crate::http::ensure_success(response, SourceKind::Wago, SourceError::from_reqwest)?;
 
     let parsed = response
         .json::<WagoSearchResponse>()

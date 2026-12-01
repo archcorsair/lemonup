@@ -35,6 +35,7 @@ fn check_failed(app: &mut App, folder: &str) {
                 source: SourceKind::GitHub,
                 detail: "timed out".to_string(),
                 github_token: None,
+                rate_limit: None,
             }),
         },
     ));

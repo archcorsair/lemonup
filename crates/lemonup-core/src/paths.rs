@@ -13,6 +13,9 @@ pub const SHARED_SETTINGS_FILE: &str = "shared.toml";
 /// The newest LemonUp release GitHub named, shared by all games, in the default profile's data
 /// folder.
 pub const LATEST_RELEASE_FILE: &str = "latest-release.json";
+/// The sources that asked LemonUp to slow down and until when, shared by all games, in the
+/// default profile's data folder.
+pub const SOURCE_PAUSES_FILE: &str = "source-pauses.json";
 const CONFIG_FILE: &str = "config.toml";
 const STATE_DB_FILE: &str = "state.sqlite";
 const PROFILES_DIR: &str = "profiles";
@@ -72,6 +75,11 @@ impl ProfileRoots {
     /// Where the newest LemonUp release GitHub named is kept, for every game.
     pub fn latest_release_file(&self) -> PathBuf {
         self.data_dir.join(LATEST_RELEASE_FILE)
+    }
+
+    /// Where the sources that asked LemonUp to slow down are kept, for every game.
+    pub fn source_pauses_file(&self) -> PathBuf {
+        self.data_dir.join(SOURCE_PAUSES_FILE)
     }
 
     pub fn default_config_file(&self) -> PathBuf {
@@ -238,6 +246,19 @@ mod tests {
         assert_eq!(
             roots.latest_release_file(),
             PathBuf::from("/d/latest-release.json")
+        );
+    }
+
+    #[test]
+    fn source_pauses_are_kept_once_for_every_game_in_the_data_folder() {
+        let roots = super::ProfileRoots::new(
+            PathBuf::from("/c"),
+            PathBuf::from("/d"),
+            PathBuf::from("/x"),
+        );
+        assert_eq!(
+            roots.source_pauses_file(),
+            PathBuf::from("/d/source-pauses.json")
         );
     }
 
