@@ -1563,12 +1563,31 @@ fn the_cursor_row_stays_in_view_as_it_moves_down_the_results() {
     for (width, height) in [(80, 24), (140, 40)] {
         for (index, name) in names.iter().enumerate() {
             app.search_pane.selected_result = Some(index);
-            let text = render_rows(&mut app, width, height).join("\n");
+            let rows = render_rows(&mut app, width, height);
+            let text = rows.join("\n");
             assert!(
                 text.lines()
                     .any(|line| line.contains('▌') && line.contains(name.as_str())),
                 "{width}x{height}, cursor on {name}:\n{text}"
             );
+            // The rule stays under the header, and the shown rows and the
+            // two "more" counts add up to every result.
+            let header = rows
+                .iter()
+                .position(|line| line.contains("Downloads") && line.contains("Version"))
+                .expect("header");
+            assert!(rows[header + 1].contains("──────────"), "{text}");
+            let count = |marker: &str| {
+                rows.iter()
+                    .find_map(|line| {
+                        let rest = line.split(marker).nth(1)?;
+                        rest.split_whitespace().next()?.parse::<usize>().ok()
+                    })
+                    .unwrap_or(0)
+            };
+            // Result rows show their version.
+            let shown = rows.iter().filter(|line| line.contains("1.0.0")).count();
+            assert_eq!(count("↑ ") + shown + count("↓ "), 30, "{text}");
         }
     }
 }
