@@ -196,6 +196,26 @@ impl App {
         let (width, max_height) = (room.width, room.clear_of_header());
         let mut body = SheetBody::new();
         body.reserve(max_height);
+        // PROTOTYPE: LEMONUP_TRAY picks how the selected addons show:
+        // line (default), panel, list, rail.
+        let tray = std::env::var("LEMONUP_TRAY").unwrap_or_default();
+        let rail_width = 28u16;
+        let use_rail = tray == "rail" && width >= 90 && self.search_selected_line(width).is_some();
+        let mut width = width;
+        let mut selected_rows = 0u16;
+        if use_rail {
+            body.rail(rail_width, self.search_selected_rail(rail_width));
+            width = width.saturating_sub(rail_width).max(1);
+        } else if tray == "panel" {
+            let panel = self.search_selected_panel(width);
+            selected_rows = u16::try_from(panel.len()).unwrap_or(0);
+            if !panel.is_empty() {
+                body.footer(panel).footer_at_bottom();
+            }
+        } else if let Some(line) = self.search_selected_line(width) {
+            selected_rows = 1;
+            body.footer(vec![line]).footer_at_bottom();
+        }
         body.widget(3, |area, buffer| self.render_search_input(area, buffer))
             .text(vec![self.search_hint_line()])
             .gap(1);
@@ -232,13 +252,19 @@ impl App {
             return body;
         }
         if pane.results.is_empty() {
+            if tray == "list" && pane.query.value().is_empty() && !pane.marks.is_empty() {
+                body.text(self.search_selected_full_list());
+                return body;
+            }
             body.text(self.search_empty_state_lines());
             return body;
         }
 
         let preview = self.search_selected_preview_lines(width);
-        // Box, hint, gap and the preview.
-        let fixed = 5u16.saturating_add(text_height(&preview, width));
+        // Box, hint, gap, the preview and the selected line.
+        let fixed = 5u16
+            .saturating_add(text_height(&preview, width))
+            .saturating_add(selected_rows);
         let needed = u16::try_from(pane.results.len())
             .unwrap_or(u16::MAX)
             .saturating_add(1);
@@ -256,6 +282,177 @@ impl App {
             body.text(preview);
         }
         body
+    }
+
+    /// The addons selected to install, on one line pinned to the bottom of
+    /// the sheet, so they stay in sight through new searches. Names that
+    /// don't fit become "+N more". None while nothing is selected, and
+    /// while a run installs them or shows how it went.
+    pub(super) fn search_selected_line(&self, width: u16) -> Option<Line<'static>> {
+        let pane = &self.search_pane;
+        if pane.marks.is_empty()
+            || pane.batch.is_some()
+            || matches!(pane.install_state, SearchInstallState::BatchDone(_))
+        {
+            return None;
+        }
+        let names: Vec<&str> = pane
+            .marks
+            .items()
+            .iter()
+            .map(|addon| addon.name())
+            .collect();
+        let label = format!("Selected ({}): ", names.len());
+        let room = usize::from(width).saturating_sub(cells(&label) + 2);
+        let more = |left: usize| {
+            if left == 0 {
+                String::new()
+            } else {
+                format!(" +{left} more")
+            }
+        };
+        let mut shown = String::new();
+        for (index, name) in names.iter().enumerate() {
+            let next = if shown.is_empty() {
+                (*name).to_string()
+            } else {
+                format!("{shown}, {name}")
+            };
+            if cells(&next) + cells(&more(names.len() - index - 1)) > room {
+                if shown.is_empty() {
+                    // Even the first name is too long: cut it short.
+                    let tail = more(names.len() - 1);
+                    shown = cut_with_ellipsis(
+                        name,
+                        room.saturating_sub(cells(&tail)),
+                        self.ui_theme.symbols.ellipsis,
+                    );
+                    shown.push_str(&tail);
+                } else {
+                    shown.push_str(&more(names.len() - index));
+                }
+                break;
+            }
+            shown = next;
+        }
+        let lemon = Style::default().fg(self.ui_theme.roles.lemon);
+        Some(Line::from(vec![
+            Span::styled("● ", lemon),
+            Span::styled(label, lemon.add_modifier(Modifier::BOLD)),
+            Span::styled(shown, Style::default().fg(self.ui_theme.roles.text)),
+        ]))
+    }
+
+    /// PROTOTYPE: the selected addons as a column on the right.
+    fn search_selected_rail(&self, rail_width: u16) -> Vec<Line<'static>> {
+        let lemon = Style::default().fg(self.ui_theme.roles.lemon);
+        let room = usize::from(rail_width.saturating_sub(5));
+        let items = self.search_pane.marks.items();
+        let mut lines = vec![
+            Line::from(Span::styled(
+                format!("Selected ({})", items.len()),
+                lemon.add_modifier(Modifier::BOLD),
+            )),
+            Line::from(""),
+        ];
+        for addon in items {
+            lines.push(Line::from(vec![
+                Span::styled("● ", lemon),
+                Span::raw(cut_with_ellipsis(
+                    addon.name(),
+                    room,
+                    self.ui_theme.symbols.ellipsis,
+                )),
+            ]));
+        }
+        lines
+    }
+
+    /// PROTOTYPE: a panel of up to four selected names at the bottom.
+    fn search_selected_panel(&self, width: u16) -> Vec<Line<'static>> {
+        if self.search_selected_line(width).is_none() {
+            return Vec::new();
+        }
+        let lemon = Style::default().fg(self.ui_theme.roles.lemon);
+        let items = self.search_pane.marks.items();
+        let title = format!(" Selected ({}) ", items.len());
+        let rule = usize::from(width.saturating_sub(2)).saturating_sub(cells(&title) + 2);
+        let mut lines = vec![Line::from(vec![
+            Span::styled("──", Style::default().fg(self.ui_theme.roles.border)),
+            Span::styled(title, lemon.add_modifier(Modifier::BOLD)),
+            Span::styled(
+                "─".repeat(rule),
+                Style::default().fg(self.ui_theme.roles.border),
+            ),
+        ])];
+        let cap = 4;
+        let shown = if items.len() > cap {
+            cap - 1
+        } else {
+            items.len()
+        };
+        let col = usize::from(width.saturating_sub(2)) / 2;
+        let names: Vec<String> = items
+            .iter()
+            .take(shown)
+            .map(|addon| addon.name().to_string())
+            .chain((items.len() > cap).then(|| format!("+{} more", items.len() - shown)))
+            .collect();
+        // Two columns, so four names take two rows.
+        for pair in names.chunks(2) {
+            let mut spans = Vec::new();
+            for (index, name) in pair.iter().enumerate() {
+                let text =
+                    cut_with_ellipsis(name, col.saturating_sub(4), self.ui_theme.symbols.ellipsis);
+                if name.starts_with('+') {
+                    spans.push(Span::raw("  "));
+                    spans.push(Span::styled(
+                        text.clone(),
+                        self.ui_theme.roles.muted,
+                    ));
+                } else {
+                    spans.push(Span::styled("● ", lemon));
+                    spans.push(Span::raw(text.clone()));
+                }
+                if index == 0 {
+                    spans.push(Span::raw(" ".repeat(col.saturating_sub(cells(&text) + 2))));
+                }
+            }
+            lines.push(Line::from(spans));
+        }
+        lines
+    }
+
+    /// PROTOTYPE: every selected addon, in place of the typing tips.
+    fn search_selected_full_list(&self) -> Vec<Line<'static>> {
+        let lemon = Style::default().fg(self.ui_theme.roles.lemon);
+        let muted = self.ui_theme.roles.muted;
+        let items = self.search_pane.marks.items();
+        let mut lines = vec![
+            Line::from(Span::styled(
+                format!("Selected to install ({}):", items.len()),
+                lemon.add_modifier(Modifier::BOLD),
+            )),
+            Line::from(""),
+        ];
+        for addon in items {
+            let source = if addon.known.is_some() {
+                "GitHub"
+            } else {
+                "Wago.io"
+            };
+            lines.push(Line::from(vec![
+                Span::styled("  ● ", lemon),
+                Span::raw(addon.name().to_string()),
+                Span::styled(format!("  {source}"), muted),
+            ]));
+        }
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "Type to search for more, or press enter to install these.",
+            muted,
+        )));
+        lines
     }
 
     /// Whether typed keys go to the install box right now.
