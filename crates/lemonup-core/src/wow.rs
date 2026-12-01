@@ -157,37 +157,46 @@ pub fn validate_addons_location(path: &Path) -> std::result::Result<(), String> 
     validate_install_layout(path)
 }
 
-/// Whether a client folder holds the game itself: a `Wow*.exe` (Windows and
-/// Wine, any build or case) or a `World of Warcraft*.app` (macOS).
+/// Whether a client folder holds the game itself, in any case: `Wow.exe`,
+/// `Wow-64.exe` or an Arm build (Windows and Wine), or `World of Warcraft.app`
+/// (macOS). Launchers and other tools don't count.
 fn holds_the_game(client_dir: &Path) -> bool {
+    const EXES: [&str; 4] = ["wow.exe", "wow-64.exe", "wowarm64.exe", "wow-arm64.exe"];
     let Ok(entries) = fs::read_dir(client_dir) else {
         return false;
     };
     entries.flatten().any(|entry| {
         let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-        (name.starts_with("wow") && name.ends_with(".exe"))
-            || (name.starts_with("world of warcraft") && name.ends_with(".app"))
+        let path = entry.path();
+        (EXES.contains(&name.as_str()) && path.is_file())
+            || (name == "world of warcraft.app" && path.is_dir())
     })
 }
 
 /// Another entry (folder, file or link) beside `path` with the same name in
 /// another case, when nothing is at `path` itself. Only a case-sensitive
-/// file system can hold one.
+/// file system can hold one. A folder that can't be read counts as holding one.
 fn spelled_differently(path: &Path) -> Option<PathBuf> {
     if fs::symlink_metadata(path).is_ok() {
         return None;
     }
-    let name = path.file_name()?.to_string_lossy().to_string();
-    fs::read_dir(path.parent()?)
-        .ok()?
-        .flatten()
-        .find(|entry| {
-            entry
-                .file_name()
-                .to_string_lossy()
-                .eq_ignore_ascii_case(&name)
-        })
-        .map(|entry| entry.path())
+    let (Some(name), Some(parent)) = (path.file_name(), path.parent()) else {
+        return None;
+    };
+    let name = name.to_string_lossy().to_string();
+    match fs::read_dir(parent) {
+        Ok(entries) => entries
+            .flatten()
+            .find(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&name)
+            })
+            .map(|entry| entry.path()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => Some(parent.to_path_buf()),
+    }
 }
 
 /// Creates the AddOns folder of a game version that was never started, when
@@ -199,13 +208,13 @@ pub fn create_missing_addons_dir(path: &Path) -> std::result::Result<bool, Strin
     }
     // One level at a time, so a game folder that went away meanwhile is never made.
     let interface = path.parent().unwrap_or(path);
-    let made_interface = !interface.is_dir();
+    let mut made_interface = false;
     for folder in [interface, path] {
         if folder.is_dir() {
             continue;
         }
         match fs::create_dir(folder) {
-            Ok(()) => {}
+            Ok(()) => made_interface |= folder == interface,
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && folder.is_dir() => {}
             Err(error) => {
                 if made_interface && folder == path {
@@ -950,7 +959,11 @@ mod tests {
             assert_eq!(validate_addons_location(&addons), Ok(()), "{exe}");
             fs::remove_file(client.join(exe)).expect("remove exe");
         }
-        fs::write(client.join("WowCrashReporter.txt"), "log").expect("txt");
+        for other in ["WowCrashReporter.txt", "WowLauncher.exe", "WowClassic.exe"] {
+            fs::write(client.join(other), "other").expect("other");
+        }
+        fs::create_dir_all(client.join("wow.exe")).expect("folder named like the game");
+        fs::write(client.join("World of Warcraft.app"), "file").expect("file named like the app");
         assert!(validate_addons_location(&addons).is_err());
     }
 

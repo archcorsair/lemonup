@@ -517,8 +517,14 @@ impl App {
         &self,
         addon_dir: &Path,
     ) -> std::result::Result<(), String> {
-        if addon_dir.exists() {
+        if addon_dir.is_dir() {
             return Ok(());
+        }
+        if addon_dir.exists() {
+            return Err(format!(
+                "this isn't a game's AddOns folder (path is not a directory: {}).",
+                addon_dir.display()
+            ));
         }
         // Never on a guess: a game whose settings or addon list can't be read
         // may be the one using this folder.
@@ -528,21 +534,50 @@ impl App {
         if let Some(problem) = games.iter().find_map(|game| game.problem.clone()) {
             return Err(unreadable(problem));
         }
+        let mut used = Vec::new();
+        for game in &games {
+            let paths = self
+                .roots
+                .paths(&game.name)
+                .map_err(|error| unreadable(error.to_string()))?;
+            let bound = StateDatabase::read_bound_addon_dir(&paths.state_db_file)
+                .map_err(|error| unreadable(error.to_string()))?;
+            let configured = match ConfigStore::for_profile(&paths)
+                .load_without_writing()
+                .map_err(|error| unreadable(error.to_string()))?
+            {
+                ConfigLoad::Loaded(config) => config.addon_dir,
+                ConfigLoad::Missing(_) => None,
+            };
+            used.extend(
+                bound
+                    .into_iter()
+                    .chain(configured)
+                    .map(|folder| (game.display_name.clone(), folder)),
+            );
+        }
         let this_game = self.game_display_name(&self.runtime.profile_name);
         let bound = StateDatabase::read_bound_addon_dir(&self.state_db_file)
             .map_err(|error| unreadable(error.to_string()))?;
-        let user = games
-            .iter()
-            .filter_map(|game| Some((game.display_name.clone(), game.addon_dir.clone()?)))
-            .chain(bound.map(|bound| (this_game.clone(), bound)))
-            .chain(
-                self.config_pane
-                    .persisted
-                    .addon_dir
-                    .clone()
-                    .map(|configured| (this_game, configured)),
-            )
-            .find(|(_, used)| lemonup_core::paths::same_addons_folder(used, addon_dir));
+        used.extend(
+            bound
+                .into_iter()
+                .chain(self.config_pane.persisted.addon_dir.clone())
+                .map(|folder| (this_game.clone(), folder)),
+        );
+        // One AddOns folder per game version: another spelling of it in the
+        // same `_retail_` or `_forever_` folder is the same game's.
+        let same_game_version = |folder: &Path| {
+            lemonup_core::paths::same_addons_folder(folder, addon_dir)
+                || matches!(
+                    (folder.ancestors().nth(2), addon_dir.ancestors().nth(2)),
+                    (Some(used), Some(wanted))
+                        if lemonup_core::paths::same_addons_folder(used, wanted)
+                )
+        };
+        let user = used
+            .into_iter()
+            .find(|(_, folder)| same_game_version(folder));
         if let Some((game, _)) = user {
             return Err(format!(
                 "{game} uses this AddOns folder, and it is missing. If you moved or renamed it, put it back."
