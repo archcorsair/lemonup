@@ -45,6 +45,7 @@ async fn check_latest_release_at(
 }
 
 async fn fetch_latest_release(client: &Client, url: &str) -> Result<FetchedRelease, SourceError> {
+    crate::source_pause::guard(lemonup_core::SourceKind::GitHub)?;
     let response = client
         .get(url)
         .header(reqwest::header::ACCEPT, "application/vnd.github+json")

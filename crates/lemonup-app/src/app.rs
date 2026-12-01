@@ -610,6 +610,16 @@ struct DashboardDeleteOutcome {
     sync: AddonScanOutcome,
 }
 
+/// How often the header reads the sources' pauses again.
+const SOURCE_PAUSES_REREAD: StdDuration = StdDuration::from_secs(2);
+
+/// The sources' pauses as the header last read them.
+#[derive(Debug, Default)]
+struct SourcePausesSeen {
+    read_at: Option<Instant>,
+    paused: Vec<(SourceKind, OffsetDateTime)>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DashboardCheckOutcome {
     addons: Vec<AddonRecord>,
@@ -633,6 +643,8 @@ struct DashboardUpdateOutcome {
     sync: AddonScanOutcome,
     /// Updates held because they would replace "Not linked" folders, with their packages kept.
     held: HeldUpdates,
+    /// The sources that asked LemonUp to slow down during the run.
+    rate_limited: Vec<crate::source_pause::LimitedSource>,
 }
 
 /// Updates held for a yes, on their way from the update task to the question. Clones share one
@@ -794,6 +806,9 @@ pub(crate) struct CheckFailure {
     /// For a GitHub addon, where the GitHub token sent when the check failed came from, so
     /// a token saved later doesn't change what the failure says.
     pub(crate) github_token: Option<crate::github::GithubTokenSource>,
+    /// The source asked LemonUp to slow down: when it may be asked again, and whether this
+    /// addon was skipped.
+    pub(crate) rate_limit: Option<crate::source_error::RateLimit>,
 }
 
 /// One step a running check or update reports, besides moving on.
@@ -2651,6 +2666,8 @@ enum SearchInstallState {
         /// For GitHub, where the GitHub token sent when it failed came from, so a token
         /// saved later doesn't change what the failure says.
         github_token: Option<crate::github::GithubTokenSource>,
+        /// For a source that asked LemonUp to slow down, when it may be asked again.
+        retry_at: Option<OffsetDateTime>,
     },
 }
 
@@ -2936,6 +2953,7 @@ impl SearchPaneState {
             detail: error.detail.clone(),
             clash: None,
             github_token: None,
+            retry_at: error.retry_at,
         };
         next
     }
@@ -3165,10 +3183,11 @@ impl SearchPaneState {
             provider,
             kind: error.kind,
             detail: error.detail.clone(),
-            clash: error.clash.clone(),
+            clash: error.clash.as_deref().cloned(),
             github_token: (provider == "GitHub")
                 .then(crate::github::github_token_source)
                 .flatten(),
+            retry_at: error.retry_at,
         };
         next
     }
@@ -3352,6 +3371,8 @@ pub struct App {
     /// Set while drawing: a cut version on the Install sheet's selected row
     /// is scrolling, so the tick stays at the animated rate.
     search_marquee_live: std::cell::Cell<bool>,
+    /// The sources that asked LemonUp to slow down, as last read from their file, and when.
+    source_pauses: std::cell::RefCell<SourcePausesSeen>,
     /// Docked Details as last drawn, so PgUp, PgDn and the wheel scroll it.
     docked_scroll: std::cell::RefCell<render_inspect::DockedScroll>,
     onboarding: OnboardingState,
@@ -3557,6 +3578,7 @@ impl App {
             last_frame_width: None,
             sheet_scroll: std::cell::Cell::new(SheetScroll::default()),
             search_marquee_live: std::cell::Cell::new(false),
+            source_pauses: std::cell::RefCell::default(),
             docked_scroll: std::cell::RefCell::default(),
             onboarding,
             task_events_tx,
@@ -6267,33 +6289,33 @@ impl App {
                     }
                     actions
                 }
-                AppTaskEvent::DashboardCheckFinished(Ok(outcome)) => vec![
-                    AppAction::ReplaceDashboardAddons(outcome.addons),
-                    AppAction::SetDashboardAutoCheckInProgress(false),
-                    AppAction::SetDashboardJobUi(None),
-                    AppAction::SetStatus(
-                        self.dashboard_status_for(
-                            if outcome.errors > 0 {
-                                StatusKind::Problem
-                            } else {
-                                StatusKind::Done
-                            },
-                            self.dashboard.detail_mode,
-                            &dashboard_check_status_with_cause(
-                                dashboard_check_status_message(
-                                    &self.dashboard_names(&outcome.targets),
-                                    outcome.total,
-                                    outcome.live_checked,
-                                    outcome.cached,
-                                    outcome.errors,
-                                ),
-                                &outcome.failures,
-                            ),
-                        )
-                        // Shown only while some addon has an update ready.
-                        .offering(StatusOffer::UpdateAll),
-                    ),
-                ],
+                AppTaskEvent::DashboardCheckFinished(Ok(outcome)) => {
+                    // The check may have paused a source: the header shows it now.
+                    self.forget_paused_sources();
+                    let closing = dashboard_check_closing(
+                        &self.dashboard_names(&outcome.targets),
+                        &outcome,
+                        OffsetDateTime::now_utc(),
+                    );
+                    vec![
+                        AppAction::ReplaceDashboardAddons(outcome.addons),
+                        AppAction::SetDashboardAutoCheckInProgress(false),
+                        AppAction::SetDashboardJobUi(None),
+                        AppAction::SetStatus(
+                            self.dashboard_status_for(
+                                if outcome.errors > 0 {
+                                    StatusKind::Problem
+                                } else {
+                                    StatusKind::Done
+                                },
+                                self.dashboard.detail_mode,
+                                &closing,
+                            )
+                            // Shown only while some addon has an update ready.
+                            .offering(StatusOffer::UpdateAll),
+                        ),
+                    ]
+                }
                 AppTaskEvent::DashboardCheckFinished(Err(error)) => vec![
                     AppAction::SetDashboardAutoCheckInProgress(false),
                     AppAction::SetDashboardJobUi(None),
@@ -6305,6 +6327,7 @@ impl App {
                     AppAction::TerminalBarFailed,
                 ],
                 AppTaskEvent::DashboardUpdateFinished(Ok(outcome)) => {
+                    self.forget_paused_sources();
                     let failed_names = self.dashboard_names(&outcome.failed_folders);
                     let status_message = dashboard_update_status_message(&outcome, &failed_names);
                     let mut actions = vec![
@@ -6915,7 +6938,18 @@ impl App {
                 self.wago_api_key =
                     wago_api_key_in_use(config.wago_api_key.clone(), self.wago_env_key.clone());
                 // The next check, update or install sends the token as saved now.
-                crate::github::use_saved_github_token(config.github_token.as_deref());
+                let new_token =
+                    crate::github::use_saved_github_token(config.github_token.as_deref());
+                // A new token gets its own limit, so GitHub's pause ends.
+                if new_token
+                    && config
+                        .github_token
+                        .as_deref()
+                        .is_some_and(|token| !token.trim().is_empty())
+                {
+                    crate::source_pause::clear(SourceKind::GitHub);
+                    self.forget_paused_sources();
+                }
                 self.config_present = true;
                 self.ui_theme = self.look_theme(&config);
                 if config.show_libs != self.config_pane.persisted.show_libs {
@@ -8331,6 +8365,31 @@ impl App {
         self.runtime.is_guarded_path(candidate)
     }
 
+    /// The sources still paused at `now`, and until when. Their file is read again at most
+    /// every few seconds, so a pause another game or a command started shows too.
+    pub(super) fn paused_sources(&self, now: OffsetDateTime) -> Vec<(SourceKind, OffsetDateTime)> {
+        let mut seen = self.source_pauses.borrow_mut();
+        if seen
+            .read_at
+            .is_none_or(|read_at| read_at.elapsed() >= SOURCE_PAUSES_REREAD)
+        {
+            *seen = SourcePausesSeen {
+                read_at: Some(Instant::now()),
+                paused: crate::source_pause::all_paused(now),
+            };
+        }
+        seen.paused
+            .iter()
+            .copied()
+            .filter(|(_, until)| *until > now)
+            .collect()
+    }
+
+    /// Reads the sources' pauses again on the next look, after something may have changed them.
+    fn forget_paused_sources(&self) {
+        self.source_pauses.borrow_mut().read_at = None;
+    }
+
     fn profile_warning(&self) -> Option<String> {
         if self.runtime.is_default_profile() {
             return None;
@@ -8873,6 +8932,11 @@ async fn run_dashboard_update_task(
     };
     let updated_folders = folders_with(LiveUpdateStatus::Updated);
     let failed_folders = folders_with(LiveUpdateStatus::Error);
+    let rate_limited = crate::source_pause::rate_limited_sources(
+        run.results
+            .iter()
+            .filter_map(|result| result.rate_limit.map(|limit| (result.source, limit))),
+    );
     let sync = sync_dashboard_state(state_db_file, addon_dir)?;
 
     Ok(DashboardUpdateOutcome {
@@ -8883,6 +8947,7 @@ async fn run_dashboard_update_task(
         warnings,
         sync,
         held,
+        rate_limited,
     })
 }
 
@@ -8920,7 +8985,7 @@ async fn update_folders_live_in<F, Fut>(
 ) -> std::result::Result<LiveUpdateRun, String>
 where
     F: FnMut(PrepareRequest) -> Fut,
-    Fut: Future<Output = std::result::Result<PreparedUpdate, String>> + Send + 'static,
+    Fut: Future<Output = std::result::Result<PreparedUpdate, SourceError>> + Send + 'static,
 {
     // No selectors would mean every addon.
     if folders.is_empty() {
@@ -9012,6 +9077,7 @@ fn run_held_updates_task(
         warnings,
         sync,
         held: HeldUpdates::default(),
+        rate_limited: Vec::new(),
     })
 }
 
@@ -9264,11 +9330,17 @@ fn without_url_queries(text: &str) -> String {
 
 /// A failed check of a `source` addon, with the GitHub token source as it is now for a
 /// GitHub addon.
-fn failure_of_check(kind: SourceErrorKind, source: SourceKind, detail: String) -> CheckFailure {
+fn failure_of_check(
+    kind: SourceErrorKind,
+    source: SourceKind,
+    detail: String,
+    rate_limit: Option<crate::source_error::RateLimit>,
+) -> CheckFailure {
     CheckFailure {
         kind,
         source,
         detail,
+        rate_limit,
         github_token: (source == SourceKind::GitHub)
             .then(crate::github::github_token_source)
             .flatten(),
@@ -9288,6 +9360,7 @@ fn check_step_for_result(
                 kind,
                 sources.get(&folder).copied().unwrap_or(SourceKind::Manual),
                 result.message.clone().unwrap_or_default(),
+                result.rate_limit,
             )),
             folder,
         });
@@ -9381,6 +9454,7 @@ fn build_update_checks_for_dashboard(items: &[&DashboardItem]) -> Vec<CheckResul
             let addon = dashboard_item_to_addon_record(item);
             let (status, message) = crate::update::determine_update_status(&addon);
             CheckResult {
+                rate_limit: None,
                 addon_name: addon.folder,
                 status,
                 remote_version: addon.remote_version,
@@ -9532,6 +9606,10 @@ fn dashboard_update_status_message(
     if summary.held > 0 {
         parts.push(format!("{} would replace Not linked folders", summary.held));
     }
+    parts.extend(rate_limited_parts(
+        &outcome.rate_limited,
+        OffsetDateTime::now_utc(),
+    ));
     if summary.skipped_no_api_key > 0 {
         parts.push(format!(
             "skipped {} Wago.io addon{}: add your Wago.io key in Settings (s) to update {}",
@@ -9566,6 +9644,88 @@ fn name_list(names: &[String], count: usize) -> String {
         }
         _ => format!("{} and {rest} more", shown.join(", ")),
     }
+}
+
+/// The message a check ends with: what it checked and why the others failed, then each source
+/// that asked LemonUp to slow down, for example
+/// `Checked 7 addons · skipped 5 on GitHub: rate limited until 14:32 (23 min)`.
+fn dashboard_check_closing(
+    names: &[String],
+    outcome: &DashboardCheckOutcome,
+    now: OffsetDateTime,
+) -> String {
+    let (limited, others): (Vec<CheckFailure>, Vec<CheckFailure>) = outcome
+        .failures
+        .iter()
+        .cloned()
+        .partition(|failure| failure.rate_limit.is_some());
+    let message = |errors| {
+        dashboard_check_status_message(
+            names,
+            outcome.total,
+            outcome.live_checked,
+            outcome.cached,
+            errors,
+        )
+    };
+    if limited.is_empty() {
+        return dashboard_check_status_with_cause(message(outcome.errors), &outcome.failures);
+    }
+    let other_errors = outcome.errors.saturating_sub(limited.len());
+    let mut parts = Vec::new();
+    if outcome.live_checked + outcome.cached > 0 {
+        parts.push(dashboard_check_status_with_cause(
+            message(other_errors),
+            &others,
+        ));
+    } else if other_errors > 0 {
+        parts.push(dashboard_check_status_with_cause(
+            format!("Couldn't check {}", addon_count_label(other_errors)),
+            &others,
+        ));
+    }
+    parts.extend(rate_limited_parts(
+        &crate::source_pause::rate_limited_sources(
+            limited
+                .iter()
+                .filter_map(|failure| failure.rate_limit.map(|limit| (failure.source, limit))),
+        ),
+        now,
+    ));
+    let joined = parts.join(" · ");
+    let mut chars = joined.chars();
+    chars
+        .next()
+        .map(|first| first.to_uppercase().chain(chars).collect())
+        .unwrap_or(joined)
+}
+
+/// `skipped 5 on GitHub: rate limited until 14:32 (23 min)` for each source that asked LemonUp
+/// to slow down during a run.
+fn rate_limited_parts(
+    sources: &[crate::source_pause::LimitedSource],
+    now: OffsetDateTime,
+) -> Vec<String> {
+    sources
+        .iter()
+        .map(|limited| {
+            let name = render_dashboard::dashboard_source_name(limited.source, true);
+            let wait = match limited.retry_at {
+                Some(until) if until > now => crate::source_pause::until_text(until, now),
+                Some(_) => "try again now".to_string(),
+                None => "try again in a few minutes".to_string(),
+            };
+            let separator = if limited.retry_at.is_some_and(|until| until > now) {
+                " "
+            } else {
+                ", "
+            };
+            format!(
+                "skipped {} on {name}: rate limited{separator}{wait}",
+                limited.addons
+            )
+        })
+        .collect()
 }
 
 /// The message a check ends with. `names` are the checked addons' names.
@@ -10012,6 +10172,7 @@ mod tests {
     mod curseforge_mark;
     mod find_sheet;
     mod newer_lemonup;
+    mod source_pauses;
     mod terminal_bar;
 
     /// A synthetic `_retail_` game folder with a `.curseclient`, and a
@@ -10150,6 +10311,7 @@ mod tests {
             last_frame_width: None,
             sheet_scroll: std::cell::Cell::new(SheetScroll::default()),
             search_marquee_live: std::cell::Cell::new(false),
+            source_pauses: std::cell::RefCell::default(),
             docked_scroll: std::cell::RefCell::default(),
             onboarding: OnboardingState::new(),
             task_events_tx,
@@ -12330,11 +12492,7 @@ mod tests {
             addon_id,
             addon_name,
             "Wago.io",
-            &SourceError {
-                kind: SourceErrorKind::Other,
-                detail: "boom".to_string(),
-                clash: None,
-            },
+            &SourceError::new(SourceErrorKind::Other, "boom"),
         );
 
         for code in [KeyCode::Down, KeyCode::Up] {
@@ -13506,10 +13664,16 @@ mod tests {
         use crate::app::render_install_search::source_error_advice;
         use crate::github::GithubTokenSource;
         let details = |kind, token| {
-            check_failed_sentence(Some(kind), SourceKind::GitHub, token)
-                .into_iter()
-                .map(|(part, _)| part)
-                .collect::<String>()
+            check_failed_sentence(
+                Some(kind),
+                SourceKind::GitHub,
+                token,
+                None,
+                OffsetDateTime::now_utc(),
+            )
+            .into_iter()
+            .map(|(part, _)| part)
+            .collect::<String>()
         };
         let settings = Some(GithubTokenSource::Settings);
         let gh_token = Some(GithubTokenSource::Environment("GH_TOKEN"));
@@ -13549,7 +13713,9 @@ mod tests {
             check_failed_sentence(
                 Some(SourceErrorKind::KeyRejected),
                 SourceKind::GitHub,
-                gh_token
+                gh_token,
+                None,
+                OffsetDateTime::now_utc(),
             ),
             vec![(
                 "GitHub didn't accept the token in GH_TOKEN. Replace or unset it.".to_string(),
@@ -14950,6 +15116,7 @@ games = ["forever"]
         let actions = app.update(AppMessage::BackgroundTask(
             AppTaskEvent::DashboardUpdateFinished(Ok(DashboardUpdateOutcome {
                 held: HeldUpdates::default(),
+                rate_limited: Vec::new(),
                 summary: refresh,
                 updated_folders: vec!["Second".to_string()],
                 failed_folders: Vec::new(),
@@ -15024,6 +15191,7 @@ games = ["forever"]
         let actions = app.update(AppMessage::BackgroundTask(
             AppTaskEvent::DashboardUpdateFinished(Ok(DashboardUpdateOutcome {
                 held: HeldUpdates::default(),
+                rate_limited: Vec::new(),
                 summary: refresh,
                 updated_folders: Vec::new(),
                 failed_folders: Vec::new(),
@@ -15047,6 +15215,7 @@ games = ["forever"]
     fn dashboard_update_status_uses_single_addon_name_when_available() {
         let outcome = DashboardUpdateOutcome {
             held: HeldUpdates::default(),
+            rate_limited: Vec::new(),
             summary: LiveUpdateSummary {
                 held: 0,
                 target_addons: 1,
@@ -15094,6 +15263,7 @@ games = ["forever"]
         };
         let outcome = |updated, errors| DashboardUpdateOutcome {
             held: HeldUpdates::default(),
+            rate_limited: Vec::new(),
             summary: summary(updated, errors),
             updated_folders: Vec::new(),
             failed_folders: Vec::new(),
@@ -15651,6 +15821,7 @@ games = ["forever"]
                 source: SourceKind::Wago,
                 detail: "offline".to_string(),
                 github_token: None,
+                rate_limit: None,
             },
         );
         assert_eq!(
@@ -15671,6 +15842,7 @@ games = ["forever"]
                 source: SourceKind::Wago,
                 detail: "offline".to_string(),
                 github_token: None,
+                rate_limit: None,
             },
         );
         assert_eq!(
@@ -15687,6 +15859,7 @@ games = ["forever"]
                 source: SourceKind::Wago,
                 detail: "offline".to_string(),
                 github_token: None,
+                rate_limit: None,
             },
         );
         assert_eq!(answer_text(&app, now), "1 addon · 1 couldn't be checked");
@@ -18419,6 +18592,7 @@ games = ["forever"]
         fn open_install_wrong_repository(app: &mut App) {
             app.apply(AppAction::SetDetailMode(DetailMode::Search));
             app.search_pane.install_state = SearchInstallState::Error {
+                retry_at: None,
                 addon_id: Some("https://github.com/RaidOwner/KnownRaidTools".to_string()),
                 addon_name: Some("KnownRaidTools".to_string()),
                 provider: "GitHub",
@@ -18754,6 +18928,7 @@ games = ["forever"]
 
         fn install_error(app: &mut App) {
             app.search_pane.install_state = SearchInstallState::Error {
+                retry_at: None,
                 addon_id: Some("slug0".to_string()),
                 addon_name: Some("Result Addon 0".to_string()),
                 provider: "Wago.io",
@@ -22399,6 +22574,7 @@ games = ["forever"]
             assert_eq!(
                 app.search_pane.install_state,
                 SearchInstallState::Error {
+                    retry_at: None,
                     addon_id: Some("elvui".to_string()),
                     addon_name: Some("ElvUI".to_string()),
                     provider: "TukUI",
@@ -23053,6 +23229,7 @@ games = ["forever"]
                 source: SourceKind::GitHub,
                 detail: "error sending request".to_string(),
                 github_token: None,
+                rate_limit: None,
             }
         }
 
@@ -23673,6 +23850,7 @@ games = ["forever"]
                     folder: "Second".to_string(),
                     result: Err(CheckFailure {
                         github_token: Some(GithubTokenSource::Environment("GITHUB_TOKEN")),
+                        rate_limit: None,
                         ..failure(SourceErrorKind::KeyRejected)
                     }),
                 }),
@@ -23709,11 +23887,13 @@ games = ["forever"]
                 SourceErrorKind::KeyRejected,
                 SourceKind::GitHub,
                 String::new(),
+                None,
             );
             let wago = super::super::failure_of_check(
                 SourceErrorKind::KeyRejected,
                 SourceKind::Wago,
                 String::new(),
+                None,
             );
             let error = SourceError::new(SourceErrorKind::KeyRejected, "HTTP 401");
             let pane = SearchPaneState::default();
@@ -23748,6 +23928,7 @@ games = ["forever"]
             app.apply(AppAction::SetDetailMode(DetailMode::Search));
             app.github_env_var = Some("GITHUB_TOKEN");
             app.search_pane.install_state = SearchInstallState::Error {
+                retry_at: None,
                 addon_id: Some("https://github.com/owner/addon".to_string()),
                 addon_name: Some("Addon".to_string()),
                 provider: "GitHub",
@@ -23776,6 +23957,7 @@ games = ["forever"]
             use crate::github::GithubTokenSource;
             let rejected = |github_token| CheckFailure {
                 github_token,
+                rate_limit: None,
                 ..failure(SourceErrorKind::KeyRejected)
             };
             let settings = rejected(Some(GithubTokenSource::Settings));
@@ -23812,6 +23994,7 @@ games = ["forever"]
         fn check_results_become_steps_with_the_error_kind() {
             let sources = HashMap::from([("Pawn".to_string(), SourceKind::WowInterface)]);
             let result = |status, error_kind| CheckResult {
+                rate_limit: None,
                 addon_name: "Pawn".to_string(),
                 status,
                 remote_version: Some("2.12.0".to_string()),
@@ -23830,6 +24013,7 @@ games = ["forever"]
                         source: SourceKind::WowInterface,
                         detail: "timed out".to_string(),
                         github_token: None,
+                        rate_limit: None,
                     }),
                 })
             );
@@ -23850,7 +24034,7 @@ games = ["forever"]
         #[test]
         fn details_names_the_cause_of_a_failed_check() {
             let text = |kind, source| {
-                check_failed_sentence(kind, source, None)
+                check_failed_sentence(kind, source, None, None, OffsetDateTime::now_utc())
                     .into_iter()
                     .map(|(part, _)| part)
                     .collect::<String>()
@@ -23890,6 +24074,8 @@ games = ["forever"]
                 Some(SourceErrorKind::WrongRepository),
                 SourceKind::GitHub,
                 None,
+                None,
+                OffsetDateTime::now_utc(),
             );
             assert_eq!(
                 wrong,
@@ -23907,7 +24093,13 @@ games = ["forever"]
                 SourceErrorKind::SlowDown,
                 SourceErrorKind::Other,
             ] {
-                let parts = check_failed_sentence(Some(kind), SourceKind::GitHub, None);
+                let parts = check_failed_sentence(
+                    Some(kind),
+                    SourceKind::GitHub,
+                    None,
+                    None,
+                    OffsetDateTime::now_utc(),
+                );
                 assert!(parts.contains(&("c".to_string(), true)), "{kind:?}");
                 let joined = text(Some(kind), SourceKind::GitHub);
                 assert!(!joined.contains('—') && !joined.contains('–'), "{joined}");
@@ -24505,6 +24697,7 @@ games = ["forever"]
                 source,
                 detail: String::new(),
                 github_token: None,
+                rate_limit: None,
             };
             let names: Vec<String> = (1..=8).map(|n| format!("Addon{n}")).collect();
             let all_failed = dashboard_check_status_message(&names, 8, 0, 0, 8);
@@ -26078,6 +26271,7 @@ games = ["forever"]
                         drift_report: DriftReport::empty(),
                     },
                     held: HeldUpdates::new(updates),
+                    rate_limited: Vec::new(),
                 },
             )))
         }

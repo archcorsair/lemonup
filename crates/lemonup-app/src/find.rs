@@ -16,7 +16,9 @@ use lemonup_core::find::{
     self, FindChoice, FindLabel, FindReport, FindResult, FindSource, FoundAddon, SourceAnswer,
     SourceLookups, TukuiPackage, WagoLookup, WagoMatch, WowiFile, wire,
 };
-use lemonup_core::{AddonRecord, GameFlavor, LemonupError, StateDatabase, scan_addons_dir_report};
+use lemonup_core::{
+    AddonRecord, GameFlavor, LemonupError, SourceKind, StateDatabase, scan_addons_dir_report,
+};
 
 use crate::source_error::{SourceError, SourceErrorKind};
 
@@ -231,6 +233,7 @@ async fn fetch_wago_matches(
     flavor: GameFlavor,
     lookups: &[WagoLookup],
 ) -> Result<wire::WagoAnswer, SourceError> {
+    crate::source_pause::guard(SourceKind::Wago)?;
     let client = build_client()?;
     let game_version = crate::wago::wago_game_version(flavor);
     let url = reqwest::Url::parse_with_params(WAGO_MATCH_URL, [("game_version", game_version)])
@@ -244,9 +247,10 @@ async fn fetch_wago_matches(
         .body(wire::wago_match_body(game_version, lookups))
         .send()
         .await
-        .map_err(SourceError::from_reqwest)?
-        .error_for_status()
-        .map_err(SourceError::from_reqwest)?
+        .map_err(SourceError::from_reqwest)
+        .and_then(|response| {
+            crate::http::ensure_success(response, SourceKind::Wago, SourceError::from_reqwest)
+        })?
         .bytes()
         .await
         .map_err(SourceError::from_reqwest)?;
@@ -268,19 +272,23 @@ async fn fetch_wowi_files(
 }
 
 async fn download_wowi_filelist() -> Result<Vec<u8>, SourceError> {
+    crate::source_pause::guard(SourceKind::WowInterface)?;
     let client = build_client()?;
-    client
+    let response = client
         .get(WOWI_FILELIST_URL)
         .header(reqwest::header::ACCEPT, "application/json")
         .send()
         .await
-        .map_err(SourceError::from_keyless_reqwest)?
-        .error_for_status()
-        .map_err(SourceError::from_keyless_reqwest)?
-        .bytes()
-        .await
-        .map(|bytes| bytes.to_vec())
-        .map_err(SourceError::from_keyless_reqwest)
+        .map_err(SourceError::from_keyless_reqwest)?;
+    crate::http::ensure_success(
+        response,
+        SourceKind::WowInterface,
+        SourceError::from_keyless_reqwest,
+    )?
+    .bytes()
+    .await
+    .map(|bytes| bytes.to_vec())
+    .map_err(SourceError::from_keyless_reqwest)
 }
 
 /// The WoWInterface file list: the cached copy when it is younger than [`WOWI_CACHE_TTL`] at

@@ -2,11 +2,19 @@
 //! many addons stays polite to the sources. Each check run makes its own limits, so the caps
 //! hold for one run: a check started in front never waits behind a background check of
 //! another game.
+//!
+//! A source that asks LemonUp to slow down is not asked again for the rest of the run: the
+//! addons still waiting for it are skipped. Pauses with a time the source named also hold
+//! across runs (`source_pause`).
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use lemonup_core::SourceKind;
+use time::OffsetDateTime;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+use crate::source_error::{SourceError, SourceErrorKind};
 
 /// Requests out at once, across every source.
 const TOTAL: usize = 6;
@@ -22,6 +30,8 @@ pub(crate) struct SourceLimits {
     wago: Arc<Semaphore>,
     wowinterface: Arc<Semaphore>,
     tukui: Arc<Semaphore>,
+    /// The sources that asked to slow down during this run, and until when if they said.
+    paused: Arc<Mutex<HashMap<SourceKind, Option<OffsetDateTime>>>>,
 }
 
 /// Leave to send one request: the source's permit and one of the total permits. Dropping it
@@ -46,6 +56,7 @@ impl SourceLimits {
             wago: Arc::new(Semaphore::new(wago)),
             wowinterface: Arc::new(Semaphore::new(wowinterface)),
             tukui: Arc::new(Semaphore::new(tukui)),
+            paused: Arc::default(),
         }
     }
 
@@ -78,6 +89,41 @@ impl SourceLimits {
             _total: total_permit,
         }
     }
+
+    /// The error to give instead of asking `source`, when it asked LemonUp to slow down earlier
+    /// in this run or in another one whose pause still holds.
+    pub(crate) fn skip(&self, source: SourceKind) -> Option<SourceError> {
+        if source == SourceKind::Manual {
+            return None;
+        }
+        let in_run = self
+            .paused
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&source)
+            .copied();
+        match in_run {
+            Some(until) => Some(SourceError::paused(source, until)),
+            None => crate::source_pause::paused_until(source, OffsetDateTime::now_utc())
+                .map(|until| SourceError::paused(source, Some(until))),
+        }
+    }
+
+    /// Notes `error` from `source`: when it asked LemonUp to slow down, the rest of the run
+    /// skips it.
+    pub(crate) fn note(&self, source: SourceKind, error: &SourceError) {
+        if error.kind != SourceErrorKind::SlowDown || source == SourceKind::Manual {
+            return;
+        }
+        let mut paused = self.paused.lock().unwrap_or_else(PoisonError::into_inner);
+        let until = paused.entry(source).or_insert(error.retry_at);
+        // The later end wins; a named time beats none.
+        if let Some(retry_at) = error.retry_at
+            && until.is_none_or(|kept| kept < retry_at)
+        {
+            *until = Some(retry_at);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -97,6 +143,53 @@ mod tests {
 
         let _manual = limits.acquire(SourceKind::Manual).await;
         assert_eq!(limits.total.available_permits(), 2);
+    }
+
+    #[test]
+    fn a_source_that_asks_to_slow_down_is_skipped_for_the_rest_of_the_run() {
+        let limits = SourceLimits::standard();
+        assert!(limits.skip(SourceKind::GitHub).is_none());
+
+        // Other errors change nothing.
+        limits.note(
+            SourceKind::GitHub,
+            &SourceError::new(SourceErrorKind::NoConnection, "offline"),
+        );
+        assert!(limits.skip(SourceKind::GitHub).is_none());
+
+        limits.note(
+            SourceKind::GitHub,
+            &SourceError::slow_down("GitHub API rate limit reached", None),
+        );
+        let skipped = limits.skip(SourceKind::GitHub).expect("skipped");
+        assert_eq!(skipped.kind, SourceErrorKind::SlowDown);
+        assert!(skipped.skipped);
+        assert_eq!(skipped.retry_at, None);
+        assert!(limits.skip(SourceKind::Wago).is_none());
+        assert!(limits.skip(SourceKind::Manual).is_none());
+
+        // A named time is kept, and a later one wins.
+        let soon = OffsetDateTime::now_utc() + time::Duration::minutes(5);
+        let later = soon + time::Duration::minutes(5);
+        limits.note(
+            SourceKind::GitHub,
+            &SourceError::slow_down("limit", Some(later)),
+        );
+        limits.note(
+            SourceKind::GitHub,
+            &SourceError::slow_down("limit", Some(soon)),
+        );
+        assert_eq!(
+            limits
+                .skip(SourceKind::GitHub)
+                .and_then(|error| error.retry_at),
+            Some(later)
+        );
+
+        // Every clone of the run's limits shares what it knows.
+        assert!(limits.clone().skip(SourceKind::GitHub).is_some());
+        // A new run asks again.
+        assert!(SourceLimits::standard().skip(SourceKind::GitHub).is_none());
     }
 
     #[test]

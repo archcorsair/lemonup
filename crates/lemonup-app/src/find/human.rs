@@ -97,14 +97,22 @@ pub(crate) fn listed_names(results: &[&FindResult], names: &LocalNames) -> Vec<S
 /// What a failed source means, in the words of the report.
 pub(crate) fn problem_text(problem: &SourceProblem) -> String {
     let provider = problem.source.name();
-    let mut text = format!(
-        "{provider}: {}",
+    let github_token = crate::github::github_token_source();
+    let advice = crate::app::render_install_search::rate_limited_advice(
+        problem.error.kind,
+        provider,
+        problem.error.retry_at,
+        github_token,
+        time::OffsetDateTime::now_utc(),
+    )
+    .unwrap_or_else(|| {
         crate::app::render_install_search::source_error_advice(
             problem.error.kind,
             provider,
-            crate::github::github_token_source()
+            github_token,
         )
-    );
+    });
+    let mut text = format!("{provider}: {advice}");
     if problem.error.kind == SourceErrorKind::Other && !problem.error.detail.is_empty() {
         text.push_str(&format!(" Details: {}", problem.error.detail));
     }

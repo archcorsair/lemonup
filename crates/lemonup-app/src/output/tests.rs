@@ -1141,3 +1141,45 @@ fn a_run_without_a_status_line_shows_none() {
     assert_eq!(text(stdout), "Questie\nPawn\n");
     assert_eq!(text(stderr), "warning: careful\n");
 }
+
+#[test]
+fn a_rate_limited_source_gets_one_warning_that_says_until_when() {
+    use crate::source_error::RateLimit;
+    let now = time::OffsetDateTime::now_utc();
+    let until = now + time::Duration::minutes(23);
+    let hit = |retry_at, skipped| RateLimit { retry_at, skipped };
+    // The first GitHub request hit the limit, five more were skipped; Wago.io named no time.
+    let mut limits = vec![(SourceKind::GitHub, hit(Some(until), false))];
+    limits.extend((0..5).map(|_| (SourceKind::GitHub, hit(Some(until), true))));
+    limits.push((SourceKind::Wago, hit(None, false)));
+    limits.push((SourceKind::Wago, hit(None, true)));
+
+    let warnings = rate_limit_warnings(limits.clone(), None, now);
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    let github = warnings
+        .iter()
+        .find(|line| line.starts_with("GitHub is rate limited "))
+        .expect("GitHub warning");
+    assert!(
+        github.contains("(23 min). Skipped 5 addons. ") && github.ends_with(GITHUB_TOKEN_HINT),
+        "{github}"
+    );
+    assert!(
+        warnings.contains(
+            &"Wago.io asked LemonUp to slow down. Skipped 1 addon. Try again in a few minutes."
+                .to_string()
+        ),
+        "{warnings:?}"
+    );
+
+    // With a token, GitHub's warning doesn't ask for one.
+    let with_token = rate_limit_warnings(
+        limits,
+        Some(crate::github::GithubTokenSource::Settings),
+        now,
+    );
+    assert!(
+        with_token.iter().all(|line| !line.contains("GitHub token")),
+        "{with_token:?}"
+    );
+}

@@ -14,6 +14,7 @@ mod output;
 mod shimmer;
 mod source_error;
 mod source_limits;
+mod source_pause;
 mod terminal_progress;
 mod theme;
 mod transfer;
@@ -99,9 +100,15 @@ fn count_check_errors(checks: &[crate::update::CheckResult]) -> usize {
         .count()
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
-    match run().await {
+fn main() -> ExitCode {
+    // Before any other thread starts: on Linux the time zone can't be read after that.
+    source_pause::read_local_offset();
+    let outcome = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(Box::<dyn std::error::Error>::from)
+        .and_then(|runtime| runtime.block_on(run()));
+    match outcome {
         Ok(outcome) => ExitCode::from(outcome.exit_status()),
         Err(error) => {
             let paint = output::Paint::for_stderr(
@@ -138,6 +145,7 @@ async fn run() -> Result<CommandOutcome, Box<dyn std::error::Error>> {
     }
     let command = cli.command.unwrap_or(Commands::Tui);
     let roots = ProfileRoots::discover()?;
+    source_pause::use_file(roots.source_pauses_file());
     let TuiProfile {
         name: profile,
         notice: profile_notice,
@@ -1043,6 +1051,21 @@ async fn run_check<O: std::io::Write, E: std::io::Write>(
         .await
     }
     .map_err(Box::<dyn std::error::Error>::from)?;
+    // Each source that asked LemonUp to slow down, once, with how long and what it skipped.
+    let sources: std::collections::HashMap<String, lemonup_core::SourceKind> = rows_before
+        .iter()
+        .map(|row| (row.folder.to_lowercase(), row.source))
+        .collect();
+    for warning in output::rate_limit_warnings(
+        checks.iter().filter_map(|check| {
+            let source = sources.get(&check.addon_name.to_lowercase())?;
+            check.rate_limit.map(|limit| (*source, limit))
+        }),
+        crate::github::github_token_source(),
+        time::OffsetDateTime::now_utc(),
+    ) {
+        output.warn_with_report(&warning)?;
+    }
     // A check can save an addon's name at its source, so the rows are read again. The check
     // is saved by now: if this read fails, the report still prints from the earlier rows.
     let rows = database.list_addons().unwrap_or(rows_before);
@@ -1161,6 +1184,15 @@ async fn run_update<O: std::io::Write, E: std::io::Write>(
             return Err(error.into());
         }
     };
+    for warning in output::rate_limit_warnings(
+        run.results
+            .iter()
+            .filter_map(|result| result.rate_limit.map(|limit| (result.source, limit))),
+        crate::github::github_token_source(),
+        time::OffsetDateTime::now_utc(),
+    ) {
+        output.warn_with_report(&warning)?;
+    }
     // Held packages are removed when `run` drops; the CLI never asks.
     let report = output::UpdateReport::new(
         Some(report_target(&paths, &runtime, &addon_dir)),
@@ -2221,6 +2253,7 @@ mod tests {
 
     fn check_result(addon_name: &str, status: UpdateStatus) -> CheckResult {
         CheckResult {
+            rate_limit: None,
             addon_name: addon_name.to_string(),
             status,
             remote_version: None,
@@ -2535,6 +2568,7 @@ mod tests {
     #[test]
     fn remote_older_and_missing_key_skips_do_not_fail_the_command() {
         let checks = vec![crate::update::CheckResult {
+            rate_limit: None,
             addon_name: "Postal".to_string(),
             status: UpdateStatus::RemoteOlder,
             remote_version: Some("v3.6.6".to_string()),
@@ -4538,6 +4572,7 @@ mod addon_dir_binding_tests {
 
         // An update says it is updating, and a dry run that it is checking.
         let result = |folder: &str| LiveUpdateResult {
+            rate_limit: None,
             addon_name: folder.to_string(),
             source: SourceKind::Tukui,
             status: LiveUpdateStatus::UpToDate,
@@ -4599,6 +4634,7 @@ mod addon_dir_binding_tests {
             heard(CheckEvent::Finished {
                 folder: started("Pawn"),
                 result: Some(crate::update::CheckResult {
+                    rate_limit: None,
                     addon_name: "Pawn".to_string(),
                     status: lemonup_core::UpdateStatus::Error,
                     remote_version: None,

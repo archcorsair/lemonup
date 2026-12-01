@@ -256,9 +256,9 @@ pub(crate) async fn prepare_tukui_update(
     flavor: GameFlavor,
     force: bool,
     dry_run: bool,
-) -> Result<PreparedUpdate, String> {
+) -> Result<PreparedUpdate, crate::source_error::SourceError> {
     if tracked.source != SourceKind::Tukui {
-        return Err(format!("addon '{}' is not linked to TukUI", tracked.folder));
+        return Err(format!("addon '{}' is not linked to TukUI", tracked.folder).into());
     }
 
     let slug = resolve_tracked_tukui_target(&tracked)?;
@@ -383,14 +383,18 @@ async fn fetch_tukui_addons(
 ) -> Result<Vec<TukuiAddon>, SourceError> {
     let cache = TUKUI_CACHE.get_or_init(|| tokio::sync::Mutex::new(None));
     cached_feed(cache, force_refresh, || async {
+        crate::source_pause::guard(SourceKind::Tukui)?;
         let response = client
             .get(API_URL)
             .header(reqwest::header::ACCEPT, "application/json")
             .send()
             .await
-            .map_err(SourceError::from_keyless_reqwest)?
-            .error_for_status()
             .map_err(SourceError::from_keyless_reqwest)?;
+        let response = crate::http::ensure_success(
+            response,
+            SourceKind::Tukui,
+            SourceError::from_keyless_reqwest,
+        )?;
 
         response
             .json::<Vec<TukuiAddon>>()
@@ -432,20 +436,24 @@ async fn download_tukui_release_bytes(
     addon: &TukuiAddon,
 ) -> Result<Vec<u8>, SourceError> {
     let download_url = validate_tukui_download_url(&addon.url)?;
+    crate::source_pause::guard(SourceKind::Tukui)?;
     let response = client
         .get(download_url)
         .header(reqwest::header::ACCEPT, "application/octet-stream")
         .send()
         .await
         .map_err(SourceError::from_keyless_reqwest)?;
-    crate::http::follow_download_redirects(response, SourceError::from_keyless_reqwest)
-        .await?
-        .error_for_status()
-        .map_err(SourceError::from_keyless_reqwest)?
-        .bytes()
-        .await
-        .map(|bytes| bytes.to_vec())
-        .map_err(SourceError::from_keyless_reqwest)
+    let response =
+        crate::http::follow_download_redirects(response, SourceError::from_keyless_reqwest).await?;
+    crate::http::ensure_success(
+        response,
+        SourceKind::Tukui,
+        SourceError::from_keyless_reqwest,
+    )?
+    .bytes()
+    .await
+    .map(|bytes| bytes.to_vec())
+    .map_err(SourceError::from_keyless_reqwest)
 }
 
 fn install_downloaded_tukui_addon(
