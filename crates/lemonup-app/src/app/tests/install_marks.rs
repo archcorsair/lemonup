@@ -985,6 +985,22 @@ fn selected_rows_are_tinted_as_in_the_addon_list() {
     };
     assert_eq!(Some(row_bg("Bagnon")), tint);
     assert_ne!(Some(row_bg("AdiBags")), tint);
+    // Muted is too faint on the tint: the selected row's version is plain text.
+    let version_fg = |name: &str| {
+        (0..buffer.area.height)
+            .find_map(|y| {
+                let line: String = (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol().to_string())
+                    .collect();
+                line.find(name)?;
+                let at = line.find("1.0.0")?;
+                let x = line[..at].chars().count();
+                Some(buffer[(u16::try_from(x).expect("x"), y)].fg)
+            })
+            .unwrap_or_else(|| panic!("{name}"))
+    };
+    assert_eq!(version_fg("Bagnon"), app.ui_theme.roles.text);
+    assert_ne!(version_fg("AdiBags"), app.ui_theme.roles.text);
 }
 
 #[test]

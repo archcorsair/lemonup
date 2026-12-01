@@ -19,8 +19,9 @@ const SEARCH_VERSION_MIN_WIDTH: u16 = 12;
 const SEARCH_VERSION_MAX_WIDTH: u16 = 18;
 
 /// The width of the Version column for versions up to `longest` characters,
-/// in a table `table_width` wide. The Addon column keeps its minimum; when
-/// there is no room the column stays at its minimum and versions are cut.
+/// in a table `table_width` wide. The Addon column gets its roomy width
+/// first; when there is no room the column stays at its minimum and
+/// versions are cut.
 fn search_version_width(longest: usize, table_width: u16, show_author: bool) -> u16 {
     let columns: u16 = if show_author { 4 } else { 3 };
     let others = 9 + if show_author { 20 } else { 0 } + 2 * (columns - 1);
@@ -1129,6 +1130,13 @@ impl App {
                     },
                 ),
             ]))];
+            // Muted text is too faint on the tint, so a selected row's other
+            // columns use the plain text color.
+            let muted = if marked {
+                Style::default().fg(self.ui_theme.roles.text)
+            } else {
+                muted
+            };
             if show_author {
                 cells.push(Cell::from(Span::styled(author.to_string(), muted)));
             }

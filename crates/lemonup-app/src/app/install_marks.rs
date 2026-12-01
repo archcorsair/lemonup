@@ -318,8 +318,9 @@ impl App {
                 Some(addon) if addon.source == KnownSource::CurseForgeOnly => {
                     "Only on CurseForge. LemonUp can't install it.".to_string()
                 }
-                // With addons selected, enter installs those instead.
+                // Enter never reinstalls a linked known addon.
                 Some(_) => format!("{} is already in your addon list.", result.display_name),
+                // With addons selected, enter installs those instead.
                 None if !self.search_pane.marks.is_empty() => {
                     format!("{} is already in your addon list.", result.display_name)
                 }
