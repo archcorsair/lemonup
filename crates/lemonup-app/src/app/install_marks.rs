@@ -18,7 +18,7 @@ use crate::install_run::{
     HeldInstall, HeldOutcome, InstallEvent, InstallFrom, InstallResult, InstallTarget,
     InstalledPackage, ReplaceQuestion, StopInstalls,
 };
-use crate::source_error::SourceError;
+use crate::source_error::{FolderClash, SourceError, SourceErrorKind};
 use crate::wago::WagoSearchResult;
 
 fn plural(count: usize) -> &'static str {
@@ -392,6 +392,31 @@ impl InstallBatch {
         if let Some(row) = last.and_then(|id| self.rows.iter_mut().find(|row| row.id == id)) {
             row.state = RunState::Installed(Some(warning));
         }
+    }
+
+    /// The addons still held whose question offers to replace one of
+    /// `folders`, each with the folders of its question among them. Folder
+    /// names are compared without case, as Windows and macOS do.
+    pub(crate) fn held_over(&self, folders: &[String]) -> Vec<(String, Vec<String>)> {
+        self.rows
+            .iter()
+            .filter_map(|row| match &row.state {
+                RunState::Held(question) => {
+                    let named: Vec<String> = question
+                        .folders
+                        .iter()
+                        .filter(|named| {
+                            folders
+                                .iter()
+                                .any(|folder| folder.to_lowercase() == named.to_lowercase())
+                        })
+                        .cloned()
+                        .collect();
+                    (!named.is_empty()).then(|| (row.id.clone(), named))
+                }
+                _ => None,
+            })
+            .collect()
     }
 
     /// The addons still held, which a stopped run no longer asks about:
@@ -929,6 +954,30 @@ impl App {
                     HeldInstallResult::Installed(installed) => {
                         let (note, folders) = self.run_curseforge_note(&installed.folders);
                         batch.installed(&id, note, folders);
+                        // Its folders belong to it now. A question that offers to
+                        // replace one of them is no longer true, and a yes would be
+                        // refused: say so without asking.
+                        let taken = batch.held_over(&installed.folders);
+                        for (held_id, folders) in &taken {
+                            let provider = batch.row(held_id).map_or("Wago.io", |row| row.source);
+                            let error = SourceError::folders(
+                                SourceErrorKind::FoldersOfLinkedAddon,
+                                "an addon installed in this run owns the folder now",
+                                FolderClash {
+                                    linked: folders
+                                        .iter()
+                                        .map(|folder| (folder.clone(), installed.name.clone()))
+                                        .collect(),
+                                    ..FolderClash::default()
+                                },
+                            );
+                            batch.failed(held_id, self.run_failure_advice(&error, provider));
+                        }
+                        if !taken.is_empty() {
+                            actions.push(AppAction::InstallRun(InstallRunAction::Drop(
+                                taken.into_iter().map(|(held_id, _)| held_id).collect(),
+                            )));
+                        }
                     }
                     HeldInstallResult::AsksAgain(question, held) => {
                         let curseforge = self
@@ -958,11 +1007,11 @@ impl App {
                 Some(self.install_run_status(&pane))
             } else {
                 // A question is open now: nothing is installing.
-                batch.asking().map(|_| {
+                batch.asking().map(|(row, _)| {
                     AppAction::SetStatus(self.dashboard_status_for(
                         StatusKind::Quiet,
                         DetailMode::Search,
-                        "asked to replace",
+                        asked_status(row),
                     ))
                 })
             }
@@ -1015,13 +1064,20 @@ impl App {
             return vec![];
         }
         let id = id.to_string();
+        let pane = self.search_pane.with_batch(|batch| batch.kept(&id));
+        // The next question opens right away, when another addon waits for one.
+        let status = pane
+            .batch
+            .as_ref()
+            .and_then(|batch| batch.asking())
+            .map_or("replace question closed", |(row, _)| asked_status(row));
         vec![
-            AppAction::SetSearchPaneState(self.search_pane.with_batch(|batch| batch.kept(&id))),
+            AppAction::SetSearchPaneState(pane),
             AppAction::InstallRun(InstallRunAction::Drop(vec![id])),
             AppAction::SetStatus(self.dashboard_status_for(
                 StatusKind::Quiet,
                 DetailMode::Search,
-                "replace question closed",
+                status,
             )),
         ]
     }
@@ -1060,16 +1116,7 @@ impl App {
                             .await
                         })
                     };
-                    // A task that panicked still ends the run on screen, with the
-                    // list read again for what it installed before that.
-                    let ended = match run.await {
-                        Ok(ended) => ended,
-                        Err(error) => InstallRunEnded {
-                            held: HeldInstalls::default(),
-                            list: Some(super::sync_dashboard_state(&state_db_file, &addon_dir)),
-                            crashed: Some(error.to_string()),
-                        },
-                    };
+                    let ended = run_task_end(run, &state_db_file, &addon_dir).await;
                     let _ = sender.send(AppTaskEvent::InstallRunEnded(ended));
                 });
             }
@@ -1198,6 +1245,16 @@ impl App {
     }
 }
 
+/// What the status bar says while the question about `row` is open, as a
+/// single install says it.
+fn asked_status(row: &RunRow) -> &'static str {
+    if row.reinstall {
+        "asked to reinstall"
+    } else {
+        "asked to replace"
+    }
+}
+
 /// The downloads of a run and the installs that need no question, then the
 /// addon list read again when something installed.
 async fn run_install_run_task(
@@ -1251,6 +1308,23 @@ async fn run_install_run_task(
         held: HeldInstalls::new(held),
         list,
         crashed: None,
+    }
+}
+
+/// How a run's task ended. A task that panicked still ends the run on
+/// screen, with the list read again for what it installed before that.
+async fn run_task_end(
+    run: tokio::task::JoinHandle<InstallRunEnded>,
+    state_db_file: &std::path::Path,
+    addon_dir: &std::path::Path,
+) -> InstallRunEnded {
+    match run.await {
+        Ok(ended) => ended,
+        Err(error) => InstallRunEnded {
+            held: HeldInstalls::default(),
+            list: Some(super::sync_dashboard_state(state_db_file, addon_dir)),
+            crashed: Some(error.to_string()),
+        },
     }
 }
 
@@ -1530,5 +1604,154 @@ mod tests {
             )))
         );
         assert_eq!(state(&batch, "b"), RunState::Installed(None));
+    }
+
+    /// A game's AddOns folder and the file of its addon list, in `temp`.
+    fn game(temp: &tempfile::TempDir) -> (PathBuf, PathBuf) {
+        let addon_dir = temp
+            .path()
+            .join("_retail_")
+            .join("Interface")
+            .join("AddOns");
+        std::fs::create_dir_all(&addon_dir).expect("addons");
+        (temp.path().join("state.sqlite"), addon_dir)
+    }
+
+    fn asked(folders: &[&str]) -> ReplaceQuestion {
+        ReplaceQuestion {
+            name: "Bagnon".to_string(),
+            folders: folders.iter().map(ToString::to_string).collect(),
+        }
+    }
+
+    #[test]
+    fn a_yes_installs_from_the_kept_package_with_the_folders_asked_about_and_reads_the_list() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (state_db_file, addon_dir) = game(&temp);
+        let install = HeldInstall::keep(
+            "bagnon",
+            asked(&["Bagnon"]),
+            b"the package",
+            Box::new(|_, _, bytes, agreed| {
+                assert_eq!(bytes, b"the package");
+                assert_eq!(agreed, Some(["Bagnon".to_string()].as_slice()));
+                Ok(crate::install_run::Applied::Installed(InstalledPackage {
+                    name: "Bagnon".to_string(),
+                    parent_folder: "Bagnon".to_string(),
+                    folders: vec!["Bagnon".to_string()],
+                }))
+            }),
+        )
+        .expect("kept");
+        let package = install.package_path().to_path_buf();
+
+        let (result, list) = install_held(&state_db_file, &addon_dir, install);
+        assert!(
+            matches!(&result, HeldInstallResult::Installed(installed) if installed.name == "Bagnon"),
+            "{result:?}"
+        );
+        assert!(matches!(list, Some(Ok(_))), "{list:?}");
+        assert!(!package.exists());
+    }
+
+    #[test]
+    fn a_yes_that_has_to_ask_again_keeps_the_package_under_the_new_question() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (state_db_file, addon_dir) = game(&temp);
+        let install = HeldInstall::keep(
+            "bagnon",
+            asked(&["Bagnon"]),
+            b"the package",
+            Box::new(|_, _, _, _| {
+                Ok(crate::install_run::Applied::Asks(asked(&[
+                    "Bagnon",
+                    "Bagnon_Config",
+                ])))
+            }),
+        )
+        .expect("kept");
+        let package = install.package_path().to_path_buf();
+
+        let (result, list) = install_held(&state_db_file, &addon_dir, install);
+        let HeldInstallResult::AsksAgain(again, held) = result else {
+            panic!("expected it to ask again, got {result:?}");
+        };
+        assert_eq!(again, asked(&["Bagnon", "Bagnon_Config"]));
+        // Nothing installed, so the list is not read again.
+        assert_eq!(list, None);
+        let held = held.take();
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].question, again);
+        assert!(package.exists());
+    }
+
+    #[test]
+    fn a_yes_fails_and_drops_the_package_when_the_addon_list_cannot_be_opened() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (_, addon_dir) = game(&temp);
+        let install = HeldInstall::keep(
+            "bagnon",
+            asked(&["Bagnon"]),
+            b"the package",
+            Box::new(|_, _, _, _| panic!("nothing is installed without the addon list")),
+        )
+        .expect("kept");
+        let package = install.package_path().to_path_buf();
+
+        // A folder is not an addon list.
+        let (result, list) = install_held(temp.path(), &addon_dir, install);
+        assert!(matches!(result, HeldInstallResult::Failed(_)), "{result:?}");
+        assert_eq!(list, None);
+        assert!(!package.exists());
+    }
+
+    #[tokio::test]
+    async fn a_run_fails_every_addon_when_the_addon_list_cannot_be_opened() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (_, addon_dir) = game(&temp);
+        let targets = ["a", "b"].map(|id| InstallTarget {
+            id: id.to_string(),
+            from: InstallFrom::Wago {
+                target: id.to_string(),
+            },
+        });
+        let (_stop, stop_asked) = StopInstalls::new();
+        let mut events = Vec::new();
+
+        let ended = run_install_run_task(
+            temp.path(),
+            &addon_dir,
+            &targets,
+            None,
+            stop_asked,
+            |event| events.push(event),
+        )
+        .await;
+        assert!(ended.held.take().is_empty());
+        assert_eq!(ended.list, None);
+        assert_eq!(ended.crashed, None);
+        let failed: Vec<&str> = events
+            .iter()
+            .filter_map(|event| match event {
+                InstallEvent::Finished {
+                    id,
+                    result: InstallResult::Failed(_),
+                } => Some(id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(failed, ["a", "b"]);
+    }
+
+    #[tokio::test]
+    async fn a_run_whose_task_panicked_still_ends_and_reads_the_list_again() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (state_db_file, addon_dir) = game(&temp);
+        let run = tokio::spawn(async { panic!("the install task broke") });
+
+        let ended = run_task_end(run, &state_db_file, &addon_dir).await;
+        assert!(ended.crashed.is_some());
+        assert!(matches!(ended.list, Some(Ok(_))), "{:?}", ended.list);
+        assert!(ended.held.take().is_empty());
     }
 }

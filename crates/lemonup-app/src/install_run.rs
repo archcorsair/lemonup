@@ -1043,8 +1043,10 @@ mod tests {
         );
         let control = async {
             downloaded.notified().await;
-            // Time for A to install and C's package to come back.
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            // The stop comes once A is installed.
+            while noted(&applied).is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
             stop.stop();
         };
         let (held, ()) = tokio::time::timeout(Duration::from_secs(10), async {

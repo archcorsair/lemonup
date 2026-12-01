@@ -1079,7 +1079,7 @@ fn a_run_asks_before_it_reinstalls_an_addon_you_have_and_labels_its_row() {
         Some(run_question("bagnon", "Bagnon", "Wago.io", &["Bagnon"]))
     );
     assert!(
-        app.status_line.text.contains("asked to replace"),
+        app.status_line.text.contains("asked to reinstall"),
         "{:?}",
         app.status_line
     );
@@ -1141,6 +1141,11 @@ fn no_to_a_reinstall_in_a_run_keeps_your_copy_and_a_replaced_copy_says_installin
     assert_eq!(
         app.active_question(),
         Some(run_question("adi", "AdiBags", "Wago.io", &["AdiBags"]))
+    );
+    assert!(
+        app.status_line.text.contains("asked to replace"),
+        "{:?}",
+        app.status_line
     );
     assert_eq!(
         answer(&mut app, 'y'),
@@ -1615,6 +1620,82 @@ fn a_yes_that_finds_other_folders_in_the_way_asks_again_and_names_them() {
             id: "bagnon".to_string()
         }]
     );
+}
+
+#[test]
+fn a_yes_that_takes_a_folder_another_question_offered_fails_that_addon_without_asking() {
+    let mut app = install_app();
+    let names = vec![
+        "Bagnon".to_string(),
+        "AdiBags".to_string(),
+        "Combuctor".to_string(),
+    ];
+    start_run_of(&mut app, &names);
+    // Two of them would replace the same copy, and one something else.
+    for (id, name, folders) in [
+        ("bagnon", "Bagnon", ["Shared"]),
+        ("adibags", "AdiBags", ["shared"]),
+        ("combuctor", "Combuctor", ["Combuctor"]),
+    ] {
+        finished(
+            &mut app,
+            id,
+            InstallResult::Held(replace_question(name, &folders)),
+        );
+    }
+    let kept: Vec<HeldInstall> = ["bagnon", "adibags", "combuctor"]
+        .iter()
+        .map(|id| kept_package(id, &["Folder"]))
+        .collect();
+    let adibags_package = kept[1].package_path().to_path_buf();
+    event(
+        &mut app,
+        AppTaskEvent::InstallRunEnded(InstallRunEnded {
+            held: HeldInstalls::new(kept),
+            list: None,
+            crashed: None,
+        }),
+    );
+    assert_eq!(answer(&mut app, 'y').len(), 1);
+    event(
+        &mut app,
+        AppTaskEvent::HeldInstallFinished {
+            id: "bagnon".to_string(),
+            result: HeldInstallResult::Installed(InstalledPackage {
+                name: "Bagnon".to_string(),
+                parent_folder: "Bagnon".to_string(),
+                folders: vec!["Bagnon".to_string(), "Shared".to_string()],
+            }),
+            list: Some(Ok(scan())),
+        },
+    );
+
+    // The folder is Bagnon's now, so the question about it is never asked:
+    // the next question is about the addon whose copy is still there.
+    assert_eq!(
+        app.active_question(),
+        Some(run_question(
+            "combuctor",
+            "Combuctor",
+            "Wago.io",
+            &["Combuctor"]
+        ))
+    );
+    assert!(
+        !app.install_run
+            .as_ref()
+            .expect("run")
+            .held_ids()
+            .contains(&"adibags")
+    );
+    assert!(!adibags_package.exists());
+    answer(&mut app, 'n');
+    let text = screen(&mut app);
+    assert!(
+        run_row(&text, "AdiBags").contains("shared belongs to Bagnon, which LemonUp already keeps"),
+        "{text}"
+    );
+    assert!(marked_names(&app).contains(&"AdiBags".to_string()));
 }
 
 #[test]
