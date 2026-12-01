@@ -25035,7 +25035,10 @@ games = ["forever"]
             app.apply(AppAction::SaveOnboardingConfig(config));
             assert_eq!(app.shell_mode, ShellMode::Onboarding);
             let problem = app.onboarding.problem.clone().expect("a problem");
-            assert!(problem.contains("AddOns folder is missing"), "{problem}");
+            assert!(
+                problem.contains("Retail uses this AddOns folder, and it is missing."),
+                "{problem}"
+            );
             assert!(!games.retail.exists());
 
             // Another game's folder.
@@ -25048,6 +25051,56 @@ games = ["forever"]
             let paths = games.roots.paths(DEFAULT_PROFILE).expect("paths");
             let database = StateDatabase::open(&paths.state_db_file).expect("db");
             assert_eq!(database.list_addons().expect("addons").len(), 1);
+            assert_eq!(
+                database.bound_addon_dir().expect("bound").as_deref(),
+                Some(games.retail.as_path())
+            );
+        }
+
+        #[test]
+        fn setup_makes_no_addons_folder_while_another_game_cant_be_read() {
+            let games = games(true);
+            let interface = games.forever.parent().expect("Interface").to_path_buf();
+            std::fs::remove_dir_all(&interface).expect("remove Interface");
+            // WoW Forever's settings and addon list can't be read, so LemonUp
+            // can't tell that it uses this folder.
+            let forever = games.roots.paths("forever").expect("paths");
+            std::fs::write(&forever.config_file, "not = [valid").expect("config");
+            std::fs::write(&forever.state_db_file, "not a database").expect("db");
+            let mut app = open_app(&games, DEFAULT_PROFILE);
+
+            let mut config = app.config_pane.draft.clone();
+            config.addon_dir = Some(games.forever.clone());
+            app.apply(AppAction::SaveOnboardingConfig(config));
+
+            assert_eq!(app.shell_mode, ShellMode::Onboarding);
+            let problem = app.onboarding.problem.clone().expect("a problem");
+            assert!(
+                problem.contains("couldn't check which games use this AddOns folder"),
+                "{problem}"
+            );
+            assert!(!games.forever.exists());
+        }
+
+        #[test]
+        fn setup_refuses_a_missing_folder_that_is_not_a_game() {
+            let games = games(false);
+            let mut app = open_app(&games, DEFAULT_PROFILE);
+            let elsewhere = games._temp.path().join("Elsewhere/Interface/AddOns");
+
+            let mut config = app.config_pane.draft.clone();
+            config.addon_dir = Some(elsewhere.clone());
+            app.apply(AppAction::SaveOnboardingConfig(config));
+
+            assert_eq!(app.shell_mode, ShellMode::Onboarding);
+            let problem = app.onboarding.problem.clone().expect("a problem");
+            assert!(
+                problem.contains("isn't a game's AddOns folder"),
+                "{problem}"
+            );
+            assert!(!games._temp.path().join("Elsewhere").exists());
+            let paths = games.roots.paths(DEFAULT_PROFILE).expect("paths");
+            let database = StateDatabase::open(&paths.state_db_file).expect("db");
             assert_eq!(
                 database.bound_addon_dir().expect("bound").as_deref(),
                 Some(games.retail.as_path())

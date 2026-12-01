@@ -128,7 +128,7 @@ pub fn paths_match(left: &Path, right: &Path) -> bool {
 }
 
 /// Whether two AddOns paths name the same folder on disk: symlinks and `..` are resolved
-/// when the folder exists, and the comparison ignores case on Windows and macOS, whose
+/// as far as the folders exist, and the comparison ignores case on Windows and macOS, whose
 /// default file systems are case-insensitive.
 pub fn same_addons_folder(left: &Path, right: &Path) -> bool {
     comparable_folder(left) == comparable_folder(right)
@@ -136,7 +136,7 @@ pub fn same_addons_folder(left: &Path, right: &Path) -> bool {
 
 fn comparable_folder(path: &Path) -> String {
     let resolved = fs::canonicalize(path)
-        .or_else(|_| std::path::absolute(path))
+        .or_else(|_| resolve_existing_part(path))
         .unwrap_or_else(|_| path.to_path_buf());
     let rendered = normalize_for_compare(&resolved);
     if cfg!(any(windows, target_os = "macos")) {
@@ -144,6 +144,20 @@ fn comparable_folder(path: &Path) -> String {
     } else {
         rendered
     }
+}
+
+/// `path` with its deepest folder that exists resolved (links and `..`), and the
+/// missing rest added back: a game's AddOns folder that isn't there (yet) still
+/// compares through the links on the way to it.
+fn resolve_existing_part(path: &Path) -> std::io::Result<PathBuf> {
+    let absolute = std::path::absolute(path)?;
+    for existing in absolute.ancestors().skip(1) {
+        if let Ok(resolved) = fs::canonicalize(existing) {
+            let rest = absolute.strip_prefix(existing).unwrap_or(Path::new(""));
+            return Ok(resolved.join(rest));
+        }
+    }
+    Ok(absolute)
 }
 
 pub fn validate_profile_name(profile: &str) -> Result<()> {
@@ -298,6 +312,38 @@ mod tests {
             std::os::unix::fs::symlink(temp.path().join("_retail_"), &link).expect("symlink");
             assert!(same_addons_folder(
                 &real,
+                &link.join("Interface").join("AddOns")
+            ));
+        }
+    }
+
+    #[test]
+    fn same_addons_folder_resolves_links_on_the_way_to_a_missing_folder() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let client = temp.path().join("_retail_");
+        std::fs::create_dir_all(&client).expect("client");
+        let missing = client.join("Interface").join("AddOns");
+        let dotted = client
+            .join("..")
+            .join("_retail_")
+            .join("Interface")
+            .join("AddOns");
+        assert!(same_addons_folder(&missing, &dotted));
+        assert!(!same_addons_folder(
+            &missing,
+            &temp
+                .path()
+                .join("_forever_")
+                .join("Interface")
+                .join("AddOns")
+        ));
+
+        #[cfg(unix)]
+        {
+            let link = temp.path().join("wow-link");
+            std::os::unix::fs::symlink(&client, &link).expect("symlink");
+            assert!(same_addons_folder(
+                &missing,
                 &link.join("Interface").join("AddOns")
             ));
         }

@@ -520,22 +520,43 @@ impl App {
         if addon_dir.exists() {
             return Ok(());
         }
+        // Never on a guess: a game whose settings or addon list can't be read
+        // may be the one using this folder.
+        let unreadable =
+            |error: String| format!("couldn't check which games use this AddOns folder ({error}).");
+        let games = list_profiles(&self.roots).map_err(|error| unreadable(error.to_string()))?;
+        if let Some(problem) = games.iter().find_map(|game| game.problem.clone()) {
+            return Err(unreadable(problem));
+        }
+        let this_game = self.game_display_name(&self.runtime.profile_name);
         let bound = StateDatabase::read_bound_addon_dir(&self.state_db_file)
-            .ok()
-            .flatten();
-        let in_use = self
-            .set_up_addon_dirs()
-            .into_iter()
-            .chain(bound)
-            .any(|used| lemonup_core::paths::same_addons_folder(&used, addon_dir));
-        if in_use {
-            return Err(
-                "its AddOns folder is missing. If you moved or renamed it, put it back".to_string(),
-            );
+            .map_err(|error| unreadable(error.to_string()))?;
+        let user = games
+            .iter()
+            .filter_map(|game| Some((game.display_name.clone(), game.addon_dir.clone()?)))
+            .chain(bound.map(|bound| (this_game.clone(), bound)))
+            .chain(
+                self.config_pane
+                    .persisted
+                    .addon_dir
+                    .clone()
+                    .map(|configured| (this_game, configured)),
+            )
+            .find(|(_, used)| lemonup_core::paths::same_addons_folder(used, addon_dir));
+        if let Some((game, _)) = user {
+            return Err(format!(
+                "{game} uses this AddOns folder, and it is missing. If you moved or renamed it, put it back."
+            ));
         }
         lemonup_core::create_missing_addons_dir(addon_dir)
-            .map(|_| ())
-            .map_err(|error| format!("couldn't create its AddOns folder: {error}"))
+            .map_err(|error| format!("couldn't create the AddOns folder ({error})."))?;
+        if !addon_dir.is_dir() {
+            let reason = lemonup_core::validate_addons_location(addon_dir)
+                .err()
+                .unwrap_or_else(|| "it changed on disk".to_string());
+            return Err(format!("this isn't a game's AddOns folder ({reason})."));
+        }
+        Ok(())
     }
 
     /// Setup's game step, without the welcome, to pick another install.
