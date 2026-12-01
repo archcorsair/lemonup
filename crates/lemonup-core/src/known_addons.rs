@@ -323,8 +323,8 @@ fn only_pick(
 /// The TukUI slugs LemonUp can install.
 const TUKUI_SLUGS: [&str; 2] = ["elvui", "tukui"];
 
-/// The longest Wago.io slug or id the list takes; Wago.io links refuse
-/// longer ones.
+/// The longest Wago.io slug or id the list takes, the same limit
+/// `parse_wago_target` puts on a slug typed on its own.
 const MAX_WAGO_TEXT: usize = 200;
 
 /// Lowercase ASCII letters, digits and single dashes inside, as in

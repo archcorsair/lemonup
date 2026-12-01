@@ -935,7 +935,7 @@ impl App {
     /// Under a known addon's name: its repository, and the line about a
     /// copy that isn't linked when one has its name. A linked copy gets no
     /// line, because a GitHub install won't replace a linked addon's folders.
-    fn known_preview_lines(&self, addon: &KnownAddon) -> Vec<Line<'static>> {
+    pub(super) fn known_preview_lines(&self, addon: &KnownAddon) -> Vec<Line<'static>> {
         let muted = self.ui_theme.roles.muted;
         let (owner, repo) = match &addon.source {
             KnownSource::GitHub { owner, repo, .. } => (owner, repo),
@@ -967,9 +967,8 @@ impl App {
 
     /// Whether the cursor is on a known addon LemonUp can't install from
     /// here: anything but a GitHub entry, or one whose repository is already
-    /// linked, since
-    /// a GitHub install won't replace a linked addon's folders. Enter does
-    /// nothing there.
+    /// linked, since a GitHub install won't replace a linked addon's folders.
+    /// Enter does nothing there.
     pub(super) fn known_row_cannot_install(&self) -> bool {
         self.search_pane
             .selected_known_entry()

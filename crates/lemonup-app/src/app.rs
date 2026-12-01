@@ -13957,6 +13957,13 @@ pick = "A Pick from TukUI."
             .map(|addon| app.known_addon_installable(addon))
             .collect();
         assert_eq!(installable, vec![true, false, false, false, false]);
+        // Search doesn't list the Wago.io, WoWInterface and TukUI Picks, so
+        // their preview says nothing rather than "Only on CurseForge".
+        let previews: Vec<usize> = list
+            .iter()
+            .map(|addon| app.known_preview_lines(addon).len())
+            .collect();
+        assert_eq!(previews, vec![1, 1, 0, 0, 0]);
     }
 
     #[test]
