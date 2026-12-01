@@ -2683,6 +2683,10 @@ fn known_row(addon: &KnownAddon) -> WagoSearchResult {
     let (owner, version) = match &addon.source {
         KnownSource::GitHub { owner, .. } => (Some(owner.clone()), "GitHub"),
         KnownSource::CurseForgeOnly => (None, "CurseForge"),
+        // Install search doesn't list these by name; they are Picks.
+        KnownSource::Wago { .. } => (None, "Wago.io"),
+        KnownSource::WoWInterface { .. } => (None, "WoWInterface"),
+        KnownSource::TukUi { .. } => (None, "TukUI"),
     };
     WagoSearchResult {
         id: known_row_id(addon),
