@@ -47,8 +47,12 @@ jobs:
         with:
           persist-credentials: false
 
+      # Nix 2.36 dropped x86_64-darwin, so Intel Macs install the last
+      # release that has it. An empty install_url keeps the action's default.
       - name: Install Nix
-        uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31.11.5
+        uses: cachix/install-nix-action@bb0495a1086c46893eee56f32fd192dfe4a15bb9 # v32.0.0
+        with:
+          install_url: ${{ matrix.system == 'x86_64-darwin' && 'https://releases.nixos.org/nix/nix-2.35.6/install' || '' }}
 
       # Pulls from and pushes to the lemonup cache. Skipped until the
       # CACHIX_AUTH_TOKEN secret is set (and on pull requests from forks),
