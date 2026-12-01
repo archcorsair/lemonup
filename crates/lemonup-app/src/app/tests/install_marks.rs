@@ -880,3 +880,99 @@ fn many_selected_addons_end_in_a_count_of_the_rest() {
         "{rows:#?}"
     );
 }
+
+#[test]
+fn selected_rows_are_tinted_as_in_the_addon_list() {
+    use ratatui::{Terminal, backend::TestBackend};
+    let mut app = install_app();
+    search(
+        &mut app,
+        "bags",
+        vec![result("bagnon", "Bagnon"), result("adi", "AdiBags")],
+    );
+    mark(&mut app, "Bagnon");
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("terminal");
+    terminal.draw(|frame| app.draw(frame)).expect("draw");
+    let buffer = terminal.backend().buffer().clone();
+    let tint = app.ui_theme.roles.sheet_selected_row_style().bg;
+    assert!(tint.is_some());
+    let row_bg = |name: &str| {
+        (0..buffer.area.height)
+            .find_map(|y| {
+                let line: String = (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol().to_string())
+                    .collect();
+                line.find(name).map(|_| {
+                    let x = line[..line.find(name).expect("name")].chars().count();
+                    buffer[(u16::try_from(x).expect("x"), y)].bg
+                })
+            })
+            .unwrap_or_else(|| panic!("{name}"))
+    };
+    assert_eq!(Some(row_bg("Bagnon")), tint);
+    assert_ne!(Some(row_bg("AdiBags")), tint);
+}
+
+#[test]
+fn the_rail_lights_up_the_addon_the_cursor_is_on() {
+    use ratatui::{Terminal, backend::TestBackend};
+    let mut app = install_app();
+    search(
+        &mut app,
+        "bags",
+        vec![result("bagnon", "Bagnon"), result("adi", "AdiBags")],
+    );
+    mark(&mut app, "Bagnon");
+    mark(&mut app, "AdiBags");
+    app.search_pane.selected_result = app
+        .search_pane
+        .results
+        .iter()
+        .position(|result| result.id == "bagnon");
+    let mut terminal = Terminal::new(TestBackend::new(140, 30)).expect("terminal");
+    terminal.draw(|frame| app.draw(frame)).expect("draw");
+    let buffer = terminal.backend().buffer().clone();
+    let rail_name = |name: &str| {
+        let needle = format!("● {name}");
+        (0..buffer.area.height)
+            .find_map(|y| {
+                let line: Vec<String> = (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol().to_string())
+                    .collect();
+                let text = line.concat();
+                let at = text.find(&needle)?;
+                let x = text[..at].chars().count() + 2;
+                Some(buffer[(u16::try_from(x).expect("x"), y)].modifier)
+            })
+            .unwrap_or_else(|| panic!("{name}"))
+    };
+    assert!(rail_name("Bagnon").contains(ratatui::style::Modifier::BOLD));
+    assert!(!rail_name("AdiBags").contains(ratatui::style::Modifier::BOLD));
+}
+
+#[test]
+fn a_check_marks_addons_you_have_and_the_dot_wins_once_selected() {
+    let mut app = install_app();
+    app.dashboard = DashboardState::from_addons(vec![AddonRecord::new(
+        "Bagnon",
+        "Bagnon",
+        SourceKind::Manual,
+    )]);
+    app.apply(AppAction::SetDetailMode(DetailMode::Search));
+    search(
+        &mut app,
+        "bags",
+        vec![result("bagnon", "Bagnon"), result("adi", "AdiBags")],
+    );
+    let text = screen(&mut app);
+    assert!(text.contains("✓Bagnon"), "{text}");
+    assert!(!text.contains("Installed"), "{text}");
+    app.ui_theme.symbols = crate::theme::Symbols::SIMPLE;
+    assert!(screen(&mut app).contains("+Bagnon"));
+    app.ui_theme.symbols = crate::theme::Symbols::FANCY;
+    // A copy that isn't linked can be selected: then it shows the dot.
+    mark(&mut app, "Bagnon");
+    let text = screen(&mut app);
+    assert!(text.contains("●Bagnon"), "{text}");
+    assert!(!text.contains("✓Bagnon"), "{text}");
+}

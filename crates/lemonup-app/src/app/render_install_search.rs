@@ -10,6 +10,9 @@ use crate::source_error::FolderClash;
 /// The Addon column never gets narrower than this to make room for the
 /// version.
 const SEARCH_ADDON_MIN_WIDTH: u16 = 16;
+/// Names come first: the Version column grows past its minimum only once
+/// the Addon column is this wide.
+const SEARCH_ADDON_ROOMY_WIDTH: u16 = 29;
 /// The Version column grows from the first to the second to fit the longest
 /// version shown.
 const SEARCH_VERSION_MIN_WIDTH: u16 = 12;
@@ -19,21 +22,21 @@ const SEARCH_VERSION_MAX_WIDTH: u16 = 18;
 /// in a table `table_width` wide. The Addon column keeps its minimum; when
 /// there is no room the column stays at its minimum and versions are cut.
 fn search_version_width(longest: usize, table_width: u16, show_author: bool) -> u16 {
-    let columns: u16 = if show_author { 5 } else { 4 };
-    let others = 9 + 11 + if show_author { 20 } else { 0 } + 2 * (columns - 1);
-    let room = table_width.saturating_sub(others + SEARCH_ADDON_MIN_WIDTH);
+    let columns: u16 = if show_author { 4 } else { 3 };
+    let others = 9 + if show_author { 20 } else { 0 } + 2 * (columns - 1);
+    let room = table_width.saturating_sub(others + SEARCH_ADDON_ROOMY_WIDTH);
     let wanted = u16::try_from(longest)
         .unwrap_or(u16::MAX)
         .clamp(SEARCH_VERSION_MIN_WIDTH, SEARCH_VERSION_MAX_WIDTH);
     wanted.min(room.max(SEARCH_VERSION_MIN_WIDTH))
 }
 
-/// How many terminal cells `text` takes.
 /// Columns the selected addons' rail takes, with its gap and border.
 const SELECTED_RAIL_WIDTH: u16 = 28;
 /// The narrowest sheet that shows the rail; narrower ones show a line.
 const SELECTED_RAIL_MIN_SHEET_WIDTH: u16 = 90;
 
+/// How many terminal cells `text` takes.
 fn cells(text: &str) -> usize {
     Span::raw(text).width()
 }
@@ -358,15 +361,26 @@ impl App {
         } else {
             items.len()
         };
+        // The entry for the row the cursor is on lights up, so space's
+        // effect on the rail is plain.
+        let cursor_id = self
+            .search_pane
+            .results_focused()
+            .then(|| self.search_pane.selected_result())
+            .flatten()
+            .map(|result| result.id.as_str());
         for addon in &items[..shown] {
-            lines.push(Line::from(vec![
-                Span::styled("● ", lemon),
-                Span::raw(cut_with_ellipsis(
-                    addon.name(),
-                    room.saturating_sub(2),
-                    self.ui_theme.symbols.ellipsis,
-                )),
-            ]));
+            let name = cut_with_ellipsis(
+                addon.name(),
+                room.saturating_sub(2),
+                self.ui_theme.symbols.ellipsis,
+            );
+            let name = if cursor_id == Some(addon.id()) {
+                Span::styled(name, lemon.add_modifier(Modifier::BOLD))
+            } else {
+                Span::raw(name)
+            };
+            lines.push(Line::from(vec![Span::styled("● ", lemon), name]));
         }
         if shown < items.len() {
             lines.push(Line::from(Span::styled(
@@ -1053,7 +1067,6 @@ impl App {
         }
         header.push(Cell::from(Span::styled("Downloads", heading)));
         header.push(Cell::from(Span::styled("Version", heading)));
-        header.push(Cell::from(""));
         // Every result, not just the visible window, so the column keeps
         // its width while the list scrolls.
         let longest_version = pane
@@ -1071,18 +1084,33 @@ impl App {
                 .as_deref()
                 .or_else(|| result.authors.first().map(String::as_str))
                 .unwrap_or("");
-            // The cursor's bar, then the dot of a marked row.
+            // The cursor's bar, then the dot of a marked row, or a check for
+            // an addon you already have. A not linked copy can be marked,
+            // and then the dot wins; its preview says you have a copy.
             let marked = pane.is_marked(&result.id);
-            let mut cells = vec![Cell::from(Line::from(vec![
+            let installed = match pane.known_entry(result) {
+                Some(addon) => self.linked_known_addon(addon),
+                None => self.installed_copy(result).is_some(),
+            };
+            let lemon = Style::default().fg(self.ui_theme.roles.lemon);
+            let mark = if marked {
+                Span::styled("●", lemon)
+            } else if installed {
                 Span::styled(
-                    match (selected, marked) {
-                        (true, true) => "▌●",
-                        (true, false) => "▌ ",
-                        (false, true) => " ●",
-                        (false, false) => "  ",
+                    // Simple symbols turn both ● and ✓ into *.
+                    if self.ui_theme.symbols.simple {
+                        "+"
+                    } else {
+                        "✓"
                     },
-                    Style::default().fg(self.ui_theme.roles.lemon),
-                ),
+                    Style::default().fg(self.ui_theme.roles.green),
+                )
+            } else {
+                Span::raw(" ")
+            };
+            let mut cells = vec![Cell::from(Line::from(vec![
+                Span::styled(if selected { "▌" } else { " " }, lemon),
+                mark,
                 Span::styled(
                     result.display_name.clone(),
                     if selected {
@@ -1115,33 +1143,20 @@ impl App {
                 ),
                 muted,
             )));
-            let installed = match pane.known_entry(result) {
-                Some(addon) => self.linked_known_addon(addon),
-                None => self.installed_copy(result).is_some(),
-            };
-            cells.push(Cell::from(if installed {
-                Line::from(vec![
-                    Span::styled(
-                        format!("{} ", self.ui_theme.symbols.done),
-                        Style::default().fg(self.ui_theme.roles.green),
-                    ),
-                    Span::styled("Installed", muted),
-                ])
+            // Selected rows are tinted, as in the addon list, in a tint that
+            // reads on the sheet.
+            rows.push(Row::new(cells).style(if marked {
+                self.ui_theme.roles.sheet_selected_row_style()
             } else {
-                Line::from("")
+                Style::default()
             }));
-            rows.push(Row::new(cells));
         }
 
-        let mut widths = vec![Constraint::Min(16)];
+        let mut widths = vec![Constraint::Min(SEARCH_ADDON_MIN_WIDTH)];
         if show_author {
             widths.push(Constraint::Length(20));
         }
-        widths.extend([
-            Constraint::Length(9),
-            Constraint::Length(version_width),
-            Constraint::Length(11),
-        ]);
+        widths.extend([Constraint::Length(9), Constraint::Length(version_width)]);
         let table = Table::new(rows, widths)
             .header(Row::new(header))
             .column_spacing(2);

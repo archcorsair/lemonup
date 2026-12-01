@@ -19031,7 +19031,7 @@ games = ["forever"]
                 let raid = row_of(&rows, "Known Raid Tools");
                 assert!(raid.contains("GitHub"), "{context}:\n{screen}");
                 // The linked copy of its repository.
-                assert!(raid.contains("Installed"), "{context}:\n{screen}");
+                assert!(raid.contains("✓Known Raid Tools"), "{context}:\n{screen}");
                 // No downloads.
                 assert!(
                     !raid.chars().any(|character| character.is_ascii_digit()),
@@ -19045,7 +19045,7 @@ games = ["forever"]
                 assert!(!key_line.contains("enter"), "{context}: {key_line}");
                 let bags = row_of(&rows, "Known Bags");
                 assert!(bags.contains("CurseForge"), "{context}:\n{screen}");
-                assert!(!bags.contains("Installed"), "{context}:\n{screen}");
+                assert!(!bags.contains('✓'), "{context}:\n{screen}");
                 let preview: Vec<String> = app
                     .search_selected_preview_lines(width)
                     .iter()
@@ -19096,7 +19096,7 @@ games = ["forever"]
                 let rows = render_rows(&mut app, width, height);
                 let screen = rows.join("\n");
                 assert!(
-                    !row_of(&rows, "Known Raid Tools").contains("Installed"),
+                    !row_of(&rows, "Known Raid Tools").contains('✓'),
                     "{width}x{height}:\n{screen}"
                 );
                 assert!(
@@ -19885,7 +19885,7 @@ games = ["forever"]
                         "Known Bags",
                         "GitHub",
                         "CurseForge",
-                        "Installed",
+                        "✓Known Raid Tools",
                         "Result Addon 0",
                         "github.com/RaidOwner/KnownRaidTools",
                     ]),
