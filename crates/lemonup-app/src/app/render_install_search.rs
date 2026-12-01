@@ -2,6 +2,7 @@ use ratatui::buffer::Buffer;
 use ratatui::widgets::Widget;
 
 use super::direct_install::DirectInstallProvider;
+use super::install_marks::{RunRow, RunState};
 use super::sheet::{SheetBody, SheetRoom, render_stateful, text_height, wrap_lines_hanging};
 use super::*;
 use crate::github::GithubTokenSource;
@@ -244,6 +245,12 @@ impl App {
                     .wrap(Wrap { trim: false })
                     .render(card_area, buffer);
             });
+            return body;
+        }
+        // While the selected ones install, a row for each, unless a
+        // question about one of them is open.
+        if pane.batch.is_some() && pane.pending_direct_replace().is_none() {
+            body.text(self.batch_run_lines(width, max_height.saturating_sub(5)));
             return body;
         }
         if let Some(lines) = self.search_state_lines(width) {
@@ -802,11 +809,131 @@ impl App {
         None
     }
 
+    /// One row per addon of a run: a mark for where it is, its name, its
+    /// source, and a word on how it went. A failure's advice wraps under
+    /// the word.
+    fn batch_rows_lines(&self, rows: &[RunRow], width: u16) -> Vec<Line<'static>> {
+        let roles = self.ui_theme.roles;
+        let symbols = self.ui_theme.symbols;
+        let muted = roles.muted;
+        let glyph_width = if symbols.simple { 4 } else { 2 };
+        let longest = rows.iter().map(|row| cells(&row.name)).max().unwrap_or(0);
+        // Room for the indent, the mark, the source and the gaps, and a word.
+        let name_width = longest
+            .min(usize::from(width).saturating_sub(2 + glyph_width + 2 + 7 + 2 + 12))
+            .max(8);
+        let word_at = 2 + glyph_width + name_width + 2 + 7 + 2;
+        let mut lines = Vec::new();
+        for row in rows {
+            let (glyph, glyph_style, word, word_style) = match &row.state {
+                RunState::Waiting => ("○", muted, String::new(), muted),
+                RunState::Installing => (
+                    self.spinner_frame(),
+                    Style::default().fg(roles.lemon),
+                    format!("Installing{}", symbols.ellipsis),
+                    Style::default().fg(roles.lemon),
+                ),
+                RunState::Installed(warning) => (
+                    symbols.done,
+                    Style::default().fg(roles.green),
+                    warning.clone().unwrap_or_else(|| "Installed".to_string()),
+                    if warning.is_some() {
+                        Style::default().fg(roles.amber)
+                    } else {
+                        muted
+                    },
+                ),
+                RunState::Kept => ("·", muted, "Kept your copy".to_string(), muted),
+                RunState::Failed(advice) => (
+                    symbols.failed,
+                    Style::default().fg(roles.red),
+                    advice.clone(),
+                    Style::default().fg(roles.text),
+                ),
+                RunState::NotTried => ("·", muted, "Not tried".to_string(), muted),
+            };
+            let name_style = if matches!(row.state, RunState::Installing) {
+                Style::default().fg(roles.text).add_modifier(Modifier::BOLD)
+            } else if matches!(row.state, RunState::Waiting | RunState::NotTried) {
+                muted
+            } else {
+                Style::default().fg(roles.text)
+            };
+            let name = cut_with_ellipsis(&row.name, name_width, symbols.ellipsis);
+            let line = Line::from(vec![
+                Span::raw("  "),
+                Span::styled(
+                    format!(
+                        "{glyph}{}",
+                        " ".repeat(glyph_width.saturating_sub(cells(glyph)))
+                    ),
+                    glyph_style,
+                ),
+                Span::styled(
+                    format!(
+                        "{name}{}",
+                        " ".repeat(name_width.saturating_sub(cells(&name)) + 2)
+                    ),
+                    name_style,
+                ),
+                Span::styled(format!("{:<7}  ", row.source), muted),
+                Span::styled(word, word_style),
+            ]);
+            lines.extend(wrap_lines_hanging(
+                &[line],
+                width,
+                u16::try_from(word_at).unwrap_or(u16::MAX),
+            ));
+        }
+        lines
+    }
+
+    /// While the selected addons install: which one of how many, then a row
+    /// for each, kept to `height` rows around the one installing now.
+    fn batch_run_lines(&self, width: u16, height: u16) -> Vec<Line<'static>> {
+        let Some(batch) = &self.search_pane.batch else {
+            return Vec::new();
+        };
+        let header = match (batch.stopping(), batch.current()) {
+            (true, Some(current)) => format!(
+                "Installing {} of {}. Stopping after {}.",
+                batch.position(),
+                batch.total(),
+                current.name()
+            ),
+            _ => format!("Installing {} of {}", batch.position(), batch.total()),
+        };
+        let mut lines = vec![
+            Line::from(Span::styled(
+                header,
+                Style::default()
+                    .fg(self.ui_theme.roles.text)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            Line::from(""),
+        ];
+        let rows = self.batch_rows_lines(batch.rows(), width);
+        let room = usize::from(height).saturating_sub(lines.len()).max(1);
+        if rows.len() <= room {
+            lines.extend(rows);
+            return lines;
+        }
+        // Too many to show: keep the one installing now in view, a few
+        // done ones above it.
+        let current = batch
+            .rows()
+            .iter()
+            .position(|row| row.state == RunState::Installing)
+            .unwrap_or(0);
+        let start = current.saturating_sub(2).min(rows.len().saturating_sub(room));
+        lines.extend(rows.into_iter().skip(start).take(room));
+        lines
+    }
+
     /// How the marked addons' run went: what installed, what didn't and
     /// why, and what enter does now.
     fn batch_summary_lines(&self, summary: &BatchSummary, width: u16) -> Vec<Line<'static>> {
         let roles = self.ui_theme.roles;
-        let muted = roles.muted;
         let symbols = self.ui_theme.symbols;
         let installed = summary.installed.len();
         let kept_all = installed == 0 && summary.all_well();
@@ -856,54 +983,8 @@ impl App {
             )),
             Line::from(""),
         ];
-        let mut details = Vec::new();
-        // Addons that failed the same way share a line.
-        let mut groups: Vec<(Vec<&str>, &str)> = Vec::new();
-        for failure in &summary.failed {
-            match groups
-                .iter_mut()
-                .find(|(_, advice)| *advice == failure.advice)
-            {
-                Some((names, _)) => names.push(&failure.name),
-                None => groups.push((vec![&failure.name], &failure.advice)),
-            }
-        }
-        for (names, advice) in groups {
-            details.push(Line::from(vec![
-                Span::styled(
-                    format!("  {} ", symbols.failed),
-                    Style::default().fg(roles.red),
-                ),
-                Span::styled(
-                    format!("{}: ", names.join(", ")),
-                    Style::default().fg(roles.text).add_modifier(Modifier::BOLD),
-                ),
-                Span::raw(advice.to_string()),
-            ]));
-        }
-        for warning in &summary.warnings {
-            details.push(Line::from(Span::styled(
-                format!("  {warning}"),
-                Style::default().fg(roles.amber),
-            )));
-        }
-        if !summary.skipped.is_empty() {
-            let label = if kept_all { "" } else { "Kept your copy: " };
-            details.push(Line::from(Span::styled(
-                format!("  {label}{}", summary.skipped.join(", ")),
-                muted,
-            )));
-        }
-        if !summary.not_tried.is_empty() {
-            details.push(Line::from(Span::styled(
-                format!("  Not tried: {}", summary.not_tried.join(", ")),
-                muted,
-            )));
-        }
-        if !details.is_empty() {
-            lines.extend(wrap_lines_hanging(&details, width, 4));
-            lines.push(Line::from(""));
-        }
+        lines.extend(self.batch_rows_lines(&summary.rows, width));
+        lines.push(Line::from(""));
         if installed > 0 {
             let title = Style::default().fg(roles.text).add_modifier(Modifier::BOLD);
             let (they, them) = if installed == 1 {
