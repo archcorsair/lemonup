@@ -2685,8 +2685,8 @@ fn known_row(addon: &KnownAddon) -> WagoSearchResult {
         KnownSource::CurseForgeOnly => (None, "CurseForge"),
         // Install search doesn't list these by name; they are Picks.
         KnownSource::Wago { .. } => (None, "Wago.io"),
-        KnownSource::WoWInterface { .. } => (None, "WoWInterface"),
-        KnownSource::TukUi { .. } => (None, "TukUI"),
+        KnownSource::WowInterface { .. } => (None, "WoWInterface"),
+        KnownSource::Tukui { .. } => (None, "TukUI"),
     };
     WagoSearchResult {
         id: known_row_id(addon),
@@ -13913,6 +13913,50 @@ games = ["forever"]
 "#,
         )
         .expect("test list parses")
+    }
+
+    #[test]
+    fn only_a_github_known_addon_installs_from_a_known_row() {
+        let app = app_for_tests(ShellMode::Dashboard);
+        let list = lemonup_core::known_addons::parse_known_addons(
+            r#"
+[[addon]]
+name = "Known Raid Tools"
+github = "RaidOwner/KnownRaidTools"
+github_id = 101
+games = ["retail"]
+
+[[addon]]
+name = "Known Bags"
+curseforge_only = true
+games = ["retail"]
+
+[[addon]]
+name = "Known Wago Pick"
+wago = "known-wago-pick"
+wago_id = "AbCd1234"
+games = ["retail"]
+pick = "A Pick from Wago.io."
+
+[[addon]]
+name = "Known WoWInterface Pick"
+wowinterface = 25031
+games = ["retail"]
+pick = "A Pick from WoWInterface."
+
+[[addon]]
+name = "Known TukUI Pick"
+tukui = "elvui"
+games = ["retail"]
+pick = "A Pick from TukUI."
+"#,
+        )
+        .expect("test list parses");
+        let installable: Vec<bool> = list
+            .iter()
+            .map(|addon| app.known_addon_installable(addon))
+            .collect();
+        assert_eq!(installable, vec![true, false, false, false, false]);
     }
 
     #[test]

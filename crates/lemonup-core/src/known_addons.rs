@@ -45,9 +45,9 @@ pub enum KnownSource {
     /// A Wago.io addon: the slug in its page link and Wago.io's id for it.
     Wago { slug: String, id: String },
     /// A WoWInterface addon, by its numeric id.
-    WoWInterface { id: u64 },
-    /// A TukUI addon, by its slug (`elvui`).
-    TukUi { slug: String },
+    WowInterface { id: u64 },
+    /// A TukUI addon, by its slug: `elvui` or `tukui`.
+    Tukui { slug: String },
 }
 
 impl KnownSource {
@@ -151,10 +151,10 @@ fn same_addon(left: &KnownSource, right: &KnownSource) -> bool {
                 id: other_id,
             },
         ) => slug == other_slug || id == other_id,
-        (KnownSource::WoWInterface { id }, KnownSource::WoWInterface { id: other_id }) => {
+        (KnownSource::WowInterface { id }, KnownSource::WowInterface { id: other_id }) => {
             id == other_id
         }
-        (KnownSource::TukUi { slug }, KnownSource::TukUi { slug: other_slug }) => {
+        (KnownSource::Tukui { slug }, KnownSource::Tukui { slug: other_slug }) => {
             slug == other_slug
         }
         _ => false,
@@ -169,11 +169,25 @@ fn check_entry(raw: RawAddon) -> Result<KnownAddon, String> {
     if raw.games.is_empty() {
         return Err(format!("known addons list: '{name}' has no games"));
     }
+    if let Some(game) = raw
+        .games
+        .iter()
+        .enumerate()
+        .find_map(|(index, game)| raw.games[..index].contains(game).then_some(game))
+    {
+        return Err(format!(
+            "known addons list: '{name}' lists the game {game:?} twice"
+        ));
+    }
     let pick = match raw.pick {
         None => None,
         Some(line) => {
+            // Checked before trimming, so a line break at either end is refused too.
+            let breaks = line.chars().any(|character| {
+                character.is_control() || matches!(character, '\u{2028}' | '\u{2029}')
+            });
             let line = line.trim().to_string();
-            if line.is_empty() || line.chars().any(char::is_control) {
+            if line.is_empty() || breaks {
                 return Err(format!(
                     "known addons list: '{name}' needs its pick on one line, not empty"
                 ));
@@ -191,6 +205,12 @@ fn check_entry(raw: RawAddon) -> Result<KnownAddon, String> {
     .into_iter()
     .filter(|named| *named)
     .count();
+    if sources == 0 {
+        return Err(format!(
+            "known addons list: '{name}' names none of github, curseforge_only, wago, \
+             wowinterface and tukui"
+        ));
+    }
     if sources > 1 {
         return Err(format!(
             "known addons list: '{name}' names more than one of github, curseforge_only, wago, \
@@ -230,7 +250,7 @@ fn check_entry(raw: RawAddon) -> Result<KnownAddon, String> {
                 "known addons list: '{name}' needs a wowinterface id above 0"
             ));
         }
-        return only_pick(name, KnownSource::WoWInterface { id }, raw.games, pick);
+        return only_pick(name, KnownSource::WowInterface { id }, raw.games, pick);
     }
     if let Some(slug) = raw.tukui {
         // The two packages LemonUp installs from TukUI.
@@ -239,20 +259,11 @@ fn check_entry(raw: RawAddon) -> Result<KnownAddon, String> {
                 "known addons list: '{name}' tukui '{slug}' is not elvui or tukui"
             ));
         }
-        return only_pick(name, KnownSource::TukUi { slug }, raw.games, pick);
+        return only_pick(name, KnownSource::Tukui { slug }, raw.games, pick);
     }
-    let source = match (raw.github, raw.curseforge_only) {
-        (Some(_), true) => {
-            return Err(format!(
-                "known addons list: '{name}' is both a GitHub and a CurseForge-only entry"
-            ));
-        }
-        (None, false) => {
-            return Err(format!(
-                "known addons list: '{name}' has no github and is not curseforge_only"
-            ));
-        }
-        (None, true) => {
+    // Exactly one source is named, and it is github or curseforge_only.
+    let source = match raw.github {
+        None => {
             if raw.github_id.is_some() {
                 return Err(format!(
                     "known addons list: '{name}' is CurseForge-only and has a github_id"
@@ -266,7 +277,7 @@ fn check_entry(raw: RawAddon) -> Result<KnownAddon, String> {
             }
             KnownSource::CurseForgeOnly
         }
-        (Some(github), false) => {
+        Some(github) => {
             let (owner, repo) = split_repository(&github).ok_or_else(|| {
                 format!("known addons list: '{name}' github '{github}' is not owner/repo")
             })?;
@@ -312,10 +323,15 @@ fn only_pick(
 /// The TukUI slugs LemonUp can install.
 const TUKUI_SLUGS: [&str; 2] = ["elvui", "tukui"];
 
+/// The longest Wago.io slug or id the list takes; Wago.io links refuse
+/// longer ones.
+const MAX_WAGO_TEXT: usize = 200;
+
 /// Lowercase ASCII letters, digits and single dashes inside, as in
 /// `addons.wago.io/addons/dungeon-journal`.
 fn is_slug(text: &str) -> bool {
     !text.is_empty()
+        && text.len() <= MAX_WAGO_TEXT
         && text.chars().all(|character| {
             character.is_ascii_lowercase() || character.is_ascii_digit() || character == '-'
         })
@@ -327,6 +343,7 @@ fn is_slug(text: &str) -> bool {
 /// Wago.io's addon id: ASCII letters and digits, such as `BKpEqZGE`.
 fn is_wago_id(text: &str) -> bool {
     !text.is_empty()
+        && text.len() <= MAX_WAGO_TEXT
         && text
             .chars()
             .all(|character| character.is_ascii_alphanumeric())
@@ -471,7 +488,7 @@ games = ["forever", "retail"]
     #[test]
     fn an_entry_with_neither_source_is_refused() {
         let error = error_of("[[addon]]\nname = \"A\"\ngames = [\"forever\"]\n");
-        assert!(error.contains("'A'"), "{error}");
+        assert!(error.contains("'A' names none of"), "{error}");
     }
 
     #[test]
@@ -751,10 +768,10 @@ pick = "A whole new interface."
             }
         );
         assert_eq!(parsed[1].pick.as_deref(), Some("Dungeon quests and loot."));
-        assert_eq!(parsed[3].source, KnownSource::WoWInterface { id: 25031 });
+        assert_eq!(parsed[3].source, KnownSource::WowInterface { id: 25031 });
         assert_eq!(
             parsed[4].source,
-            KnownSource::TukUi {
+            KnownSource::Tukui {
                 slug: "elvui".to_string()
             }
         );
@@ -825,7 +842,16 @@ pick = "A whole new interface."
 
     #[test]
     fn a_pick_must_be_one_line_and_not_empty() {
-        for pick in ["\"\"", "\"   \"", "\"one\\ntwo\"", "\"one\\ttwo\""] {
+        for pick in [
+            "\"\"",
+            "\"   \"",
+            "\"one\\ntwo\"",
+            "\"one\\ttwo\"",
+            "\"\\nGood.\\n\"",
+            "\"\\tGood.\\t\"",
+            "\"one\\u2028two\"",
+            "\"one\\u2029two\"",
+        ] {
             let text = format!(
                 "[[addon]]\nname = \"A\"\ntukui = \"elvui\"\ngames = [\"forever\"]\npick = {pick}\n"
             );
@@ -863,6 +889,8 @@ pick = "A whole new interface."
             "wago = \"LayerSwap\"\nwago_id = \"BKpEqZGE\"",
             "wago = \"layer swap\"\nwago_id = \"BKpEqZGE\"",
             "wago = \"-layerswap\"\nwago_id = \"BKpEqZGE\"",
+            "wago = \"layerswap-\"\nwago_id = \"BKpEqZGE\"",
+            "wago = \"layer--swap\"\nwago_id = \"BKpEqZGE\"",
             "wago = \"addons/layerswap\"\nwago_id = \"BKpEqZGE\"",
             "wago = \"\"\nwago_id = \"BKpEqZGE\"",
             "wago_id = \"BKpEqZGE\"\ntukui = \"elvui\"",
@@ -871,6 +899,45 @@ pick = "A whole new interface."
                 parse_known_addons(&entry(bad)).is_err(),
                 "{bad} was accepted"
             );
+        }
+    }
+
+    #[test]
+    fn a_wago_slug_or_id_over_200_characters_is_refused() {
+        let long = "a".repeat(201);
+        for source in [
+            format!("wago = \"{long}\"\nwago_id = \"BKpEqZGE\""),
+            format!("wago = \"layerswap\"\nwago_id = \"{long}\""),
+        ] {
+            let text = format!(
+                "[[addon]]\nname = \"A\"\n{source}\ngames = [\"forever\"]\npick = \"P.\"\n"
+            );
+            assert!(parse_known_addons(&text).is_err(), "{source} was accepted");
+        }
+        let longest = "a".repeat(200);
+        let text = format!(
+            "[[addon]]\nname = \"A\"\nwago = \"{longest}\"\nwago_id = \"BKpEqZGE\"\n\
+             games = [\"forever\"]\npick = \"P.\"\n"
+        );
+        assert!(parse_known_addons(&text).is_ok());
+    }
+
+    #[test]
+    fn an_entry_cannot_list_a_game_twice() {
+        let error = error_of(
+            "[[addon]]\nname = \"A\"\ntukui = \"elvui\"\ngames = [\"retail\", \"forever\", \"retail\"]\n\
+             pick = \"P.\"\n",
+        );
+        assert!(error.contains("twice"), "{error}");
+    }
+
+    #[test]
+    fn a_tukui_entry_can_be_elvui_or_tukui() {
+        for slug in TUKUI_SLUGS {
+            let text = format!(
+                "[[addon]]\nname = \"A\"\ntukui = \"{slug}\"\ngames = [\"forever\"]\npick = \"P.\"\n"
+            );
+            assert!(parse_known_addons(&text).is_ok(), "{slug} was refused");
         }
     }
 

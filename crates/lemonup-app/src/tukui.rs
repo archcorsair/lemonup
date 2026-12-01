@@ -1185,6 +1185,29 @@ mod tests {
     }
 
     #[test]
+    fn every_tukui_pick_on_the_real_known_addons_list_parses_back_to_its_slug() {
+        let mut entries = 0;
+        for addon in lemonup_core::known_addons::known_addons() {
+            let lemonup_core::known_addons::KnownSource::Tukui { slug } = &addon.source else {
+                continue;
+            };
+            entries += 1;
+            assert_eq!(
+                parse_tukui_target(slug).as_deref(),
+                Ok(slug.as_str()),
+                "{slug}"
+            );
+            let link = format!("https://tukui.org/{slug}");
+            assert_eq!(
+                parse_tukui_target(&link).as_deref(),
+                Ok(slug.as_str()),
+                "{link}"
+            );
+        }
+        assert!(entries > 0);
+    }
+
+    #[test]
     fn parse_tukui_target_accepts_canonical_names_and_urls() {
         assert_eq!(parse_tukui_target("ElvUI").expect("elvui"), "elvui");
         assert_eq!(

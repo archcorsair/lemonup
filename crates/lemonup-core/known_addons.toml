@@ -61,13 +61,6 @@ games = ["retail"]
 pick = "Faster Auction House searches, posting and price history."
 
 [[addon]]
-name = "OmniCC"
-wago = "omnicc"
-wago_id = "baNDDpNo"
-games = ["retail"]
-pick = "Puts cooldown timers on every button and icon."
-
-[[addon]]
 name = "Premade Groups Filter"
 wago = "premade-groups-filter"
 wago_id = "BO67g063"
