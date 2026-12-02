@@ -32,7 +32,7 @@ impl App {
                 self.last_sheet_click.set(None);
                 self.search_box_click_messages()
             }
-            Some(SheetTarget::Row(position)) => self.sheet_row_click_messages(kind, position),
+            Some(SheetTarget::Row(position)) => self.sheet_row_click_messages(kind, position, row),
         }
     }
 
@@ -49,21 +49,32 @@ impl App {
         }
     }
 
-    fn sheet_row_click_messages(&self, kind: OverlayKind, position: usize) -> Vec<AppMessage> {
-        let Some(moves) = self.sheet_moves_to(kind, position) else {
+    fn sheet_row_click_messages(
+        &self,
+        kind: OverlayKind,
+        position: usize,
+        row: u16,
+    ) -> Vec<AppMessage> {
+        // Where the arrow keys move nothing, such as while a value is typed,
+        // neither click does anything: a second one would send enter.
+        if self.sheet_list_still() {
             self.last_sheet_click.set(None);
             return vec![];
-        };
+        }
         let now = Instant::now();
-        // The first click put the cursor on this row; the second acts on it.
-        let again = moves.is_empty()
-            && self
-                .last_sheet_click
+        // A second click soon after on the same screen row acts on the row
+        // the first one moved the cursor to. The list may have scrolled to
+        // keep that row in sight, so another row can be under the pointer
+        // now: what counts is the row that was clicked.
+        let again =
+            self.last_sheet_click
                 .get()
-                .is_some_and(|(at, last_kind, last_position)| {
+                .is_some_and(|(at, last_kind, last_position, last_row)| {
                     last_kind == kind
-                        && last_position == position
+                        && last_row == row
                         && now.saturating_duration_since(at) <= DOUBLE_CLICK
+                        && self.sheet_cursor_position(kind) == Some(last_position)
+                        && (kind != OverlayKind::Search || self.search_pane.results_focused())
                 });
         if again {
             self.last_sheet_click.set(None);
@@ -74,38 +85,51 @@ impl App {
             };
             return self.messages_for_key(KeyEvent::from(key));
         }
-        self.last_sheet_click.set(Some((now, kind, position)));
+        let Some(moves) = self.sheet_moves_to(kind, position) else {
+            self.last_sheet_click.set(None);
+            return vec![];
+        };
+        self.last_sheet_click.set(Some((now, kind, position, row)));
         moves
+    }
+
+    /// What one arrow key sends in the open sheet's list, if it moves
+    /// anything there now.
+    fn sheet_list_step(&self, code: KeyCode) -> Option<Vec<AppMessage>> {
+        self.sheet_cursor_messages_for_wheel(KeyEvent::from(code))
+            .filter(|messages| !messages.is_empty())
+    }
+
+    /// Whether neither arrow key moves anything in the open sheet's list.
+    fn sheet_list_still(&self) -> bool {
+        self.sheet_list_step(KeyCode::Down).is_none() && self.sheet_list_step(KeyCode::Up).is_none()
     }
 
     /// The messages that take the cursor of the open sheet's list to row
     /// `position`: what the arrow keys send, once for each row on the way.
     /// `None` where the arrow keys don't move the cursor now.
     fn sheet_moves_to(&self, kind: OverlayKind, position: usize) -> Option<Vec<AppMessage>> {
-        let one_step = |code| {
-            self.sheet_cursor_messages_for_wheel(KeyEvent::from(code))
-                .filter(|messages| !messages.is_empty())
-        };
         let mut moves = Vec::new();
-        let current = if kind == OverlayKind::Search && !self.search_pane.results_focused() {
+        let from_box = kind == OverlayKind::Search && !self.search_pane.results_focused();
+        let current = if from_box {
             // From the box, down takes the cursor to the results, back on
             // the row it was on.
-            moves.extend(one_step(KeyCode::Down)?);
+            moves.extend(self.sheet_list_step(KeyCode::Down)?);
             self.search_pane.selected_result.unwrap_or(0)
         } else {
             self.sheet_cursor_position(kind)?
         };
         if current != position {
             let down = position > current;
-            let step = if kind == OverlayKind::Search {
-                // What the arrows send with the cursor in the results.
+            let step = if from_box {
+                // What the arrows send once the cursor is in the results.
                 vec![if down {
                     AppMessage::SearchResultNext
                 } else {
                     AppMessage::SearchResultPrevious
                 }]
             } else {
-                one_step(if down { KeyCode::Down } else { KeyCode::Up })?
+                self.sheet_list_step(if down { KeyCode::Down } else { KeyCode::Up })?
             };
             for _ in 0..current.abs_diff(position) {
                 moves.extend(step.iter().cloned());

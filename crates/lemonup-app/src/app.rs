@@ -3572,8 +3572,9 @@ pub struct App {
     sheet_scroll: std::cell::Cell<SheetScroll>,
     /// Where the open sheet drew its list rows, so a click finds them.
     sheet_targets: std::cell::RefCell<SheetTargets>,
-    /// The last click on a sheet's list row and when, to spot a double click.
-    last_sheet_click: std::cell::Cell<Option<(Instant, OverlayKind, usize)>>,
+    /// The last click on a sheet's list row, when, and on which screen row,
+    /// to spot a double click.
+    last_sheet_click: std::cell::Cell<Option<(Instant, OverlayKind, usize, u16)>>,
     /// Set while drawing: a cut version on the Install sheet's selected row
     /// is scrolling, so the tick stays at the animated rate.
     search_marquee_live: std::cell::Cell<bool>,

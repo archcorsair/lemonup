@@ -292,12 +292,38 @@ fn a_click_on_installs_box_puts_the_cursor_back_in_it() {
 
 #[test]
 fn a_click_does_nothing_where_the_arrow_keys_do_nothing() {
-    // While a value is typed in Settings.
+    // While a value is typed in Settings: not even two clicks on its row,
+    // which would otherwise send enter and save what is half typed.
     let mut app = app_for_tests(ShellMode::Dashboard);
     open_settings(&mut app);
     app.config_pane.selected_field = 0;
     apply_all(&mut app, AppMessage::ConfigToggleSelected);
     assert!(app.config_pane.edit.is_some());
+    let _ = render_rows(&mut app, 80, 24);
+    for (area, _) in rows(&app) {
+        assert!(click_messages(&app, area.x, area.y).is_empty());
+        assert!(click_messages(&app, area.x, area.y).is_empty());
+    }
+
+    // While a .toc field is typed.
+    let mut app = app_for_tests(ShellMode::Dashboard);
+    open_toc_editor(&mut app);
+    apply_all(&mut app, AppMessage::TocEdit(TocEditMessage::BeginEdit));
+    assert!(app.toc_pane.edit.is_some());
+    let _ = render_rows(&mut app, 80, 24);
+    for (area, _) in rows(&app) {
+        assert!(click_messages(&app, area.x, area.y).is_empty());
+        assert!(click_messages(&app, area.x, area.y).is_empty());
+    }
+
+    // In Install's results while an install runs.
+    let mut app = app_for_tests(ShellMode::Dashboard);
+    open_install_results(&mut app);
+    let _ = render_rows(&mut app, 80, 24);
+    let (area, _) = rows(&app)[0];
+    click(&mut app, area.x, area.y);
+    assert_eq!(app.search_pane.focus, SearchFocus::Results);
+    app.wago_install_in_progress = true;
     let _ = render_rows(&mut app, 80, 24);
     for (area, _) in rows(&app) {
         assert!(click_messages(&app, area.x, area.y).is_empty());
@@ -327,4 +353,32 @@ fn a_click_does_nothing_where_the_arrow_keys_do_nothing() {
             assert!(click_messages(&app, 10, y).is_empty(), "row {y}");
         }
     }
+}
+
+#[test]
+fn a_double_click_selects_the_row_clicked_when_the_list_scrolls_under_it() {
+    let mut app = app_for_tests(ShellMode::Dashboard);
+    open_install_results(&mut app);
+    app.search_pane.focus = SearchFocus::Results;
+    app.search_pane.selected_result = Some(20);
+    let _ = render_rows(&mut app, 80, 24);
+    // The top row in sight, above the cursor: the list scrolls to keep the
+    // clicked row in sight, so another row comes under the pointer.
+    let (area, position) = rows(&app)
+        .into_iter()
+        .min_by_key(|(area, _)| area.y)
+        .expect("rows");
+    assert!(position < 20);
+    click(&mut app, area.x, area.y);
+    assert_eq!(app.search_pane.selected_result, Some(position));
+    let _ = render_rows(&mut app, 80, 24);
+    assert_ne!(
+        area_of(&app, SheetTarget::Row(position)).map(|moved| moved.y),
+        Some(area.y),
+        "the list was expected to scroll"
+    );
+    click(&mut app, area.x, area.y);
+    assert_eq!(app.search_pane.selected_result, Some(position));
+    let id = app.search_pane.results[position].id.clone();
+    assert!(app.search_pane.is_marked(&id), "{id}");
 }

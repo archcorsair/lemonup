@@ -206,7 +206,9 @@ impl<'a> SheetBody<'a> {
     pub(super) fn target_last(&mut self, target: SheetTarget) -> &mut Self {
         match self.parts.last_mut() {
             Some(SheetPart::Text { target: slot, .. }) => *slot = Some(target),
-            Some(SheetPart::Widget { draw, .. }) => {
+            Some(SheetPart::Widget { draw, list, .. }) => {
+                // A row of the cursor list makes the widget part of it.
+                *list |= matches!(target, SheetTarget::Row(_));
                 let inner = std::mem::replace(draw, Box::new(|_, _| Vec::new()));
                 *draw = Box::new(move |area, buffer| {
                     let mut hits = inner(area, buffer);
