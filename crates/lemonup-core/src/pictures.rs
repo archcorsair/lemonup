@@ -202,10 +202,16 @@ pub fn fresh(path: &Path, keep: Duration, now: SystemTime) -> bool {
     fs::metadata(path)
         .and_then(|meta| meta.modified())
         .ok()
-        // Written after `now` (a moment later, or by a clock ahead of this one): just written.
-        .map(|modified| now.duration_since(modified).unwrap_or(Duration::ZERO))
-        .is_some_and(|age| age < keep)
+        .is_some_and(|modified| match now.duration_since(modified) {
+            Ok(age) => age < keep,
+            // Written a moment after `now`, or by a clock a little ahead: just written. Far in
+            // the future is a wrong clock, and the file would never be asked for again.
+            Err(ahead) => ahead.duration() <= FUTURE_SLACK,
+        })
 }
+
+/// How far ahead of now a file's time may be and still read as just written.
+const FUTURE_SLACK: Duration = Duration::from_secs(60);
 
 /// Writes the whole file or leaves the old one: a run that stops halfway never
 /// leaves half a picture.
@@ -377,6 +383,12 @@ mod tests {
             &store.dir().join("wago-a.img"),
             PICTURE_KEEP,
             now - Duration::from_secs(5)
+        ));
+        // From a clock far ahead: stale, so it is asked for again.
+        assert!(!fresh(
+            &store.dir().join("wago-a.img"),
+            PICTURE_KEEP,
+            now - Duration::from_secs(24 * 60 * 60)
         ));
 
         // The author took the picture away.

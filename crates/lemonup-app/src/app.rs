@@ -7942,7 +7942,7 @@ impl App {
         if self.config_pane.draft.addon_pictures {
             self.pictures.detect(|name| std::env::var(name).ok());
         } else {
-            self.pictures.skip_detect();
+            self.pictures.skip_detect(|name| std::env::var(name).ok());
         }
     }
 

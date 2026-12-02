@@ -259,8 +259,16 @@ impl Pictures {
     }
 
     /// Leaves the terminal unasked: pictures are off, so nothing is sent to it or read back.
-    pub(crate) fn skip_detect(&mut self) {
-        self.support = Support::NotAsked;
+    /// What its environment alone tells still counts, so Settings never says pictures come
+    /// on next start where they can't.
+    pub(crate) fn skip_detect(&mut self, env: impl Fn(&str) -> Option<String>) {
+        self.support = if in_multiplexer(&env) {
+            Support::Multiplexer
+        } else if !kitty::may_draw(&env) {
+            Support::NoGraphics
+        } else {
+            Support::NotAsked
+        };
     }
 
     #[cfg(test)]
@@ -992,6 +1000,11 @@ mod tests {
         let mut pictures = Pictures::new(std::path::Path::new("/nonexistent"));
         pictures.detect(env(&[("TMUX", "/tmp/tmux-1/default,1,0")]));
         assert_eq!(pictures.support(), Support::Multiplexer);
+        // Not asked because pictures are off: still known from the environment.
+        pictures.skip_detect(env(&[("TMUX", "/tmp/tmux-1/default,1,0")]));
+        assert_eq!(pictures.support(), Support::Multiplexer);
+        pictures.skip_detect(env(&[("WEZTERM_EXECUTABLE", "/usr/bin/wezterm")]));
+        assert_eq!(pictures.support(), Support::NoGraphics);
     }
 
     #[test]

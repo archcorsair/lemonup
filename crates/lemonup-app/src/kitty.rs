@@ -36,9 +36,7 @@ pub(crate) const PLACEHOLDER: char = '\u{10EEEE}';
 /// doesn't, or didn't answer in time. Call in raw mode, before anything else reads the
 /// terminal's input.
 pub(crate) fn query(env: &impl Fn(&str) -> Option<String>) -> Option<CellSize> {
-    // These say they draw kitty pictures but don't draw placeholders.
-    let set = |name: &str| env(name).is_some_and(|value| !value.is_empty());
-    if set("WEZTERM_EXECUTABLE") || set("KONSOLE_VERSION") {
+    if !may_draw(env) {
         return None;
     }
     let answers = ask(QUERY)?;
@@ -49,6 +47,24 @@ pub(crate) fn query(env: &impl Fn(&str) -> Option<String>) -> Option<CellSize> {
     Some(cell.or_else(cell_from_window).unwrap_or(CellSize::GUESS))
 }
 
+/// Whether the terminal may draw kitty pictures, from its environment alone: not WezTerm or
+/// Konsole, which say they do but don't draw placeholders, and not Windows.
+pub(crate) fn may_draw(env: &impl Fn(&str) -> Option<String>) -> bool {
+    let set = |name: &str| env(name).is_some_and(|value| !value.is_empty());
+    cfg!(unix) && !set("WEZTERM_EXECUTABLE") && !set("KONSOLE_VERSION")
+}
+
+/// The biggest cell LemonUp believes a terminal has, in pixels: past this an answer is wrong,
+/// and a picture made for it would take far too much memory.
+const MAX_CELL_PIXELS: u16 = 256;
+
+impl CellSize {
+    fn sane(self) -> Option<Self> {
+        let fits = |pixels: u16| (1..=MAX_CELL_PIXELS).contains(&pixels);
+        (fits(self.width) && fits(self.height)).then_some(self)
+    }
+}
+
 /// Kitty's own question (does it take a 1x1 picture?), the cell size in pixels, then a status
 /// report, which every terminal answers, so the answers end there.
 const QUERY: &str = "\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[16t\x1b[5n";
@@ -57,9 +73,13 @@ const QUERY: &str = "\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[16t\x1b[5n";
 /// when nothing complete came back within a second.
 #[cfg(unix)]
 fn ask(query: &str) -> Option<Vec<u8>> {
-    use std::io::Write;
+    use std::io::{IsTerminal, Write};
     use std::os::fd::AsRawFd;
 
+    // The answers come on the terminal, which isn't stdin here: LemonUp would read them as keys.
+    if !std::io::stdin().is_terminal() {
+        return None;
+    }
     let mut stdout = std::io::stdout();
     stdout.write_all(query.as_bytes()).ok()?;
     stdout.flush().ok()?;
@@ -150,7 +170,7 @@ pub(crate) fn read_answers(answers: &[u8]) -> (bool, Option<CellSize>) {
             width: width.parse().ok()?,
             height: height.parse().ok()?,
         };
-        (size.width > 0 && size.height > 0).then_some(size)
+        size.sane()
     });
     (kitty, cell)
 }
@@ -161,10 +181,11 @@ fn cell_from_window() -> Option<CellSize> {
     if window.columns == 0 || window.rows == 0 || window.width == 0 || window.height == 0 {
         return None;
     }
-    Some(CellSize {
+    CellSize {
         width: window.width / window.columns,
         height: window.height / window.rows,
-    })
+    }
+    .sane()
 }
 
 /// A picture made for an area of the screen: sent the first time it is drawn, then only its
@@ -189,7 +210,7 @@ impl Picture {
             cells,
             id_color: format!("\x1b[38;2;{red};{green};{blue}m"),
             id_extra: u16::from(id_extra),
-            send: send_text(&pixels, id),
+            send: send_text(&pixels, cells, id),
             sent: AtomicBool::new(false),
         }
     }
@@ -210,8 +231,15 @@ impl Picture {
         let rest_of_row: String =
             std::iter::repeat_n(PLACEHOLDER, usize::from(width - 1)).collect();
         // Back to where the row started, then to the area's last cell, as if the row's text
-        // took one cell each.
-        let back = format!("\x1b[u\x1b[{}C\x1b[{}B", area.width - 1, area.height - 1);
+        // took one cell each. Going back also puts back the colors from before the row (kitty
+        // and Ghostty save them with the cursor), so the id's color ends with the row.
+        let mut back = String::from("\x1b[u");
+        if area.width > 1 {
+            let _ = write!(back, "\x1b[{}C", area.width - 1);
+        }
+        if area.height > 1 {
+            let _ = write!(back, "\x1b[{}B", area.height - 1);
+        }
         for y in 0..height {
             let mut symbol = String::new();
             if let Some(send) = send.take() {
@@ -294,7 +322,7 @@ fn seed() -> u32 {
 
 /// The text that sends `pixels` (RGBA) as picture `id` for placeholders, in pieces of at most
 /// 4096 base64 characters, with the terminal's replies turned off.
-fn send_text(pixels: &RgbaImage, id: u32) -> String {
+fn send_text(pixels: &RgbaImage, cells: (u16, u16), id: u32) -> String {
     const PIECE: usize = 4096 / 4 * 3;
     let bytes = pixels.as_raw();
     let pieces = bytes.chunks(PIECE).count();
@@ -304,9 +332,11 @@ fn send_text(pixels: &RgbaImage, id: u32) -> String {
         if index == 0 {
             let _ = write!(
                 text,
-                "i={id},a=T,U=1,f=32,t=d,s={},v={},",
+                "i={id},a=T,U=1,f=32,t=d,s={},v={},c={},r={},",
                 pixels.width(),
-                pixels.height()
+                pixels.height(),
+                cells.0,
+                cells.1
             );
         }
         let more = u8::from(index + 1 < pieces);
@@ -682,6 +712,9 @@ mod tests {
         assert_eq!(read_answers(plain), (false, None));
         assert!(answers_end(plain));
         assert!(!answers_end(b"\x1b_Gi=31;OK\x1b\\"));
+        // A cell size no terminal has is no answer.
+        let wrong = b"\x1b_Gi=31;OK\x1b\\\x1b[6;65535;65535t\x1b[0n";
+        assert_eq!(read_answers(wrong), (true, None));
     }
 
     #[test]
@@ -770,7 +803,9 @@ mod tests {
         };
         let (first, skipped) = draw();
         assert!(first.starts_with("\x1b_Gq=2,i="), "{first:?}");
-        assert!(first.contains(",a=T,U=1,f=32,t=d,s=16,v=16,m=0;"));
+        assert!(first.contains(",a=T,U=1,f=32,t=d,s=16,v=16,c=2,r=1,m=0;"));
+        // One row: back to its start and over one cell, never down a row.
+        assert!(first.ends_with("\x1b[u\x1b[1C"), "{first:?}");
         assert!(first.contains(PLACEHOLDER));
         assert!(skipped);
         let (second, _) = draw();

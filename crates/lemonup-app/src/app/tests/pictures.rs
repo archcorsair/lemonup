@@ -92,6 +92,16 @@ fn pictures_off_at_start_leave_the_terminal_unasked_and_turn_on_from_the_next_st
     app.config_pane.draft.addon_pictures = false;
     // Off: the terminal isn't asked (which would write to it and read its answer here).
     app.detect_pictures();
+    assert!(
+        matches!(
+            app.pictures.support(),
+            Support::NotAsked | Support::Multiplexer | Support::NoGraphics
+        ),
+        "{:?}",
+        app.pictures.support()
+    );
+    // In a terminal that may draw them (here whatever runs the tests may say otherwise).
+    app.pictures.skip_detect(|_| None);
     assert_eq!(app.pictures.support(), Support::NotAsked);
     assert!(!app.look_setting_forced(ConfigField::AddonPictures));
     assert_eq!(
