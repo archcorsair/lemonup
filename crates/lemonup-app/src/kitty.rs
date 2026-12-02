@@ -742,35 +742,43 @@ mod tests {
     fn a_signal_during_the_wait_still_reads_the_answers() {
         use std::io::Write;
         use std::os::fd::AsRawFd;
+        use std::sync::atomic::AtomicBool;
 
-        extern "C" fn nothing(_: libc::c_int) {}
-        // SAFETY: a handler that does nothing, for a signal nothing else in the tests uses,
-        // installed without SA_RESTART so `select` returns early with EINTR.
-        unsafe {
+        static CAUGHT: AtomicBool = AtomicBool::new(false);
+        extern "C" fn caught(_: libc::c_int) {
+            CAUGHT.store(true, Ordering::SeqCst);
+        }
+        // SAFETY: a handler that only sets a flag, for a signal nothing else in the tests
+        // uses, installed without SA_RESTART so `select` returns early with EINTR. The one
+        // from before is put back at the end.
+        let before = unsafe {
             let mut action: libc::sigaction = std::mem::zeroed();
-            action.sa_sigaction = nothing as extern "C" fn(libc::c_int) as libc::sighandler_t;
+            action.sa_sigaction = caught as extern "C" fn(libc::c_int) as libc::sighandler_t;
             libc::sigemptyset(&mut action.sa_mask);
             action.sa_flags = 0;
-            assert_eq!(
-                libc::sigaction(libc::SIGUSR2, &action, std::ptr::null_mut()),
-                0
-            );
-        }
+            let mut before: libc::sigaction = std::mem::zeroed();
+            assert_eq!(libc::sigaction(libc::SIGUSR2, &action, &mut before), 0);
+            before
+        };
         let (reader, mut writer) = std::io::pipe().expect("pipe");
-        // SAFETY: pthread_self names this thread, which outlives the helper (joined below).
+        // SAFETY: pthread_self names this thread; the scope below joins the helper before
+        // this thread can end, even if the read panics.
         let waiting = unsafe { libc::pthread_self() };
-        let helper = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(100));
-            // SAFETY: `waiting` is the test's thread, still running until the join.
-            unsafe { libc::pthread_kill(waiting, libc::SIGUSR2) };
-            std::thread::sleep(Duration::from_millis(100));
-            writer
-                .write_all(b"\x1b_Gi=31;OK\x1b\\\x1b[6;20;10t\x1b[0n")
-                .expect("write");
-            writer
+        let answers = std::thread::scope(|scope| {
+            scope.spawn(move || {
+                std::thread::sleep(Duration::from_millis(100));
+                // SAFETY: `waiting` is the test's thread, alive until the scope ends.
+                assert_eq!(unsafe { libc::pthread_kill(waiting, libc::SIGUSR2) }, 0);
+                std::thread::sleep(Duration::from_millis(100));
+                writer
+                    .write_all(b"\x1b_Gi=31;OK\x1b\\\x1b[6;20;10t\x1b[0n")
+                    .expect("write");
+            });
+            read_until_end(reader.as_raw_fd(), Duration::from_secs(2))
         });
-        let answers = read_until_end(reader.as_raw_fd(), Duration::from_secs(2));
-        drop(helper.join().expect("helper"));
+        // SAFETY: puts back the action saved above.
+        unsafe { libc::sigaction(libc::SIGUSR2, &before, std::ptr::null_mut()) };
+        assert!(CAUGHT.load(Ordering::SeqCst), "the signal came");
         let answers = answers.expect("answers after the signal");
         assert!(read_answers(&answers).0);
     }

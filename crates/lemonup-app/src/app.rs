@@ -7961,10 +7961,10 @@ impl App {
         }
     }
 
-    /// Clears pictures not shown for a month out of the cache, away from the screen.
+    /// Clears pictures not shown for a month out of the cache. Before any picture loads, so
+    /// it never removes one written a moment ago.
     pub fn prune_pictures(&self) {
-        let store = self.pictures.store().clone();
-        std::thread::spawn(move || store.prune(std::time::SystemTime::now()));
+        self.pictures.store().prune(std::time::SystemTime::now());
     }
 
     /// Whether the terminal draws addon pictures, so setup asks whether to show them.

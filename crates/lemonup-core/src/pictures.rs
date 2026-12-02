@@ -197,8 +197,10 @@ impl PictureStore {
         remove_if_there(&self.dir.join(format!("{key}.img")))
     }
 
-    /// Removes the files nobody wrote for `PRUNE_AFTER` before `now`, and half-written ones
-    /// left behind, so the folder doesn't grow forever. How many went.
+    /// Removes LemonUp's own files nobody wrote for `PRUNE_AFTER` before `now`, notes of
+    /// missing pictures too old to trust, and half-written files left behind, so the folder
+    /// doesn't grow forever. A file whose age can't be read, or that reads as written after
+    /// `now` (a clock set back), stays. How many went.
     pub fn prune(&self, now: SystemTime) -> usize {
         let Ok(entries) = fs::read_dir(&self.dir) else {
             return 0;
@@ -209,11 +211,20 @@ impl PictureStore {
             if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
                 continue;
             }
-            let partial = path
-                .extension()
-                .is_some_and(|extension| extension == "partial");
-            let keep = if partial { PARTIAL_KEEP } else { PRUNE_AFTER };
-            if !fresh(&path, keep, now) && fs::remove_file(&path).is_ok() {
+            let extension = path.extension().and_then(|extension| extension.to_str());
+            let keep = match extension {
+                Some("partial") => PARTIAL_KEEP,
+                Some("none") => MISSING_KEEP,
+                Some("img") => PRUNE_AFTER,
+                _ if path.file_name().is_some_and(|name| name == WOWI_LIST_FILE) => PRUNE_AFTER,
+                _ => continue,
+            };
+            let old = fs::metadata(&path)
+                .and_then(|meta| meta.modified())
+                .ok()
+                .and_then(|modified| now.duration_since(modified).ok())
+                .is_some_and(|age| age >= keep);
+            if old && fs::remove_file(&path).is_ok() {
                 removed += 1;
             }
         }
@@ -403,7 +414,7 @@ mod tests {
             file.set_modified(now - age).expect("set time");
         };
         set_age("wago-old.img", PRUNE_AFTER + Duration::from_secs(60));
-        set_age("tukui-gone.none", PRUNE_AFTER + Duration::from_secs(60));
+        set_age("tukui-gone.none", MISSING_KEEP + Duration::from_secs(60));
 
         // A partial being written right now stays.
         assert_eq!(store.prune(now), 2);
@@ -420,6 +431,17 @@ mod tests {
         assert!(!left.exists());
         // A folder that isn't there has nothing to remove.
         assert_eq!(PictureStore::new(&temp.path().join("none")).prune(now), 0);
+
+        // A clock set back makes every file look written in the future: they all stay. So do
+        // files that aren't LemonUp's.
+        let other = store.dir().join("notes.txt");
+        fs::write(&other, b"mine").expect("write");
+        set_age("notes.txt", PRUNE_AFTER + Duration::from_secs(60));
+        let set_back = now - PRUNE_AFTER - PRUNE_AFTER;
+        assert_eq!(store.prune(set_back), 0);
+        assert!(store.dir().join("wago-new.img").exists());
+        assert_eq!(store.prune(now), 0);
+        assert!(other.exists());
     }
 
     #[test]

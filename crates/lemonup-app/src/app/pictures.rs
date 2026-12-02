@@ -929,7 +929,12 @@ async fn download(
             return Ok(None);
         }
     }
-    picture_from(&bytes, address).map(Some)
+    // Decoding and shrinking a big picture takes a while: off the screen's thread.
+    let address = address.to_string();
+    tokio::task::spawn_blocking(move || picture_from(&bytes, &address))
+        .await
+        .map_err(|error| SourceError::from(error.to_string()))?
+        .map(Some)
 }
 
 /// A client for pictures and their lists: https only, redirects included, so a redirect to

@@ -248,3 +248,26 @@ fn setup_preview_pictures_on_their_way_keep_the_screen_drawing_with_pictures_off
     app.pictures.assume_loading("tukui-elvui");
     assert!(app.has_active_animation());
 }
+
+#[test]
+fn old_pictures_are_cleared_before_anything_loads() {
+    let temp = tempdir().expect("tempdir");
+    let mut app = app();
+    app.pictures = crate::app::pictures::Pictures::new(temp.path());
+    let store = app.pictures.store().clone();
+    store.write_picture("wago-old", b"png").expect("write");
+    let old = store.dir().join("wago-old.img");
+    std::fs::File::options()
+        .write(true)
+        .open(&old)
+        .expect("open")
+        .set_modified(
+            std::time::SystemTime::now()
+                - lemonup_core::pictures::PRUNE_AFTER
+                - std::time::Duration::from_secs(60),
+        )
+        .expect("set time");
+    // Done by the time it returns: no load can write a picture it would then remove.
+    app.prune_pictures();
+    assert!(!old.exists());
+}
