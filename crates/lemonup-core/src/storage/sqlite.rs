@@ -299,8 +299,18 @@ impl StateDatabase {
         ))
     }
 
+    /// A transaction that holds the write lock from its first read. A deferred one reads a
+    /// snapshot and only asks for the lock at its first write: when another LemonUp (the TUI
+    /// and a CLI command, say) wrote in between, SQLite refuses that write at once with
+    /// "database is locked" instead of waiting for the busy timeout.
+    fn write_transaction(&mut self) -> Result<Transaction<'_>> {
+        Ok(self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?)
+    }
+
     pub fn record_managed_addon(&mut self, addon: &AddonRecord) -> Result<()> {
-        let tx = self.connection.transaction()?;
+        let tx = self.write_transaction()?;
         Self::record_managed_addon_with_connection(&tx, addon)?;
         tx.commit()?;
         Ok(())
@@ -314,7 +324,7 @@ impl StateDatabase {
         addons: &[AddonRecord],
         guard: impl FnOnce(&[AddonRecord]) -> Result<()>,
     ) -> Result<()> {
-        let tx = self.connection.transaction()?;
+        let tx = self.write_transaction()?;
         guard(&Self::list_addons_from_connection(&tx)?)?;
         for addon in addons {
             Self::record_managed_addon_with_connection(&tx, addon)?;
@@ -439,7 +449,7 @@ impl StateDatabase {
         skipped_folders: &[String],
     ) -> Result<ScanSummary> {
         let skipped = skipped_folders.iter().cloned().collect::<HashSet<_>>();
-        let tx = self.connection.transaction()?;
+        let tx = self.write_transaction()?;
         let existing_addons = Self::list_addons_from_connection(&tx)?;
         let existing_by_folder = existing_addons
             .iter()
@@ -1452,6 +1462,50 @@ mod tests {
             .bind_addon_dir(temp.path())
             .expect("bind waits for the lock");
         release.join().expect("blocker thread");
+    }
+
+    #[test]
+    fn a_write_from_another_lemonup_during_a_read_cannot_fail_the_record() {
+        let temp = tempdir().expect("tempdir");
+        let path = temp.path().join("state.sqlite");
+        let mut database = StateDatabase::open(&path).expect("open db");
+
+        // Another LemonUp tries to write while this one is between its read and its write.
+        // It has to wait for this transaction; were it let in, this transaction's snapshot
+        // would be stale and its own write refused with "database is locked".
+        let other = rusqlite::Connection::open(&path).expect("open other");
+        other
+            .busy_timeout(std::time::Duration::ZERO)
+            .expect("no wait");
+        let mut other_wrote = None;
+        database
+            .record_managed_addons(
+                &[AddonRecord::new("Bagnon", "Bagnon", SourceKind::Wago)],
+                |_| {
+                    other_wrote = Some(
+                        other
+                            .execute(
+                                "INSERT INTO lemonup_meta (key, value) VALUES ('other', 'x')",
+                                [],
+                            )
+                            .is_ok(),
+                    );
+                    Ok(())
+                },
+            )
+            .expect("the record is written");
+
+        assert_eq!(
+            other_wrote,
+            Some(false),
+            "the other write waits for the lock"
+        );
+        assert!(
+            database
+                .get_addon_by_folder("Bagnon")
+                .expect("get")
+                .is_some()
+        );
     }
 
     #[test]
