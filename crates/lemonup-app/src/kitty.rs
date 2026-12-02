@@ -813,6 +813,36 @@ mod tests {
     }
 
     #[test]
+    fn text_after_a_picture_still_changes_on_later_frames() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let picture = Picture::new(
+            &DynamicImage::new_rgba8(16, 16),
+            (2, 1),
+            CellSize {
+                width: 8,
+                height: 16,
+            },
+        );
+        let mut terminal = Terminal::new(TestBackend::new(20, 1)).expect("terminal");
+        // The first frame sends the picture: its first cell's text is thousands of characters.
+        for name in ["First name", "Other name", "Third"] {
+            terminal
+                .draw(|frame| {
+                    let buffer = frame.buffer_mut();
+                    picture.render(Rect::new(0, 0, 2, 1), buffer);
+                    buffer.set_string(3, 0, name, ratatui::style::Style::default());
+                })
+                .expect("draw");
+            let shown: String = (3..20)
+                .map(|x| terminal.backend().buffer()[(x, 0)].symbol().to_string())
+                .collect();
+            assert_eq!(shown.trim_end(), name);
+        }
+    }
+
+    #[test]
     fn ids_are_never_zero_and_differ() {
         let first = next_id();
         let second = next_id();
