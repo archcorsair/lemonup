@@ -748,10 +748,19 @@ mod tests {
         extern "C" fn caught(_: libc::c_int) {
             CAUGHT.store(true, Ordering::SeqCst);
         }
+        /// Puts back the signal's action from before the test, even when it fails.
+        struct PutBack(libc::sigaction);
+        impl Drop for PutBack {
+            fn drop(&mut self) {
+                // SAFETY: the action saved before the test changed it.
+                unsafe { libc::sigaction(libc::SIGUSR2, &self.0, std::ptr::null_mut()) };
+            }
+        }
+
+        CAUGHT.store(false, Ordering::SeqCst);
         // SAFETY: a handler that only sets a flag, for a signal nothing else in the tests
-        // uses, installed without SA_RESTART so `select` returns early with EINTR. The one
-        // from before is put back at the end.
-        let before = unsafe {
+        // uses, installed without SA_RESTART so `select` returns early with EINTR.
+        let _put_back = PutBack(unsafe {
             let mut action: libc::sigaction = std::mem::zeroed();
             action.sa_sigaction = caught as extern "C" fn(libc::c_int) as libc::sighandler_t;
             libc::sigemptyset(&mut action.sa_mask);
@@ -759,7 +768,7 @@ mod tests {
             let mut before: libc::sigaction = std::mem::zeroed();
             assert_eq!(libc::sigaction(libc::SIGUSR2, &action, &mut before), 0);
             before
-        };
+        });
         let (reader, mut writer) = std::io::pipe().expect("pipe");
         // SAFETY: pthread_self names this thread; the scope below joins the helper before
         // this thread can end, even if the read panics.
@@ -776,8 +785,6 @@ mod tests {
             });
             read_until_end(reader.as_raw_fd(), Duration::from_secs(2))
         });
-        // SAFETY: puts back the action saved above.
-        unsafe { libc::sigaction(libc::SIGUSR2, &before, std::ptr::null_mut()) };
         assert!(CAUGHT.load(Ordering::SeqCst), "the signal came");
         let answers = answers.expect("answers after the signal");
         assert!(read_answers(&answers).0);
