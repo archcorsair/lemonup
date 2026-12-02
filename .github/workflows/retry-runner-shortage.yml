@@ -1,0 +1,87 @@
+name: Retry runner shortage
+
+# GitHub sometimes has no hosted runner free (mostly macOS arm64). It then
+# drops the job after 15 minutes with "The job was not acquired by Runner of
+# type hosted even after multiple attempts", and the run fails although no
+# code ran. This re-runs such a run once, and only when every failed job is
+# one that never got a runner. Build and test failures are never retried.
+#
+# workflow_run always uses this file from the default branch, and the job
+# never checks out or runs code from the run it looks at.
+
+on:
+  workflow_run:
+    workflows: ["Nix", "Release"]
+    types: [completed]
+
+permissions: {}
+
+concurrency:
+  group: retry-runner-shortage-${{ github.event.workflow_run.id }}
+  cancel-in-progress: false
+
+jobs:
+  retry:
+    name: Retry jobs that never got a runner
+    if: github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      checks: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      RUN_ID: ${{ github.event.workflow_run.id }}
+      WORKFLOW_ID: ${{ github.event.workflow_run.workflow_id }}
+      HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+      HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+      EVENT: ${{ github.event.workflow_run.event }}
+    steps:
+      - name: Re-run jobs GitHub never started
+        run: |
+          set -euo pipefail
+
+          # A newer run for the same branch replaces this one. Re-running the
+          # old one would put it back in the concurrency group and could
+          # cancel the newer run.
+          newer=$(gh api -X GET "repos/$REPO/actions/workflows/$WORKFLOW_ID/runs" \
+            -f branch="$HEAD_BRANCH" -f event="$EVENT" -F per_page=20 \
+            --jq "[.workflow_runs[] | select(.id > $RUN_ID and .head_repository.full_name == \"$HEAD_REPO\")] | length")
+          if [ "$newer" -gt 0 ]; then
+            echo "A newer run exists for $HEAD_BRANCH, so this one is not retried."
+            exit 0
+          fi
+
+          # Jobs that failed or were cancelled in this attempt.
+          mapfile -t bad < <(gh api "repos/$REPO/actions/runs/$RUN_ID/attempts/1/jobs?per_page=100" \
+            --jq '.jobs[] | select(.conclusion == "failure" or .conclusion == "cancelled") | "\(.id)|\(.runner_name // "")|\(.name)"')
+          if [ "${#bad[@]}" -eq 0 ]; then
+            echo "No failed jobs found."
+            exit 0
+          fi
+
+          not_acquired=()
+          for row in "${bad[@]}"; do
+            IFS='|' read -r job_id runner job_name <<< "$row"
+            notice=$(gh api "repos/$REPO/check-runs/$job_id/annotations" \
+              --jq '[.[] | select((.message // "") | contains("was not acquired by Runner"))] | length')
+            if [ -z "$runner" ] && [ "$notice" -gt 0 ]; then
+              echo "$job_name never got a runner."
+              not_acquired+=("$job_id")
+            else
+              echo "$job_name failed for another reason, so the run is not retried."
+              exit 0
+            fi
+          done
+
+          # Re-running one job also re-runs the jobs that need it. Only one
+          # job per attempt can be re-run on its own, so several go through a
+          # full re-run; nothing in this run failed for a real reason.
+          if [ "${#not_acquired[@]}" -eq 1 ]; then
+            echo "Re-running the job that never got a runner."
+            gh api -X POST "repos/$REPO/actions/jobs/${not_acquired[0]}/rerun" --silent
+          else
+            echo "Re-running the run: ${#not_acquired[@]} jobs never got a runner."
+            gh api -X POST "repos/$REPO/actions/runs/$RUN_ID/rerun" --silent
+          fi
