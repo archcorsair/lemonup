@@ -180,11 +180,11 @@ pub(crate) fn parse_tukui_target(value: &str) -> Result<String, String> {
         return Err("TukUI addon target contains forbidden characters".to_string());
     }
 
-    if let Ok(url) = Url::parse(trimmed) {
+    if let Ok(url) = Url::parse(&crate::http::with_https(trimmed, "tukui.org")) {
         let Some(host) = url.host_str() else {
             return Err("TukUI URL is missing a host".to_string());
         };
-        if !host.ends_with("tukui.org") {
+        if !crate::http::host_is(host, "tukui.org") {
             return Err("TukUI URL must point to tukui.org".to_string());
         }
         let segments = url
@@ -841,8 +841,11 @@ fn validate_tukui_download_url(value: &str) -> Result<Url, String> {
     let Some(host) = parsed.host_str() else {
         return Err("TukUI download URL is missing a host".to_string());
     };
-    if !host.ends_with("tukui.org") {
+    if !crate::http::host_is(host, "tukui.org") {
         return Err("TukUI download URL must stay on a tukui.org host".to_string());
+    }
+    if parsed.scheme() != "https" {
+        return Err("TukUI download URL must use https".to_string());
     }
     Ok(parsed)
 }
@@ -910,7 +913,8 @@ mod tests {
     use super::{
         TukuiAddon, TukuiUpdatePlan, build_managed_tukui_record, canonical_install_folders,
         ensure_tukui_supports_flavor, inspect_tukui_package_layout, parse_tukui_target,
-        plan_tukui_update, update_downloaded_tukui_addon, versions_match,
+        plan_tukui_update, update_downloaded_tukui_addon, validate_tukui_download_url,
+        versions_match,
     };
     use lemonup_core::{AddonRecord, OwnedFolder, SourceKind, StateDatabase};
     use tempfile::tempdir;
@@ -1282,7 +1286,33 @@ mod tests {
                 .expect("download url"),
             "elvui"
         );
+        // Without `https://`.
+        assert_eq!(parse_tukui_target("tukui.org/elvui").expect("url"), "elvui");
+        assert!(parse_tukui_target("example.com/elvui").is_err());
+        // A site whose name only ends like TukUI's is another site.
+        assert!(parse_tukui_target("https://nottukui.org/elvui").is_err());
         assert!(parse_tukui_target("details").is_err());
+    }
+
+    #[test]
+    fn a_download_link_is_https_on_tukui_org_or_a_part_of_it() {
+        for link in [
+            "https://api.tukui.org/v1/download/elvui/token",
+            "https://tukui.org/download/elvui.zip",
+            "https://API.TUKUI.ORG/v1/download/elvui/token",
+        ] {
+            assert!(validate_tukui_download_url(link).is_ok(), "{link}");
+        }
+        for link in [
+            "http://api.tukui.org/v1/download/elvui/token",
+            "https://nottukui.org/v1/download/elvui/token",
+            "https://tukui.org.example.com/v1/download/elvui/token",
+            "https://example.com/tukui.org/elvui.zip",
+            "https://api.tukui.org@example.com/elvui.zip",
+            "ftp://api.tukui.org/v1/download/elvui/token",
+        ] {
+            assert!(validate_tukui_download_url(link).is_err(), "{link}");
+        }
     }
 
     #[test]

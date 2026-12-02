@@ -1226,7 +1226,7 @@ pub(crate) fn github_url_is_repo(url: &str, owner: &str, repo: &str) -> bool {
 }
 
 fn parse_github_repo_url(value: &str) -> Result<GithubRepoRef, String> {
-    let url = Url::parse(value)
+    let url = Url::parse(&crate::http::with_https(value, "github.com"))
         .map_err(|_| "GitHub install currently requires a full repo URL".to_string())?;
     let host = url
         .host_str()
@@ -2244,6 +2244,18 @@ mod tests {
             parse_github_target("https://github.com/WeakAuras/WeakAuras2.git").expect("repo url"),
             "https://github.com/WeakAuras/WeakAuras2"
         );
+        // Without `https://`, and with `http://`: the link asked for is the https one.
+        for link in [
+            "github.com/WeakAuras/WeakAuras2",
+            "www.github.com/WeakAuras/WeakAuras2",
+            "http://github.com/WeakAuras/WeakAuras2",
+        ] {
+            assert_eq!(
+                parse_github_target(link).expect("repo url"),
+                "https://github.com/WeakAuras/WeakAuras2",
+                "{link}"
+            );
+        }
     }
 
     #[test]
@@ -2251,6 +2263,8 @@ mod tests {
         assert!(parse_github_target("https://example.com/owner/repo").is_err());
         assert!(parse_github_target("https://github.com/owner/repo/tree/main").is_err());
         assert!(parse_github_target("owner/repo").is_err());
+        assert!(parse_github_target("example.com/owner/repo").is_err());
+        assert!(parse_github_target("notgithub.com/owner/repo").is_err());
     }
 
     #[test]

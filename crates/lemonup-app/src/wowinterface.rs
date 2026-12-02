@@ -127,16 +127,17 @@ pub(crate) fn parse_wowinterface_target(value: &str) -> Result<String, String> {
         return Err("WoWInterface addon target contains forbidden characters".to_string());
     }
 
-    let url = Url::parse(trimmed)
+    let link = crate::http::with_https(trimmed, "wowinterface.com");
+    let url = Url::parse(&link)
         .map_err(|_| "WoWInterface install currently requires a full addon page URL".to_string())?;
     let host = url
         .host_str()
         .ok_or_else(|| "WoWInterface URL is missing a host".to_string())?;
-    if !host.ends_with("wowinterface.com") {
+    if !crate::http::host_is(host, "wowinterface.com") {
         return Err("WoWInterface URL must point to wowinterface.com".to_string());
     }
 
-    parse_wowinterface_id_from_url(trimmed)
+    parse_wowinterface_id_from_url(&link)
 }
 
 pub(crate) async fn install_wowinterface_addon(
@@ -254,7 +255,7 @@ pub(crate) async fn prepare_wowinterface_update(
     {
         let summary = WowinterfaceUpdateSummary {
             addon_id: remote.uid.clone(),
-            addon_name: remote.ui_name.clone(),
+            addon_name: lemonup_core::domain::shown_source_name(&remote.ui_name),
             parent_folder: tracked.folder.clone(),
             installed_folders: std::iter::once(tracked.folder.clone())
                 .chain(tracked.owned_folders.iter().map(|owned| owned.name.clone()))
@@ -435,12 +436,15 @@ fn install_downloaded_wowinterface_addon(
         if dry_run {
             return Ok(WowinterfaceInstallSummary {
                 addon_id: addon.uid.clone(),
-                addon_name: addon.ui_name.clone(),
+                addon_name: lemonup_core::domain::shown_source_name(&addon.ui_name),
                 parent_folder,
                 installed_folders: extracted.folders,
                 version: Some(addon.ui_version.clone()),
                 dry_run: true,
-                warning: forever_install_warning(addon_dir, &addon.ui_name),
+                warning: forever_install_warning(
+                    addon_dir,
+                    &lemonup_core::domain::shown_source_name(&addon.ui_name),
+                ),
             });
         }
         let record = build_managed_wowinterface_record(addon, parent_metadata, &extracted.folders);
@@ -461,12 +465,15 @@ fn install_downloaded_wowinterface_addon(
 
         Ok(WowinterfaceInstallSummary {
             addon_id: addon.uid.clone(),
-            addon_name: addon.ui_name.clone(),
+            addon_name: lemonup_core::domain::shown_source_name(&addon.ui_name),
             parent_folder,
             installed_folders: extracted.folders,
             version: Some(addon.ui_version.clone()),
             dry_run: false,
-            warning: forever_install_warning(addon_dir, &addon.ui_name),
+            warning: forever_install_warning(
+                addon_dir,
+                &lemonup_core::domain::shown_source_name(&addon.ui_name),
+            ),
         })
     })();
 
@@ -533,7 +540,7 @@ fn update_downloaded_wowinterface_addon(
         if dry_run || held {
             return Ok(WowinterfaceUpdateSummary {
                 addon_id: addon.uid.clone(),
-                addon_name: addon.ui_name.clone(),
+                addon_name: lemonup_core::domain::shown_source_name(&addon.ui_name),
                 parent_folder: tracked.folder.clone(),
                 installed_folders: extracted.folders,
                 previous_version,
@@ -542,7 +549,10 @@ fn update_downloaded_wowinterface_addon(
                 remote_older: false,
                 dry_run,
                 not_linked: plan.not_linked,
-                warning: forever_install_warning(addon_dir, &addon.ui_name),
+                warning: forever_install_warning(
+                    addon_dir,
+                    &lemonup_core::domain::shown_source_name(&addon.ui_name),
+                ),
             });
         }
 
@@ -566,7 +576,7 @@ fn update_downloaded_wowinterface_addon(
 
         Ok(WowinterfaceUpdateSummary {
             addon_id: addon.uid.clone(),
-            addon_name: addon.ui_name.clone(),
+            addon_name: lemonup_core::domain::shown_source_name(&addon.ui_name),
             parent_folder: tracked.folder.clone(),
             installed_folders: extracted.folders,
             previous_version,
@@ -575,7 +585,10 @@ fn update_downloaded_wowinterface_addon(
             remote_older: false,
             dry_run: false,
             not_linked: Vec::new(),
-            warning: forever_install_warning(addon_dir, &addon.ui_name),
+            warning: forever_install_warning(
+                addon_dir,
+                &lemonup_core::domain::shown_source_name(&addon.ui_name),
+            ),
         })
     })();
 
@@ -648,7 +661,7 @@ fn parse_wowinterface_id_from_url(value: &str) -> Result<String, String> {
     let host = url
         .host_str()
         .ok_or_else(|| "WoWInterface URL is missing a host".to_string())?;
-    if !host.ends_with("wowinterface.com") {
+    if !crate::http::host_is(host, "wowinterface.com") {
         return Err("WoWInterface URL must point to wowinterface.com".to_string());
     }
     let rendered = format!(
@@ -680,13 +693,14 @@ fn validate_wowinterface_download_url(value: &str) -> Result<Url, String> {
     let Some(host) = parsed.host_str() else {
         return Err("WoWInterface download URL is missing a host".to_string());
     };
-    if !(host.ends_with("wowinterface.com")
-        || host.ends_with("mmoui.com")
-        || host.ends_with("cdn.wowinterface.com"))
+    if !(crate::http::host_is(host, "wowinterface.com") || crate::http::host_is(host, "mmoui.com"))
     {
         return Err(
             "WoWInterface download URL must stay on a WoWInterface-controlled host".to_string(),
         );
+    }
+    if parsed.scheme() != "https" {
+        return Err("WoWInterface download URL must use https".to_string());
     }
     Ok(parsed)
 }
@@ -897,7 +911,8 @@ mod tests {
     use super::{
         WowinterfaceResponse, build_managed_wowinterface_record, determine_parent_folder,
         install_downloaded_wowinterface_addon, parse_wowinterface_id_from_url,
-        parse_wowinterface_target, update_downloaded_wowinterface_addon, versions_match,
+        parse_wowinterface_target, update_downloaded_wowinterface_addon,
+        validate_wowinterface_download_url, versions_match,
     };
     use lemonup_core::{AddonRecord, SourceKind, StateDatabase};
     use tempfile::tempdir;
@@ -953,8 +968,49 @@ mod tests {
                 .expect("id"),
             "12345"
         );
+        // Without `https://`.
+        for link in [
+            "wowinterface.com/downloads/info4802-Pawn.html",
+            "www.wowinterface.com/downloads/info4802-Pawn.html",
+        ] {
+            assert_eq!(
+                parse_wowinterface_target(link).expect("url"),
+                "4802",
+                "{link}"
+            );
+        }
+        assert!(parse_wowinterface_target("example.com/downloads/info4802-Pawn.html").is_err());
+        // A site whose name only ends like WoWInterface's is another site.
+        let lookalike = "https://notwowinterface.com/downloads/info4802-Pawn.html";
+        assert!(parse_wowinterface_target(lookalike).is_err());
+        assert!(parse_wowinterface_id_from_url(lookalike).is_err());
         assert!(parse_wowinterface_target("12345").is_err());
         assert!(parse_wowinterface_target("https://example.com/info12345.html").is_err());
+    }
+
+    #[test]
+    fn a_download_link_is_https_on_a_wowinterface_site_or_a_part_of_one() {
+        for link in [
+            "https://cdn.wowinterface.com/downloads/getfile.php?id=25687",
+            "https://www.wowinterface.com/downloads/getfile.php?id=25687",
+            "https://wowinterface.com/downloads/getfile.php?id=25687",
+            "https://cdn.mmoui.com/downloads/getfile.php?id=25687",
+            "https://CDN.WOWINTERFACE.COM/downloads/getfile.php?id=25687",
+        ] {
+            assert!(validate_wowinterface_download_url(link).is_ok(), "{link}");
+        }
+        for link in [
+            "http://cdn.wowinterface.com/downloads/getfile.php?id=25687",
+            "http://cdn.mmoui.com/downloads/getfile.php?id=25687",
+            "https://notwowinterface.com/downloads/getfile.php?id=25687",
+            "https://notmmoui.com/downloads/getfile.php?id=25687",
+            "https://cdn.wowinterface.com.example.com/downloads/getfile.php?id=25687",
+            "https://example.com/cdn.wowinterface.com/getfile.php?id=25687",
+            "https://cdn.wowinterface.com@example.com/getfile.php?id=25687",
+            "ftp://cdn.wowinterface.com/downloads/getfile.php?id=25687",
+        ] {
+            assert!(validate_wowinterface_download_url(link).is_err(), "{link}");
+        }
     }
 
     #[test]
@@ -1344,7 +1400,7 @@ mod tests {
 
         let addon = super::WowinterfaceAddon {
             uid: "25687".to_string(),
-            ui_name: "ElvUI_WindTools".to_string(),
+            ui_name: "ElvUI_WindTools &amp; more".to_string(),
             ui_version: "4.16".to_string(),
             ui_download: "https://cdn.wowinterface.com/downloads/getfile.php?id=25687".to_string(),
             ui_author_name: "fang2hou".to_string(),
@@ -1368,7 +1424,9 @@ mod tests {
         assert!(addon_dir.join("ElvUI_WindTools").exists());
         let warning = summary.warning.expect("forever warning");
         assert!(warning.contains("WoWInterface does not tag WoW Forever builds"));
-        assert!(warning.contains("ElvUI_WindTools"));
+        // The name WoWInterface sends is shown without its HTML codes.
+        assert!(warning.contains("'ElvUI_WindTools & more'"), "{warning}");
+        assert_eq!(summary.addon_name, "ElvUI_WindTools & more");
         let stored = database
             .get_addon_by_folder("ElvUI_WindTools")
             .expect("get addon")

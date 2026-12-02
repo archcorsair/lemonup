@@ -20,11 +20,76 @@ pub(crate) fn client_builder() -> ClientBuilder {
     client_builder_with(CONNECT_TIMEOUT, READ_TIMEOUT)
 }
 
+/// `value` with `https://` in front when it is a link to `site`, or to a part of it such as
+/// `www.` or `addons.`, typed or pasted without one: `github.com/owner/repo`. Anything else
+/// comes back as it is. A link without a scheme is always read as https, never http.
+///
+/// The host is the one `Url` reads from the link, so a text that only starts like the site
+/// (`github.com@example.com`, or another site with the name later in its path) gets nothing.
+pub(crate) fn with_https<'a>(value: &'a str, site: &str) -> std::borrow::Cow<'a, str> {
+    let trimmed = value.trim();
+    // A scheme, like a port, has its colon before the first slash.
+    let front = trimmed
+        .split(['/', '\\', '?', '#'])
+        .next()
+        .unwrap_or_default();
+    if front.is_empty() || front.contains(':') {
+        return value.into();
+    }
+    let link = format!("https://{trimmed}");
+    let on_site = Url::parse(&link).is_ok_and(|url| {
+        url.username().is_empty()
+            && url.password().is_none()
+            && url.host_str().is_some_and(|host| host_is(host, site))
+    });
+    if on_site { link.into() } else { value.into() }
+}
+
+/// Whether `host` is `site` or a part of it, such as `www.` or `addons.`. A name that only
+/// ends like the site (`notgithub.com`) is another site.
+pub(crate) fn host_is(host: &str, site: &str) -> bool {
+    host == site
+        || host
+            .strip_suffix(site)
+            .is_some_and(|part| part.len() > 1 && part.ends_with('.'))
+}
+
 fn client_builder_with(connect: Duration, read: Duration) -> ClientBuilder {
     reqwest::Client::builder()
         .user_agent("LemonUp/2 (+https://github.com/archcorsair/lemonup)")
         .connect_timeout(connect)
         .read_timeout(read)
+        .redirect(redirect_policy())
+}
+
+/// Follows redirects as reqwest does on its own, as many as it does, except one that would
+/// leave https. That one is handed back as it is and never fetched: a download goes through
+/// `follow_download_redirects`, which reports it, and any other request fails to read the
+/// redirect page as its answer.
+fn redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        let allowed = attempt
+            .previous()
+            .last()
+            .is_none_or(|current| redirect_allowed(current, attempt.url()));
+        if attempt.previous().len() > MAX_FOLLOWED_REDIRECTS {
+            attempt.error("too many redirects")
+        } else if allowed {
+            attempt.follow()
+        } else {
+            attempt.stop()
+        }
+    })
+}
+
+/// Whether a redirect from `current` may go to `next`: to https always, to http only from
+/// http (a server on this computer in a test), and to nothing else.
+fn redirect_allowed(current: &Url, next: &Url) -> bool {
+    match next.scheme() {
+        "https" => true,
+        "http" => current.scheme() == "http",
+        _ => false,
+    }
 }
 
 /// `response` when its status is a success, else the error `map_error` makes of it. A source
@@ -130,12 +195,7 @@ fn redirect_target(
     next.set_fragment(None);
     let mut here = current.clone();
     here.set_fragment(None);
-    let allowed = match next.scheme() {
-        "https" => true,
-        "http" => current.scheme() == "http",
-        _ => false,
-    };
-    (allowed && next != here).then_some(next)
+    (redirect_allowed(current, &next) && next != here).then_some(next)
 }
 
 fn stopped_at_redirect(status: StatusCode) -> SourceError {
@@ -155,6 +215,65 @@ mod tests {
     #[test]
     fn the_shared_builder_builds() {
         client_builder().build().expect("client builds");
+    }
+
+    #[test]
+    fn a_link_without_a_scheme_is_read_as_https_only_on_its_own_site() {
+        for (value, link) in [
+            ("github.com/owner/repo", "https://github.com/owner/repo"),
+            (
+                "www.github.com/owner/repo",
+                "https://www.github.com/owner/repo",
+            ),
+            ("GitHub.com/Owner/Repo", "https://GitHub.com/Owner/Repo"),
+            ("  github.com/owner/repo ", "https://github.com/owner/repo"),
+            ("github.com", "https://github.com"),
+            // A scheme later in the link is not the link's own.
+            (
+                "github.com/owner/repo?from=https://example.com",
+                "https://github.com/owner/repo?from=https://example.com",
+            ),
+        ] {
+            assert_eq!(with_https(value, "github.com"), link, "{value}");
+        }
+        // A link that has a scheme keeps it, and nothing else gets one: another site, a
+        // name that only ends like the site, a user name in front, or plain words.
+        for value in [
+            "https://github.com/owner/repo",
+            "http://github.com/owner/repo",
+            "HTTPS://github.com/owner/repo",
+            "github.com:443/owner/repo",
+            "example.com/owner/repo",
+            "notgithub.com/owner/repo",
+            ".github.com/owner/repo",
+            "github.com@example.com/owner/repo",
+            "example.com@www.github.com/owner/repo",
+            "example.com/github.com/owner/repo",
+            // `Url` reads a backslash as a slash, so this is a link to example.com.
+            "example.com\\owner\\.github.com/repo",
+            "//github.com/owner/repo",
+            "owner/repo",
+            "github.com is down",
+            "",
+        ] {
+            assert_eq!(with_https(value, "github.com"), value, "{value}");
+        }
+    }
+
+    #[test]
+    fn a_host_is_a_site_or_a_part_of_it_not_a_name_that_ends_like_it() {
+        for host in ["wago.io", "addons.wago.io", "a.b.wago.io"] {
+            assert!(host_is(host, "wago.io"), "{host}");
+        }
+        for host in [
+            "notwago.io",
+            ".wago.io",
+            "wago.io.example.com",
+            "example.com",
+            "",
+        ] {
+            assert!(!host_is(host, "wago.io"), "{host}");
+        }
     }
 
     #[tokio::test]
@@ -394,6 +513,42 @@ mod tests {
             .expect_err("never reaches a file");
         assert!(error.detail.contains("redirect"), "{}", error.detail);
         assert_eq!(server.requests().len(), MAX_FOLLOWED_REDIRECTS + 1);
+    }
+
+    #[test]
+    fn a_redirect_never_leaves_https() {
+        let url = |value: &str| Url::parse(value).expect("url");
+        let https = url("https://addons.wago.io/external/download/1");
+        let http = url("http://127.0.0.1:1/download");
+        assert!(redirect_allowed(&https, &url("https://cdn.wago.io/a.zip")));
+        assert!(redirect_allowed(&https, &url("https://example.com/a.zip")));
+        assert!(!redirect_allowed(&https, &url("http://cdn.wago.io/a.zip")));
+        assert!(!redirect_allowed(
+            &https,
+            &url("http://addons.wago.io/a.zip")
+        ));
+        assert!(!redirect_allowed(&https, &url("ftp://cdn.wago.io/a.zip")));
+        // A server on this computer in a test.
+        assert!(redirect_allowed(&http, &url("http://127.0.0.1:1/a.zip")));
+        assert!(redirect_allowed(&http, &url("https://cdn.wago.io/a.zip")));
+    }
+
+    #[tokio::test]
+    async fn a_redirect_the_client_can_read_is_still_followed_by_the_client() {
+        let server = test_server::serve(vec![
+            test_server::redirect("/files/final.zip"),
+            test_server::ok(b"PK\x03\x04 the zip"),
+        ]);
+        let client = client_builder().build().expect("client builds");
+        let response = client
+            .get(server.url("/download"))
+            .send()
+            .await
+            .expect("send");
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(response.url().path().ends_with("/files/final.zip"));
+        assert_eq!(server.requests().len(), 2);
     }
 
     #[test]

@@ -200,8 +200,13 @@ impl WagoAddonSummary {
 
         Self {
             id: raw.id,
+            // Kept as Wago.io sends it: the parent folder is chosen by it. Where it is shown,
+            // it goes through `shown_source_name`.
             display_name: raw.display_name,
-            summary: raw.summary,
+            // Wago.io sends summaries with HTML entities (`&amp;`); they are only shown.
+            summary: raw
+                .summary
+                .map(|summary| lemonup_core::domain::decode_html_entities(&summary)),
             owner: raw.owner,
             authors: raw.authors.unwrap_or_default(),
             website_url: raw.website_url,
@@ -238,7 +243,7 @@ impl From<WagoAddonSummary> for WagoSearchResult {
             .and_then(|release| release.label.clone());
         Self {
             id: value.id,
-            display_name: value.display_name,
+            display_name: lemonup_core::domain::shown_source_name(&value.display_name),
             summary: value.summary,
             owner: value.owner,
             authors: value.authors,
@@ -263,11 +268,11 @@ pub fn parse_wago_target(value: &str) -> Result<String, String> {
         return Err("Wago addon target contains forbidden characters".to_string());
     }
 
-    if let Ok(url) = Url::parse(trimmed) {
+    if let Ok(url) = Url::parse(&crate::http::with_https(trimmed, "wago.io")) {
         let Some(host) = url.host_str() else {
             return Err("Wago URL is missing a host".to_string());
         };
-        if !host.ends_with("wago.io") {
+        if !crate::http::host_is(host, "wago.io") {
             return Err("Wago URL must point to wago.io".to_string());
         }
 
@@ -580,7 +585,7 @@ pub(crate) async fn prepare_wago_update(
             );
         let summary = WagoUpdateSummary {
             addon_id: resolved.addon.id.clone(),
-            addon_name: resolved.addon.display_name.clone(),
+            addon_name: lemonup_core::domain::shown_source_name(&resolved.addon.display_name),
             parent_folder: tracked.folder.clone(),
             installed_folders: tracked
                 .owned_folders
@@ -742,7 +747,7 @@ fn install_downloaded_wago_addon(
         if dry_run {
             return Ok(WagoInstallSummary {
                 addon_id: addon.id.clone(),
-                addon_name: addon.display_name.clone(),
+                addon_name: lemonup_core::domain::shown_source_name(&addon.display_name),
                 parent_folder,
                 installed_folders: extracted.folders,
                 stability,
@@ -769,7 +774,7 @@ fn install_downloaded_wago_addon(
 
         Ok(WagoInstallSummary {
             addon_id: addon.id.clone(),
-            addon_name: addon.display_name.clone(),
+            addon_name: lemonup_core::domain::shown_source_name(&addon.display_name),
             parent_folder,
             installed_folders: extracted.folders,
             stability,
@@ -814,7 +819,7 @@ fn inspect_downloaded_wago_addon(
 
         Ok(WagoInstallInspection {
             addon_id: addon.id.clone(),
-            addon_name: addon.display_name.clone(),
+            addon_name: lemonup_core::domain::shown_source_name(&addon.display_name),
             parent_folder,
             installed_folders: extracted.folders,
             stability,
@@ -887,7 +892,7 @@ fn update_downloaded_wago_addon(
         if dry_run || held {
             return Ok(WagoUpdateSummary {
                 addon_id: addon.id.clone(),
-                addon_name: addon.display_name.clone(),
+                addon_name: lemonup_core::domain::shown_source_name(&addon.display_name),
                 parent_folder: tracked.folder.clone(),
                 installed_folders: extracted.folders,
                 stability,
@@ -921,7 +926,7 @@ fn update_downloaded_wago_addon(
 
         Ok(WagoUpdateSummary {
             addon_id: addon.id.clone(),
-            addon_name: addon.display_name.clone(),
+            addon_name: lemonup_core::domain::shown_source_name(&addon.display_name),
             parent_folder: tracked.folder.clone(),
             installed_folders: extracted.folders,
             stability,
@@ -1164,8 +1169,11 @@ fn validate_download_url(value: &str) -> Result<Url, String> {
     let Some(host) = parsed.host_str() else {
         return Err("Wago download URL is missing a host".to_string());
     };
-    if !host.ends_with("wago.io") {
+    if !crate::http::host_is(host, "wago.io") {
         return Err("Wago download URL must stay on a wago.io host".to_string());
+    }
+    if parsed.scheme() != "https" {
+        return Err("Wago download URL must use https".to_string());
     }
     Ok(parsed)
 }
@@ -1447,7 +1455,7 @@ mod tests {
         addon_details_url, addon_search_url, determine_parent_folder, discover_extracted_folders,
         extract_zip_archive, inspect_downloaded_wago_addon, install_downloaded_wago_addon,
         load_popular, merge_search_results, parse_popular, parse_wago_target, release_version,
-        update_downloaded_wago_addon, versions_match,
+        update_downloaded_wago_addon, validate_download_url, versions_match,
     };
     use crate::source_error::SourceErrorKind;
     use lemonup_core::{AddonRecord, GameFlavor, OwnedFolder, SourceKind, StateDatabase};
@@ -1613,6 +1621,21 @@ mod tests {
         assert!(parse_popular(b"{\"error\":\"no\"}").is_err());
     }
 
+    #[test]
+    fn wago_names_and_summaries_show_without_html_codes() {
+        let popular = parse_popular(
+            br#"[{"id":"BW1","display_name":"BigWigs (Boss Timers &amp; Tools)",
+                  "summary":"Bars for Health|Rage &amp; more"}]"#,
+        )
+        .expect("popular");
+        assert_eq!(popular[0].display_name, "BigWigs (Boss Timers & Tools)");
+        // A summary is only decoded: text that looks like a color code stays.
+        assert_eq!(
+            popular[0].summary.as_deref(),
+            Some("Bars for Health|Rage & more")
+        );
+    }
+
     #[tokio::test]
     async fn the_popular_list_is_kept_a_day() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1707,12 +1730,41 @@ mod tests {
             parse_wago_target("https://wago.io/addons/details").expect("root url"),
             "details"
         );
+        // Without `https://`.
+        for link in ["addons.wago.io/addons/details", "wago.io/addons/details"] {
+            assert_eq!(parse_wago_target(link).expect("url"), "details", "{link}");
+        }
     }
 
     #[test]
     fn parse_wago_target_rejects_non_wago_url() {
         assert!(parse_wago_target("https://example.com/addons/details").is_err());
+        assert!(parse_wago_target("example.com/addons/details").is_err());
+        // A site whose name only ends like Wago.io's is another site.
+        assert!(parse_wago_target("https://notwago.io/addons/details").is_err());
+        assert!(parse_wago_target("notwago.io/addons/details").is_err());
         assert!(parse_wago_target("../details").is_err());
+    }
+
+    #[test]
+    fn a_download_link_is_https_on_wago_io_or_a_part_of_it() {
+        for link in [
+            "https://addons.wago.io/download/example.zip",
+            "https://wago.io/download/example.zip",
+            "https://ADDONS.WAGO.IO/download/example.zip",
+        ] {
+            assert!(validate_download_url(link).is_ok(), "{link}");
+        }
+        for link in [
+            "http://addons.wago.io/download/example.zip",
+            "https://notwago.io/download/example.zip",
+            "https://addons.wago.io.example.com/download/example.zip",
+            "https://example.com/wago.io/example.zip",
+            "https://addons.wago.io@example.com/example.zip",
+            "ftp://addons.wago.io/download/example.zip",
+        ] {
+            assert!(validate_download_url(link).is_err(), "{link}");
+        }
     }
 
     #[test]
@@ -1894,7 +1946,7 @@ mod tests {
         let mut addon = sample_addon();
         addon.display_name = " |cffffd100Details!|r Damage Meter &amp; More ".to_string();
 
-        install_downloaded_wago_addon(
+        let summary = install_downloaded_wago_addon(
             &mut database,
             &addon_dir,
             &addon,
@@ -1904,6 +1956,8 @@ mod tests {
             &[],
         )
         .expect("install addon");
+        // The result names the addon without HTML or color codes.
+        assert_eq!(summary.addon_name, "Details! Damage Meter & More");
 
         let installed = database
             .get_addon_by_folder("Details")

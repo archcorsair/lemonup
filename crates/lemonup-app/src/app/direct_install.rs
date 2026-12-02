@@ -132,8 +132,14 @@ pub(super) fn classify_search_input(input: &str) -> SearchInputIntent {
     }
 
     let wago = parse_wago_target(trimmed);
-    let has_scheme = trimmed.starts_with("https://") || trimmed.starts_with("http://");
-    if has_scheme && let Ok(slug) = &wago {
+    // A link, with or without `https://` in front; a bare word is a name to search for.
+    let is_link = trimmed.starts_with("https://")
+        || trimmed.starts_with("http://")
+        || matches!(
+            crate::http::with_https(trimmed, "wago.io"),
+            std::borrow::Cow::Owned(_)
+        );
+    if is_link && let Ok(slug) = &wago {
         return SearchInputIntent::WagoUrl(slug.clone());
     }
 
@@ -700,10 +706,94 @@ mod tests {
             }
             other => panic!("expected invalid url, got {other:?}"),
         }
-        assert!(matches!(
-            classify_search_input("github.com/WeakAuras/WeakAuras2"),
-            SearchInputIntent::InvalidUrl(_)
-        ));
+        // A link without `https://` to a page that isn't an addon is still a link, not a search.
+        match classify_search_input("github.com/WeakAuras") {
+            SearchInputIntent::InvalidUrl(message) => {
+                assert!(message.contains("github.com/<owner>/<repo>"), "{message}")
+            }
+            other => panic!("expected invalid url, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_link_typed_without_https_installs_as_the_full_link_does() {
+        for (short, full) in [
+            (
+                "github.com/WeakAuras/WeakAuras2",
+                "https://github.com/WeakAuras/WeakAuras2",
+            ),
+            (
+                "www.github.com/WeakAuras/WeakAuras2",
+                "https://github.com/WeakAuras/WeakAuras2",
+            ),
+            (
+                "GitHub.com/WeakAuras/WeakAuras2/",
+                "https://github.com/WeakAuras/WeakAuras2",
+            ),
+            (
+                "wowinterface.com/downloads/info4802-Pawn.html",
+                "https://www.wowinterface.com/downloads/info4802-Pawn.html",
+            ),
+            (
+                "www.wowinterface.com/downloads/info4802-Pawn.html",
+                "https://www.wowinterface.com/downloads/info4802-Pawn.html",
+            ),
+            (
+                "addons.wago.io/addons/details",
+                "https://addons.wago.io/addons/details",
+            ),
+            (
+                "wago.io/addons/details",
+                "https://addons.wago.io/addons/details",
+            ),
+            ("tukui.org/elvui", "https://tukui.org/elvui"),
+        ] {
+            let typed = classify_search_input(short);
+            assert!(
+                matches!(
+                    typed,
+                    SearchInputIntent::Direct(_) | SearchInputIntent::WagoUrl(_)
+                ),
+                "{short}: {typed:?}"
+            );
+            assert_eq!(typed, classify_search_input(full), "{short}");
+        }
+    }
+
+    #[test]
+    fn a_github_link_is_always_asked_for_over_https() {
+        for typed in [
+            "github.com/WeakAuras/WeakAuras2",
+            "http://github.com/WeakAuras/WeakAuras2",
+            "https://github.com/WeakAuras/WeakAuras2",
+        ] {
+            assert_eq!(
+                classify_search_input(typed),
+                direct(
+                    DirectInstallProvider::Github,
+                    "https://github.com/WeakAuras/WeakAuras2",
+                    "WeakAuras/WeakAuras2"
+                ),
+                "{typed}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_name_that_only_looks_like_a_site_is_not_read_as_its_link() {
+        // Another site whose name ends like a known one, and a user name in front.
+        for typed in [
+            "notgithub.com/WeakAuras/WeakAuras2",
+            "github.com@example.com/WeakAuras/WeakAuras2",
+        ] {
+            assert!(
+                matches!(
+                    classify_search_input(typed),
+                    SearchInputIntent::InvalidUrl(_)
+                ),
+                "{typed}"
+            );
+        }
     }
 
     #[test]
