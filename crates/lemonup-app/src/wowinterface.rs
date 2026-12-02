@@ -693,13 +693,14 @@ fn validate_wowinterface_download_url(value: &str) -> Result<Url, String> {
     let Some(host) = parsed.host_str() else {
         return Err("WoWInterface download URL is missing a host".to_string());
     };
-    if !(host.ends_with("wowinterface.com")
-        || host.ends_with("mmoui.com")
-        || host.ends_with("cdn.wowinterface.com"))
+    if !(crate::http::host_is(host, "wowinterface.com") || crate::http::host_is(host, "mmoui.com"))
     {
         return Err(
             "WoWInterface download URL must stay on a WoWInterface-controlled host".to_string(),
         );
+    }
+    if parsed.scheme() != "https" {
+        return Err("WoWInterface download URL must use https".to_string());
     }
     Ok(parsed)
 }
@@ -910,7 +911,8 @@ mod tests {
     use super::{
         WowinterfaceResponse, build_managed_wowinterface_record, determine_parent_folder,
         install_downloaded_wowinterface_addon, parse_wowinterface_id_from_url,
-        parse_wowinterface_target, update_downloaded_wowinterface_addon, versions_match,
+        parse_wowinterface_target, update_downloaded_wowinterface_addon,
+        validate_wowinterface_download_url, versions_match,
     };
     use lemonup_core::{AddonRecord, SourceKind, StateDatabase};
     use tempfile::tempdir;
@@ -984,6 +986,31 @@ mod tests {
         assert!(parse_wowinterface_id_from_url(lookalike).is_err());
         assert!(parse_wowinterface_target("12345").is_err());
         assert!(parse_wowinterface_target("https://example.com/info12345.html").is_err());
+    }
+
+    #[test]
+    fn a_download_link_is_https_on_a_wowinterface_site_or_a_part_of_one() {
+        for link in [
+            "https://cdn.wowinterface.com/downloads/getfile.php?id=25687",
+            "https://www.wowinterface.com/downloads/getfile.php?id=25687",
+            "https://wowinterface.com/downloads/getfile.php?id=25687",
+            "https://cdn.mmoui.com/downloads/getfile.php?id=25687",
+            "https://CDN.WOWINTERFACE.COM/downloads/getfile.php?id=25687",
+        ] {
+            assert!(validate_wowinterface_download_url(link).is_ok(), "{link}");
+        }
+        for link in [
+            "http://cdn.wowinterface.com/downloads/getfile.php?id=25687",
+            "http://cdn.mmoui.com/downloads/getfile.php?id=25687",
+            "https://notwowinterface.com/downloads/getfile.php?id=25687",
+            "https://notmmoui.com/downloads/getfile.php?id=25687",
+            "https://cdn.wowinterface.com.example.com/downloads/getfile.php?id=25687",
+            "https://example.com/cdn.wowinterface.com/getfile.php?id=25687",
+            "https://cdn.wowinterface.com@example.com/getfile.php?id=25687",
+            "ftp://cdn.wowinterface.com/downloads/getfile.php?id=25687",
+        ] {
+            assert!(validate_wowinterface_download_url(link).is_err(), "{link}");
+        }
     }
 
     #[test]
