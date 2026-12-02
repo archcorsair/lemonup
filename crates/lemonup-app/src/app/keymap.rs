@@ -667,6 +667,7 @@ static SETTINGS_HELP: HelpPage = HelpPage {
                      row such as \"Change game folder…\"",
                     K_ENTER,
                 ),
+                HelpRow::key("space", "switch on or off", &[ch(' ')]),
                 HelpRow::key("PgUp PgDn", "scroll", K_PAGE),
                 HelpRow::key("Home End  or  gg G", "top, bottom", K_ENDS_VIM),
             ],

@@ -4920,6 +4920,17 @@ impl App {
                     vec![AppMessage::ConfigToggleSelected]
                 }
             }),
+            // Space switches a setting that is on or off, as enter does. On
+            // any other row it does nothing: it never starts typing in a box
+            // or runs an action.
+            KeyCode::Char(' ') => Some({
+                let field = self.config_pane.selected_field();
+                if field.kind() == ConfigRowKind::Toggle && !self.look_setting_forced(field) {
+                    vec![AppMessage::ConfigToggleSelected]
+                } else {
+                    vec![]
+                }
+            }),
             _ => None,
         }
     }
@@ -12971,6 +12982,49 @@ mod tests {
         assert_eq!(
             app.messages_for_key(KeyEvent::from(KeyCode::Enter)),
             vec![AppMessage::ConfigCommitEdit]
+        );
+    }
+
+    #[test]
+    fn space_switches_a_setting_that_is_on_or_off_and_nothing_else() {
+        let mut app = app_for_tests(ShellMode::Dashboard);
+        open_overlay(&mut app, DetailMode::Config, OverlayKind::Config);
+        let select = |app: &mut App, field: ConfigField| {
+            app.config_pane.selected_field = ConfigField::ALL
+                .iter()
+                .position(|candidate| *candidate == field)
+                .expect("field present");
+        };
+        let space = || KeyEvent::from(KeyCode::Char(' '));
+
+        select(&mut app, ConfigField::ShowLibs);
+        assert_eq!(
+            app.messages_for_key(space()),
+            vec![AppMessage::ConfigToggleSelected]
+        );
+        // A stepped value, a box to type in and an action row ignore it.
+        for field in [
+            ConfigField::AutoCheckInterval,
+            ConfigField::WagoApiKey,
+            ConfigField::ChangeGameFolder,
+        ] {
+            select(&mut app, field);
+            assert_eq!(app.messages_for_key(space()), vec![], "{field:?}");
+        }
+        // A setting the terminal decides can't be switched from here.
+        app.runtime.display.no_color = true;
+        select(&mut app, ConfigField::Theme);
+        assert_eq!(app.messages_for_key(space()), vec![]);
+        app.runtime.display.no_color = false;
+
+        // While a key is typed, space is a letter.
+        select(&mut app, ConfigField::WagoApiKey);
+        app.apply(AppAction::SetConfigPaneState(
+            app.config_pane.begin_editing(),
+        ));
+        assert_eq!(
+            app.messages_for_key(space()),
+            vec![AppMessage::ConfigInputChar(' ')]
         );
     }
 
