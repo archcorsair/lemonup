@@ -462,7 +462,10 @@ impl Pictures {
         roles: &ColorRoles,
     ) {
         let mut state = self.state.borrow_mut();
-        for placement in frame.placed {
+        // Last queued first: what was drawn last is on top and takes its held cells, so a
+        // picture drawn over another's place (full-screen Details over the list's pictures)
+        // isn't taken by the one under it.
+        for placement in frame.placed.into_iter().rev() {
             let area = placement.area.intersection(buffer.area);
             let covered = frame.covers[placement.covers_before..]
                 .iter()

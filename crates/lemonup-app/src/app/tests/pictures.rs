@@ -271,3 +271,38 @@ fn old_pictures_are_cleared_before_anything_loads() {
     app.prune_pictures();
     assert!(!old.exists());
 }
+
+#[test]
+fn full_screen_details_shows_the_addons_picture_over_the_lists_pictures() {
+    let mut app = app();
+    // Every addon has a picture, so the list's rows hold their places under the sheet.
+    for item in &mut app.dashboard.items {
+        let slug = item.folder.to_lowercase();
+        item.source = lemonup_core::SourceKind::Wago;
+        item.source_url = Some(format!("https://addons.wago.io/addons/{slug}"));
+        app.pictures.assume_ready(&PictureId::Wago(slug));
+    }
+    let index = (app.dashboard.rows.iter())
+        .position(|row| row.folder == "First")
+        .expect("row");
+    app.dashboard.list_state.select(Some(index));
+    app.apply(AppAction::SetInspectOverlay(true));
+    // Under 120 columns Details takes the whole screen, its picture where the list's were.
+    for (width, height) in [(80, 24), (113, 30)] {
+        let text = frame_text(&mut app, width, height);
+        assert_eq!(
+            text.matches("\u{1b}_Gq=2,i=").count(),
+            1,
+            "{width}x{height}: {text:?}"
+        );
+        // Not the list's initials, dimmed in a stack where the picture goes.
+        let rows = render_rows(&mut app, width, height);
+        assert!(
+            !rows
+                .iter()
+                .any(|row| ["Fi", "Se", "Th"].contains(&row.trim())),
+            "{width}x{height}:\n{}",
+            rows.join("\n")
+        );
+    }
+}
