@@ -4016,9 +4016,6 @@ impl App {
         usize::from(area.height).max(1)
     }
 
-    /// Starts a check of `targets`, or says why it cannot start.
-    /// The running check or update, if any: an update counts from the key
-    /// press, a check from its start, the automatic check included.
     /// Whether the list should look for changes another LemonUp made: it is time, and nothing
     /// of this one's is changing the list or waiting on an answer about it.
     fn state_check_due(&self, now: Instant) -> bool {
@@ -4073,6 +4070,9 @@ impl App {
         }
     }
 
+    /// Starts a check of `targets`, or says why it cannot start.
+    /// The running check or update, if any: an update counts from the key
+    /// press, a check from its start, the automatic check included.
     fn dashboard_job_running(&self) -> Option<DashboardJobKind> {
         if self.dashboard.update_in_progress() || self.dashboard.job_is_update {
             Some(DashboardJobKind::Update)
