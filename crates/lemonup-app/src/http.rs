@@ -20,6 +20,30 @@ pub(crate) fn client_builder() -> ClientBuilder {
     client_builder_with(CONNECT_TIMEOUT, READ_TIMEOUT)
 }
 
+/// `value` with `https://` in front when it is a link to `site`, or to a part of it such as
+/// `www.` or `addons.`, typed or pasted without one: `github.com/owner/repo`. Anything else
+/// comes back as it is. A link without a scheme is always read as https, never http.
+pub(crate) fn with_https<'a>(value: &'a str, site: &str) -> std::borrow::Cow<'a, str> {
+    let trimmed = value.trim();
+    if trimmed.contains("://") {
+        return value.into();
+    }
+    let host = trimmed
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let on_site = host == site
+        || host
+            .strip_suffix(site)
+            .is_some_and(|part| part.ends_with('.') && part.len() > 1);
+    if on_site {
+        format!("https://{trimmed}").into()
+    } else {
+        value.into()
+    }
+}
+
 fn client_builder_with(connect: Duration, read: Duration) -> ClientBuilder {
     reqwest::Client::builder()
         .user_agent("LemonUp/2 (+https://github.com/archcorsair/lemonup)")
@@ -155,6 +179,38 @@ mod tests {
     #[test]
     fn the_shared_builder_builds() {
         client_builder().build().expect("client builds");
+    }
+
+    #[test]
+    fn a_link_without_a_scheme_is_read_as_https_only_on_its_own_site() {
+        for (value, link) in [
+            ("github.com/owner/repo", "https://github.com/owner/repo"),
+            (
+                "www.github.com/owner/repo",
+                "https://www.github.com/owner/repo",
+            ),
+            ("GitHub.com/Owner/Repo", "https://GitHub.com/Owner/Repo"),
+            ("  github.com/owner/repo ", "https://github.com/owner/repo"),
+            ("github.com", "https://github.com"),
+        ] {
+            assert_eq!(with_https(value, "github.com"), link, "{value}");
+        }
+        // A link that has a scheme keeps it, and nothing else gets one: another site, a
+        // name that only ends like the site, a user name in front, or plain words.
+        for value in [
+            "https://github.com/owner/repo",
+            "http://github.com/owner/repo",
+            "example.com/owner/repo",
+            "notgithub.com/owner/repo",
+            ".github.com/owner/repo",
+            "github.com@example.com/owner/repo",
+            "example.com/github.com/owner/repo",
+            "owner/repo",
+            "github.com is down",
+            "",
+        ] {
+            assert_eq!(with_https(value, "github.com"), value, "{value}");
+        }
     }
 
     #[tokio::test]

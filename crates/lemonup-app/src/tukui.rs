@@ -180,7 +180,7 @@ pub(crate) fn parse_tukui_target(value: &str) -> Result<String, String> {
         return Err("TukUI addon target contains forbidden characters".to_string());
     }
 
-    if let Ok(url) = Url::parse(trimmed) {
+    if let Ok(url) = Url::parse(&crate::http::with_https(trimmed, "tukui.org")) {
         let Some(host) = url.host_str() else {
             return Err("TukUI URL is missing a host".to_string());
         };
@@ -1282,6 +1282,9 @@ mod tests {
                 .expect("download url"),
             "elvui"
         );
+        // Without `https://`.
+        assert_eq!(parse_tukui_target("tukui.org/elvui").expect("url"), "elvui");
+        assert!(parse_tukui_target("example.com/elvui").is_err());
         assert!(parse_tukui_target("details").is_err());
     }
 

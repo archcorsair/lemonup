@@ -263,7 +263,7 @@ pub fn parse_wago_target(value: &str) -> Result<String, String> {
         return Err("Wago addon target contains forbidden characters".to_string());
     }
 
-    if let Ok(url) = Url::parse(trimmed) {
+    if let Ok(url) = Url::parse(&crate::http::with_https(trimmed, "wago.io")) {
         let Some(host) = url.host_str() else {
             return Err("Wago URL is missing a host".to_string());
         };
@@ -1707,11 +1707,16 @@ mod tests {
             parse_wago_target("https://wago.io/addons/details").expect("root url"),
             "details"
         );
+        // Without `https://`.
+        for link in ["addons.wago.io/addons/details", "wago.io/addons/details"] {
+            assert_eq!(parse_wago_target(link).expect("url"), "details", "{link}");
+        }
     }
 
     #[test]
     fn parse_wago_target_rejects_non_wago_url() {
         assert!(parse_wago_target("https://example.com/addons/details").is_err());
+        assert!(parse_wago_target("example.com/addons/details").is_err());
         assert!(parse_wago_target("../details").is_err());
     }
 
