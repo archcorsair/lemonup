@@ -140,17 +140,35 @@ impl App {
     ///
     /// The sheet is as tall as the tallest addon's Details, so moving to
     /// another addon never moves or resizes it.
-    pub(super) fn inspect_sheet_body(&self, room: &SheetRoom) -> SheetBody<'static> {
+    pub(super) fn inspect_sheet_body(&self, room: &SheetRoom) -> SheetBody<'_> {
         let width = room.width;
         let mut body = SheetBody::new();
+        // PROTOTYPE: the picture on top.
+        let thumb_rows = if self.thumbs.details {
+            self.thumbs.details_rows.min(room.height / 3)
+        } else {
+            0
+        };
+        let thumb_rows = if thumb_rows >= 4 { thumb_rows } else { 0 };
+        if thumb_rows > 0
+            && let Some(target) = self.inspect_resolved_target()
+        {
+            let item = target.item;
+            let id = crate::thumbs::ThumbId::for_linked(item.source, item.source_url.as_deref());
+            let name = item.name.clone();
+            body.widget(thumb_rows, move |area, buffer| {
+                self.thumbs
+                    .render(&id, &name, area, buffer, &self.ui_theme.roles, false);
+            })
+            .gap(1);
+        }
         match self.details_content() {
             Some(content) => body.text(self.details_sheet_lines(&content, width)),
             None => body.text(self.details_empty_lines()),
         };
-        body.reserve(
-            room.reserved()
-                .unwrap_or_else(|| self.details_sheet_rows(width)),
-        );
+        body.reserve(room.reserved().unwrap_or_else(|| {
+            self.details_sheet_rows(width) + if thumb_rows > 0 { thumb_rows + 1 } else { 0 }
+        }));
         body
     }
 
@@ -620,6 +638,32 @@ impl App {
             ])),
             title,
         );
+        // PROTOTYPE: the picture at the top of the panel.
+        let thumb_rows = self.thumbs.details_rows;
+        let body = if self.thumbs.details && body.height > thumb_rows + 8 {
+            let area = Rect::new(body.x + 1, body.y + 1, text_width, thumb_rows);
+            if let Some(target) = self.inspect_resolved_target() {
+                let item = target.item;
+                let id =
+                    crate::thumbs::ThumbId::for_linked(item.source, item.source_url.as_deref());
+                self.thumbs.render(
+                    &id,
+                    &item.name,
+                    area,
+                    frame.buffer_mut(),
+                    &self.ui_theme.roles,
+                    false,
+                );
+            }
+            Rect::new(
+                body.x,
+                body.y + thumb_rows + 1,
+                body.width,
+                body.height - thumb_rows - 1,
+            )
+        } else {
+            body
+        };
         let mut lines = self.details_docked_lines(text_width);
         let folder = self.docked_details_folder();
         {

@@ -3601,6 +3601,8 @@ pub struct App {
     find: FindState,
     /// A newer LemonUp on GitHub, and this launch's look for one.
     newer_lemonup: newer_lemonup::NewerLemonupState,
+    /// PROTOTYPE: addon pictures.
+    thumbs: crate::thumbs::Thumbs,
 }
 
 impl App {
@@ -3795,6 +3797,7 @@ impl App {
             active_onboarding_cancel: None,
             startup_notice: None,
             quit_question_open: false,
+            thumbs: crate::thumbs::Thumbs::from_env(roots.cache_dir.clone()),
             roots,
             games,
             games_tx,
@@ -3807,6 +3810,11 @@ impl App {
             app.show_startup_notice(&notice, true);
         }
         Ok(app)
+    }
+
+    /// PROTOTYPE: asks the terminal what pictures it can draw.
+    pub fn detect_thumbs(&mut self) {
+        self.thumbs.detect();
     }
 
     /// Shows a startup notice: a dashboard toast, or a line on the onboarding
@@ -3927,6 +3935,9 @@ impl App {
     }
 
     fn has_active_animation(&self) -> bool {
+        if self.thumbs.loading() {
+            return true;
+        }
         if self.dashboard.job_ui().is_some() {
             return true;
         }
@@ -7980,6 +7991,9 @@ impl App {
     }
 
     fn draw(&mut self, frame: &mut Frame<'_>) {
+        self.thumbs.drain();
+        self.thumbs.wago_key = self.wago_api_key.clone();
+        self.thumbs.flavor = self.search_flavor();
         self.note_question_shown(Instant::now());
         self.search_marquee_live.set(false);
         self.newer_lemonup.badge_drawn.set(false);
@@ -10729,6 +10743,7 @@ mod tests {
             games_rx: mpsc::unbounded_channel().1,
             find: crate::app::FindState::default(),
             newer_lemonup: crate::app::newer_lemonup::NewerLemonupState::with(None),
+            thumbs: crate::thumbs::Thumbs::from_env(std::env::temp_dir()),
         }
     }
 

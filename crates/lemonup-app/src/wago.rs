@@ -150,6 +150,18 @@ struct WagoAddonSummaryRaw {
     download_count: Option<u64>,
     releases: Option<WagoReleases>,
     recent_release: Option<WagoReleases>,
+    /// PROTOTYPE (thumbnails): kept on the side, see `thumbnail_url`.
+    #[serde(default)]
+    thumbnail_image: Option<String>,
+}
+
+/// PROTOTYPE (thumbnails): the pictures Wago.io gave with any addon it answered about this
+/// run, by addon id, so search and popular rows show them without asking again.
+static THUMBNAILS: std::sync::Mutex<Option<std::collections::HashMap<String, String>>> =
+    std::sync::Mutex::new(None);
+
+pub(crate) fn thumbnail_url(addon_id: &str) -> Option<String> {
+    THUMBNAILS.lock().ok()?.as_ref()?.get(addon_id).cloned()
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -196,6 +208,13 @@ impl WagoAddonSummary {
             WagoAddonDetailsResponse::Wrapped { data } => data,
             WagoAddonDetailsResponse::Direct(data) => data,
         };
+        if let Some(url) = raw.thumbnail_image.as_deref().map(str::trim)
+            && !url.is_empty()
+            && let Ok(mut map) = THUMBNAILS.lock()
+        {
+            map.get_or_insert_with(Default::default)
+                .insert(raw.id.clone(), url.to_string());
+        }
 
         Self {
             id: raw.id,
@@ -1663,6 +1682,7 @@ mod tests {
                 website_url: None,
                 download_count: Some(1_000_000),
                 releases: None,
+                thumbnail_image: None,
                 recent_release: Some(WagoReleases {
                     stable: Some(WagoRelease {
                         label: Some("v1.2.3".to_string()),

@@ -17,6 +17,7 @@ mod source_limits;
 mod source_pause;
 mod terminal_progress;
 mod theme;
+mod thumbs;
 mod transfer;
 mod tui;
 mod tukui;
@@ -960,6 +961,7 @@ async fn run_tui(
         app.show_startup_notice(&notice.text, notice.is_error);
     }
     let mut tui = Tui::enter()?;
+    app.detect_thumbs();
     let events = EventHandler::new(Duration::from_millis(100));
     let result = app.run(tui.terminal_mut(), events).await;
     tui.exit()?;

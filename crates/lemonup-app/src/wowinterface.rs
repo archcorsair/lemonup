@@ -597,7 +597,7 @@ fn normalize_wowinterface_install_target(value: &str) -> Result<String, String> 
     parse_wowinterface_target(trimmed)
 }
 
-fn parse_wowinterface_id_from_url(value: &str) -> Result<String, String> {
+pub(crate) fn parse_wowinterface_id_from_url(value: &str) -> Result<String, String> {
     let url = Url::parse(value).map_err(|_| "WoWInterface URL is invalid".to_string())?;
     let host = url
         .host_str()

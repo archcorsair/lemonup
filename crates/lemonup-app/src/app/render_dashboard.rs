@@ -1082,8 +1082,14 @@ impl App {
             }
             spans
         };
-        let mut spans = vec![Span::raw(" ".repeat(usize::from(GUTTER_WIDTH)))];
-        spans.extend(cell("Addon", Some(DashboardSortColumn::Name), columns.name));
+        // PROTOTYPE: the row pictures take 3 columns before the name.
+        let icon = if self.thumbs.rows { 3 } else { 0 };
+        let mut spans = vec![Span::raw(" ".repeat(usize::from(GUTTER_WIDTH + icon)))];
+        spans.extend(cell(
+            "Addon",
+            Some(DashboardSortColumn::Name),
+            columns.name.saturating_sub(icon),
+        ));
         spans.extend(cell(
             "Status",
             Some(DashboardSortColumn::Status),
@@ -1155,6 +1161,42 @@ impl App {
             .column_spacing(0)
             .row_highlight_style(roles.cursor_row_style());
         frame.render_stateful_widget(table, area, &mut self.dashboard.list_state);
+        // PROTOTYPE: a 2x1 picture before each addon's name.
+        if self.thumbs.rows {
+            let offset = self.dashboard.list_state.offset();
+            let x = area.x + GUTTER_WIDTH;
+            for (index, row) in self
+                .dashboard
+                .rows
+                .iter()
+                .enumerate()
+                .skip(offset)
+                .take(usize::from(area.height))
+            {
+                if matches!(row.kind, DashboardRowKind::OwnedChild { .. }) {
+                    continue;
+                }
+                let Some(item) = self
+                    .dashboard
+                    .items
+                    .iter()
+                    .find(|item| item.folder == row.folder)
+                else {
+                    continue;
+                };
+                let y = area.y + u16::try_from(index - offset).unwrap_or(0);
+                let id =
+                    crate::thumbs::ThumbId::for_linked(item.source, item.source_url.as_deref());
+                self.thumbs.render(
+                    &id,
+                    &item.name,
+                    Rect::new(x, y, 2, 1),
+                    frame.buffer_mut(),
+                    &roles,
+                    true,
+                );
+            }
+        }
     }
 
     /// The one time card while nothing is linked: every addon is "Not
@@ -1458,12 +1500,17 @@ impl App {
         } else {
             Style::default().fg(roles.text)
         };
+        // PROTOTYPE: room for the row picture.
+        let icon = if self.thumbs.rows { "   " } else { "" };
         let mut cells = vec![
             Cell::from(gutter),
-            Cell::from(Line::from(Span::styled(
-                truncate_text(&row.name, name_width),
-                name_style,
-            ))),
+            Cell::from(Line::from(vec![
+                Span::raw(icon),
+                Span::styled(
+                    truncate_text(&row.name, name_width.saturating_sub(icon.len())),
+                    name_style,
+                ),
+            ])),
         ];
         if let Some(item) = item {
             let spinner = self.spinner_frame();
