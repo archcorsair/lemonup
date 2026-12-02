@@ -948,7 +948,8 @@ impl App {
     }
 
     /// `batch_rows_lines`, as the wrapped lines of each row, then the advice
-    /// said once under them. The row with id `asking` has a question open.
+    /// said once under them. The row with id `asking` is the one the open
+    /// question is about.
     fn batch_row_groups(
         &self,
         rows: &[RunRow],
@@ -970,11 +971,17 @@ impl App {
         let marked: Vec<_> = rows
             .iter()
             .map(|row| match &row.state {
-                _ if asking == Some(row.id.as_str()) => (
+                // Downloaded, nothing changed: its question comes once the
+                // downloads are done.
+                RunState::Held(_) => (
                     "?",
                     Style::default().fg(roles.lemon),
                     "Needs your answer".to_string(),
-                    Style::default().fg(roles.lemon),
+                    if asking == Some(row.id.as_str()) {
+                        Style::default().fg(roles.lemon)
+                    } else {
+                        muted
+                    },
                 ),
                 // An addon you already have says it reinstalls, from the start.
                 RunState::Waiting if row.reinstall => ("○", muted, "Reinstall".to_string(), muted),
@@ -1025,8 +1032,15 @@ impl App {
             })
             .collect();
         let longest = rows.iter().map(|row| cells(&row.name)).max().unwrap_or(0);
+        // The sources share a column as wide as the longest one in the run.
+        let source_width = rows
+            .iter()
+            .map(|row| cells(row.source))
+            .max()
+            .unwrap_or(0)
+            .max(cells("Wago.io"));
         // The indent, the mark, and the source with its gaps.
-        let chrome = 2 + glyph_width + 2 + 7 + 2;
+        let chrome = 2 + glyph_width + 2 + source_width + 2;
         let width_cells = usize::from(width);
         // Names get the room the longest word leaves on one line, counting
         // at least "Needs your answer" so the column stays put as rows move
@@ -1072,7 +1086,14 @@ impl App {
                     ),
                     name_style,
                 ),
-                Span::styled(format!("{:<7}  ", row.source), muted),
+                Span::styled(
+                    format!(
+                        "{}{}",
+                        row.source,
+                        " ".repeat(source_width.saturating_sub(cells(row.source)) + 2)
+                    ),
+                    muted,
+                ),
                 Span::styled(word, word_style),
             ]);
             groups.push(wrap_lines_hanging(
@@ -1102,24 +1123,18 @@ impl App {
         (groups, lines)
     }
 
-    /// While the selected addons install: which one of how many, then a row
-    /// for each, kept to `height` rows around the one installing now.
+    /// While the selected addons install: how far the run is, then a row
+    /// for each, kept to `height` rows around the one asked about, else the
+    /// first one still installing.
     pub(super) fn batch_run_lines(&self, width: u16, height: u16) -> Vec<Line<'static>> {
         let Some(batch) = &self.search_pane.batch else {
             return Vec::new();
         };
-        // The addon the screen is about: installing now, or asked about.
-        let focus = batch
-            .focus_id()
-            .and_then(|id| batch.rows().iter().find(|row| row.id == id));
-        let header = match (batch.stopping(), focus) {
-            (true, Some(focus)) if !batch.is_over() || self.curseforge_mark.is_some() => format!(
-                "Installing {} of {}. Stopping after {}.",
-                batch.shown_position(),
-                batch.total(),
-                focus.name
-            ),
-            _ => format!("Installing {} of {}", batch.shown_position(), batch.total()),
+        // A stopping run no longer counts: nothing more installs.
+        let header = if batch.stopping() && !batch.is_over() {
+            "Stopping.".to_string()
+        } else {
+            format!("Installing {} of {}", batch.shown_position(), batch.total())
         };
         let mut lines = wrap_lines(
             &[Line::from(Span::styled(
@@ -1131,12 +1146,7 @@ impl App {
             width,
         );
         lines.push(Line::from(""));
-        // A question about the one installing now, or the CurseForge one
-        // about the one that just installed.
-        let question = self.pending_wago_install_confirmation.is_some()
-            || self.search_pane.pending_direct_replace().is_some()
-            || self.curseforge_mark.is_some();
-        let asking = if question { batch.focus_id() } else { None };
+        let asking = batch.asking().map(|(row, _)| row.id.as_str());
         let (groups, shared) = self.batch_row_groups(batch.rows(), width, asking);
         let room = usize::from(height).saturating_sub(lines.len()).max(1);
         let total = groups.iter().map(Vec::len).sum::<usize>() + shared.len();

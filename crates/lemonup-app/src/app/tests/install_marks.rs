@@ -1,9 +1,18 @@
-//! Marking several Install results and installing them one at a time. The
-//! installs never run: each test answers for them with the event the
+//! Marking several Install results and installing them in one run. The
+//! installs never run: each test answers for them with the events the
 //! install task sends.
 
 use super::*;
+use crate::app::InstallRunAction;
+use crate::app::dialog::{Question, ReplaceAsker};
 use crate::app::direct_install::DirectInstallOutcome;
+use crate::app::install_marks::{
+    HeldInstallResult, HeldInstalls, InstallRunEnded, InstallRunHandle, ListReadAgain,
+};
+use crate::install_run::{
+    HeldInstall, InstallEvent, InstallFrom, InstallResult, InstallTarget, InstalledPackage,
+    ReplaceQuestion,
+};
 
 const ADDONS: &str = "C:\\Sandbox\\World of Warcraft\\_retail_\\Interface\\AddOns";
 
@@ -44,10 +53,78 @@ fn install_app() -> App {
     app
 }
 
-fn press(app: &mut App, code: KeyCode) {
-    for message in app.messages_for_key(KeyEvent::new(code, KeyModifiers::NONE)) {
-        apply_all(app, message);
+/// Applies what `actions` do, except the background work of a run, which it
+/// returns: its downloads, and the installs from the packages it kept.
+fn apply_actions(app: &mut App, actions: Vec<AppAction>) -> Vec<InstallRunAction> {
+    let mut background = Vec::new();
+    for action in actions {
+        match action {
+            AppAction::InstallRun(InstallRunAction::Start {
+                addon_dir,
+                wago_api_key,
+                targets,
+            }) => {
+                app.install_run = Some(InstallRunHandle::for_tests(addon_dir.clone()));
+                background.push(InstallRunAction::Start {
+                    addon_dir,
+                    wago_api_key,
+                    targets,
+                });
+            }
+            AppAction::InstallRun(run @ InstallRunAction::InstallHeld { .. }) => {
+                background.push(run);
+            }
+            action => app.apply(action),
+        }
     }
+    background
+}
+
+/// A key press. Returns the background work of a run it started.
+fn press(app: &mut App, code: KeyCode) -> Vec<InstallRunAction> {
+    let mut background = Vec::new();
+    for message in app.messages_for_key(KeyEvent::new(code, KeyModifiers::NONE)) {
+        let actions = app.update(message);
+        background.extend(apply_actions(app, actions));
+    }
+    background
+}
+
+/// Enter with addons marked: the addons the run downloads.
+fn start(app: &mut App) -> Vec<InstallTarget> {
+    match press(app, KeyCode::Enter).as_slice() {
+        [InstallRunAction::Start { targets, .. }] => targets.clone(),
+        other => panic!("expected the run to start, got {other:?}"),
+    }
+}
+
+fn target_ids(targets: &[InstallTarget]) -> Vec<&str> {
+    targets.iter().map(|target| target.id.as_str()).collect()
+}
+
+/// What the app does between events, as `process_background_events` does:
+/// once a run is over it asks CurseForge's question, then shows how it went.
+fn pump(app: &mut App) {
+    for _ in 0..8 {
+        let actions = app.install_batch_actions();
+        if actions.is_empty() {
+            return;
+        }
+        for action in actions {
+            app.apply(action);
+        }
+    }
+    panic!("the run never settles");
+}
+
+/// What the install task reports, and what the app does next.
+fn event(app: &mut App, event: AppTaskEvent) {
+    apply_all(app, AppMessage::BackgroundTask(event));
+    pump(app);
+}
+
+fn step(app: &mut App, step: InstallEvent) {
+    event(app, AppTaskEvent::InstallRunStep(step));
 }
 
 /// Moves the cursor to the row named `name`, and marks it with space.
@@ -71,70 +148,12 @@ fn marked_names(app: &App) -> Vec<String> {
         .collect()
 }
 
-/// One pass of the run: applies what it does, except starting an install,
-/// which it returns.
-fn pump(app: &mut App) -> Option<AppAction> {
-    let mut started = None;
-    for action in app.install_batch_actions() {
-        match action {
-            AppAction::StartWagoInstall { .. } | AppAction::StartDirectInstall { .. } => {
-                started = Some(action);
-            }
-            action => app.apply(action),
-        }
-    }
-    started
-}
-
 fn scan() -> AddonScanOutcome {
     AddonScanOutcome {
         path: PathBuf::from(ADDONS),
         summary: ScanSummary::default(),
         addons: Vec::new(),
         drift_report: DriftReport::empty(),
-    }
-}
-
-fn wago_installed(app: &mut App, id: &str, name: &str) {
-    apply_all(
-        app,
-        AppMessage::BackgroundTask(AppTaskEvent::WagoInstallFinished(Ok(
-            WagoInstallTaskOutcome::Installed(WagoInstallOutcome {
-                summary: WagoInstallSummary {
-                    addon_id: id.to_string(),
-                    addon_name: name.to_string(),
-                    parent_folder: name.to_string(),
-                    installed_folders: vec![name.to_string()],
-                    stability: crate::wago::WagoStability::Stable,
-                    version: Some("1.0.0".to_string()),
-                    dry_run: false,
-                },
-                sync: scan(),
-            }),
-        ))),
-    );
-}
-
-fn wago_failed(app: &mut App, kind: SourceErrorKind) {
-    apply_all(
-        app,
-        AppMessage::BackgroundTask(AppTaskEvent::WagoInstallFinished(Err(SourceError::new(
-            kind, "test",
-        )))),
-    );
-}
-
-fn started_wago_target(action: Option<AppAction>) -> String {
-    match action {
-        Some(AppAction::StartWagoInstall {
-            request,
-            replace_folders,
-            ..
-        }) => {
-            assert_eq!(replace_folders, None);
-            request.target
-        }
-        other => panic!("expected a Wago.io install, got {other:?}"),
     }
 }
 
@@ -432,179 +451,6 @@ fn a_long_name_on_the_selected_line_keeps_its_reinstall_label() {
 }
 
 #[test]
-fn no_to_a_reinstall_in_a_run_keeps_your_copy_and_a_replaced_copy_says_installing() {
-    let mut app = install_app_with_bagnon_linked_and(vec![AddonRecord::new(
-        "AdiBags",
-        "AdiBags",
-        SourceKind::Manual,
-    )]);
-    mark(&mut app, "Bagnon");
-    mark(&mut app, "AdiBags");
-    press(&mut app, KeyCode::Enter);
-    let ask = |app: &mut App, id: &str, name: &str, tracked: bool| {
-        let request = PendingWagoInstallRequest {
-            target: started_wago_target(pump(app)),
-            source: WagoInstallSource::SearchResult,
-        };
-        assert_eq!(request.target, id);
-        apply_all(
-            app,
-            AppMessage::BackgroundTask(AppTaskEvent::WagoInstallFinished(Ok(
-                WagoInstallTaskOutcome::NeedsConfirmation {
-                    request,
-                    inspection: WagoInstallInspection {
-                        addon_id: id.to_string(),
-                        addon_name: name.to_string(),
-                        parent_folder: name.to_string(),
-                        installed_folders: vec![name.to_string()],
-                        stability: crate::wago::WagoStability::Stable,
-                        version: None,
-                        existing_folders: vec![name.to_string()],
-                        tracked_parent: tracked.then(|| name.to_string()),
-                    },
-                },
-            ))),
-        );
-        app.note_question_shown(Instant::now());
-    };
-
-    // No to the reinstall keeps your copy, and the run goes on.
-    ask(&mut app, "bagnon", "Bagnon", true);
-    press(&mut app, KeyCode::Char('n'));
-    let text = screen(&mut app);
-    assert!(
-        run_row(&text, "Bagnon").contains("Kept your copy"),
-        "{text}"
-    );
-
-    // Yes to replacing a copy that isn't linked is an install, not a reinstall.
-    ask(&mut app, "adi", "AdiBags", false);
-    let mut started = false;
-    for message in app.messages_for_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE)) {
-        for action in app.update(message) {
-            match action {
-                AppAction::StartWagoInstall { .. } => started = true,
-                action => app.apply(action),
-            }
-        }
-    }
-    assert!(started);
-    assert!(
-        app.status_line
-            .text
-            .contains("Installing AdiBags from Wago.io"),
-        "{:?}",
-        app.status_line
-    );
-    let text = screen(&mut app);
-    let adi = run_row(&text, "AdiBags");
-    assert!(
-        adi.contains("Installing") && !adi.contains("Reinstall"),
-        "{adi}"
-    );
-
-    wago_installed(&mut app, "adi", "AdiBags");
-    pump(&mut app);
-    let text = screen(&mut app);
-    assert!(text.contains("✓ Installed 1 of 2."), "{text}");
-    assert!(
-        run_row(&text, "Bagnon").contains("Kept your copy"),
-        "{text}"
-    );
-}
-
-#[test]
-fn a_run_asks_before_it_reinstalls_an_addon_you_have_and_labels_its_row() {
-    let mut app = install_app_with_bagnon_linked();
-    mark(&mut app, "Bagnon");
-    mark(&mut app, "AdiBags");
-    press(&mut app, KeyCode::Enter);
-
-    // Before it starts, the row already says it reinstalls.
-    let text = screen(&mut app);
-    assert!(run_row(&text, "Bagnon").contains("Reinstall"), "{text}");
-    assert!(!run_row(&text, "AdiBags").contains("Reinstall"), "{text}");
-
-    let request = PendingWagoInstallRequest {
-        target: started_wago_target(pump(&mut app)),
-        source: WagoInstallSource::SearchResult,
-    };
-    assert_eq!(request.target, "bagnon");
-    assert!(
-        app.status_line
-            .text
-            .contains("Reinstalling Bagnon from Wago.io"),
-        "{:?}",
-        app.status_line
-    );
-    let text = screen(&mut app);
-    assert!(run_row(&text, "Bagnon").contains("Reinstalling"), "{text}");
-
-    // It still asks, as enter on it alone does.
-    apply_all(
-        &mut app,
-        AppMessage::BackgroundTask(AppTaskEvent::WagoInstallFinished(Ok(
-            WagoInstallTaskOutcome::NeedsConfirmation {
-                request,
-                inspection: WagoInstallInspection {
-                    addon_id: "bagnon".to_string(),
-                    addon_name: "Bagnon".to_string(),
-                    parent_folder: "Bagnon".to_string(),
-                    installed_folders: vec!["Bagnon".to_string()],
-                    stability: crate::wago::WagoStability::Stable,
-                    version: None,
-                    existing_folders: vec!["Bagnon".to_string()],
-                    tracked_parent: Some("Bagnon".to_string()),
-                },
-            },
-        ))),
-    );
-    assert!(app.pending_wago_install_confirmation.is_some());
-    assert_eq!(pump(&mut app), None);
-    app.note_question_shown(Instant::now());
-
-    // Yes reinstalls it over the folders the question named.
-    let mut started = None;
-    for message in app.messages_for_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE)) {
-        for action in app.update(message) {
-            match action {
-                AppAction::StartWagoInstall { .. } => started = Some(action),
-                action => app.apply(action),
-            }
-        }
-    }
-    assert!(
-        matches!(
-            &started,
-            Some(AppAction::StartWagoInstall { replace_folders: Some(folders), .. })
-                if folders == &["Bagnon".to_string()]
-        ),
-        "{started:?}"
-    );
-    assert!(
-        app.status_line
-            .text
-            .contains("Reinstalling Bagnon from Wago.io"),
-        "{:?}",
-        app.status_line
-    );
-    wago_installed(&mut app, "bagnon", "Bagnon");
-    assert_eq!(started_wago_target(pump(&mut app)), "adi");
-    wago_installed(&mut app, "adi", "AdiBags");
-    pump(&mut app);
-
-    // The summary keeps the label.
-    let text = screen(&mut app);
-    assert!(text.contains("✓ Installed 2 addons."), "{text}");
-    assert!(run_row(&text, "Bagnon").contains("Reinstalled"), "{text}");
-    let adi = run_row(&text, "AdiBags");
-    assert!(
-        adi.contains("Installed") && !adi.contains("Reinstalled"),
-        "{adi}"
-    );
-}
-
-#[test]
 fn the_selected_line_shows_every_name_that_fits() {
     let mut app = install_app();
     // 80 columns leave 58 for the names: these take 56, the last name short.
@@ -647,228 +493,6 @@ fn the_rail_shows_names_up_to_its_edge() {
     );
 }
 
-#[test]
-fn enter_installs_the_marked_addons_one_at_a_time_and_says_how_it_went() {
-    let mut app = install_app();
-    search(
-        &mut app,
-        "known",
-        vec![result("bagnon", "Bagnon"), result("adi", "AdiBags")],
-    );
-    mark(&mut app, "Bagnon");
-    mark(&mut app, "Known Raid Tools");
-    mark(&mut app, "AdiBags");
-    press(&mut app, KeyCode::Enter);
-    assert!(app.search_pane.batch.is_some());
-
-    // Bagnon first, from Wago.io.
-    assert_eq!(started_wago_target(pump(&mut app)), "bagnon");
-    assert!(app.wago_install_in_progress);
-    let keys = key_line(&mut app);
-    assert!(keys.contains("Installing 1 of 3."), "{keys}");
-    assert!(keys.contains("esc stop after this one"), "{keys}");
-    let text = screen(&mut app);
-    assert!(text.contains("Installing 1 of 3"), "{text}");
-    assert!(
-        run_row(&text, "Bagnon").contains("Wago.io  Installing"),
-        "{text}"
-    );
-    assert!(run_row(&text, "AdiBags").contains('○'), "{text}");
-    // One at a time: nothing else starts while it runs, and other keys do nothing.
-    assert_eq!(pump(&mut app), None);
-    assert!(
-        app.messages_for_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
-            .is_empty()
-    );
-    wago_installed(&mut app, "bagnon", "Bagnon");
-
-    // The known addon installs from GitHub without asking first.
-    match pump(&mut app) {
-        Some(AppAction::StartDirectInstall {
-            request,
-            replace_folders,
-            ..
-        }) => {
-            let expected = crate::app::direct_install::known_direct_request(&app.known_addons[0]);
-            assert_eq!(Some(request), expected);
-            assert!(replace_folders.is_empty());
-        }
-        other => panic!("expected a GitHub install, got {other:?}"),
-    }
-    assert!(app.search_pane.pending_direct_install().is_none());
-    let text = screen(&mut app);
-    assert!(text.contains("Installing 2 of 3"), "{text}");
-    assert!(run_row(&text, "Bagnon").contains("Installed"), "{text}");
-    assert!(
-        run_row(&text, "Known Raid Tools").contains("GitHub   Installing"),
-        "{text}"
-    );
-    let request =
-        crate::app::direct_install::known_direct_request(&app.known_addons[0]).expect("request");
-    apply_all(
-        &mut app,
-        AppMessage::BackgroundTask(AppTaskEvent::DirectInstallFinished {
-            request,
-            result: Ok(DirectInstallOutcome {
-                addon_name: "KnownRaidTools".to_string(),
-                parent_folder: "KnownRaidTools".to_string(),
-                warning: None,
-                sync: scan(),
-            }),
-        }),
-    );
-
-    // AdiBags fails on its own: the run goes on to the end.
-    assert_eq!(started_wago_target(pump(&mut app)), "adi");
-    wago_failed(&mut app, SourceErrorKind::NotFound);
-    assert!(!app.wago_install_in_progress);
-    assert_eq!(pump(&mut app), None);
-
-    assert!(app.search_pane.batch.is_none());
-    let text = screen(&mut app);
-    assert!(text.contains("! Installed 2 of 3."), "{text}");
-    assert!(run_row(&text, "AdiBags").contains("✗ AdiBags"), "{text}");
-    assert!(
-        run_row(&text, "AdiBags").contains("Wago.io doesn't have that addon."),
-        "{text}"
-    );
-    // What failed stays marked, and enter tries it again.
-    assert_eq!(marked_names(&app), ["AdiBags"]);
-    let keys = key_line(&mut app);
-    assert!(keys.contains("enter try again"), "{keys}");
-    assert!(keys.contains("esc back to my addons"), "{keys}");
-    press(&mut app, KeyCode::Enter);
-    assert_eq!(started_wago_target(pump(&mut app)), "adi");
-}
-
-#[test]
-fn a_failure_every_addon_would_hit_stops_the_run() {
-    let mut app = install_app();
-    search(
-        &mut app,
-        "bags",
-        vec![
-            result("bagnon", "Bagnon"),
-            result("adi", "AdiBags"),
-            result("arken", "ArkInventory"),
-        ],
-    );
-    for name in ["Bagnon", "AdiBags", "ArkInventory"] {
-        mark(&mut app, name);
-    }
-    press(&mut app, KeyCode::Enter);
-    pump(&mut app);
-    wago_failed(&mut app, SourceErrorKind::NoConnection);
-    assert_eq!(pump(&mut app), None);
-    let text = screen(&mut app);
-    assert!(text.contains("! Installed none of the 3 addons."), "{text}");
-    assert!(run_row(&text, "AdiBags").contains("Not tried"), "{text}");
-    assert!(
-        run_row(&text, "ArkInventory").contains("Not tried"),
-        "{text}"
-    );
-    assert_eq!(marked_names(&app), ["Bagnon", "AdiBags", "ArkInventory"]);
-}
-
-#[test]
-fn esc_during_the_run_stops_it_after_the_addon_installing_now() {
-    let mut app = install_app();
-    search(
-        &mut app,
-        "bags",
-        vec![result("bagnon", "Bagnon"), result("adi", "AdiBags")],
-    );
-    mark(&mut app, "Bagnon");
-    mark(&mut app, "AdiBags");
-    press(&mut app, KeyCode::Enter);
-    pump(&mut app);
-    press(&mut app, KeyCode::Esc);
-    // The sheet stays open and says so.
-    assert_eq!(app.dashboard.detail_mode, DetailMode::Search);
-    assert!(screen(&mut app).contains("Stopping after Bagnon."));
-    assert!(key_line(&mut app).contains("Stopping after this one."));
-    wago_installed(&mut app, "bagnon", "Bagnon");
-    assert_eq!(pump(&mut app), None);
-    let text = screen(&mut app);
-    assert!(text.contains("! Installed 1 of 2."), "{text}");
-    assert!(run_row(&text, "AdiBags").contains("Not tried"), "{text}");
-    assert!(key_line(&mut app).contains("enter install the rest"));
-    assert_eq!(marked_names(&app), ["AdiBags"]);
-}
-
-#[test]
-fn no_to_replacing_a_not_linked_copy_skips_it_and_the_run_goes_on() {
-    let mut app = install_app();
-    search(
-        &mut app,
-        "bags",
-        vec![result("bagnon", "Bagnon"), result("adi", "AdiBags")],
-    );
-    mark(&mut app, "Bagnon");
-    mark(&mut app, "AdiBags");
-    press(&mut app, KeyCode::Enter);
-    let request = PendingWagoInstallRequest {
-        target: started_wago_target(pump(&mut app)),
-        source: WagoInstallSource::SearchResult,
-    };
-    apply_all(
-        &mut app,
-        AppMessage::BackgroundTask(AppTaskEvent::WagoInstallFinished(Ok(
-            WagoInstallTaskOutcome::NeedsConfirmation {
-                request,
-                inspection: WagoInstallInspection {
-                    addon_id: "bagnon".to_string(),
-                    addon_name: "Bagnon".to_string(),
-                    parent_folder: "Bagnon".to_string(),
-                    installed_folders: vec!["Bagnon".to_string()],
-                    stability: crate::wago::WagoStability::Stable,
-                    version: None,
-                    existing_folders: vec!["Bagnon".to_string()],
-                    tracked_parent: None,
-                },
-            },
-        ))),
-    );
-    // The question waits for an answer: nothing else starts.
-    assert!(app.pending_wago_install_confirmation.is_some());
-    assert_eq!(pump(&mut app), None);
-    app.note_question_shown(Instant::now());
-    press(&mut app, KeyCode::Char('n'));
-    assert!(app.pending_wago_install_confirmation.is_none());
-
-    assert_eq!(started_wago_target(pump(&mut app)), "adi");
-    wago_installed(&mut app, "adi", "AdiBags");
-    pump(&mut app);
-    let text = screen(&mut app);
-    // Keeping your copy is no problem: the sheet agrees with the status bar.
-    assert!(text.contains("✓ Installed 1 of 2."), "{text}");
-    assert_eq!(app.status_line.kind, StatusKind::Done);
-    assert!(
-        run_row(&text, "Bagnon").contains("Kept your copy"),
-        "{text}"
-    );
-    assert!(app.search_pane.marks.is_empty());
-    assert!(key_line(&mut app).contains("enter install another"));
-}
-
-#[test]
-fn a_run_where_all_install_says_so_in_green_words() {
-    let mut app = install_app();
-    search(&mut app, "bags", vec![result("bagnon", "Bagnon")]);
-    mark(&mut app, "Bagnon");
-    // With the box empty, enter installs the marked addons too.
-    app.search_pane.focus = SearchFocus::Box;
-    app.search_pane.query = TextInput::default();
-    press(&mut app, KeyCode::Enter);
-    pump(&mut app);
-    wago_installed(&mut app, "bagnon", "Bagnon");
-    pump(&mut app);
-    let text = screen(&mut app);
-    assert!(text.contains("✓ Installed 1 addon."), "{text}");
-    assert!(text.contains("It's in your addon list now."), "{text}");
-    assert!(app.search_pane.marks.is_empty());
-}
-
 fn summary(id: &str, name: &str) -> WagoInstallSummary {
     WagoInstallSummary {
         addon_id: id.to_string(),
@@ -879,110 +503,6 @@ fn summary(id: &str, name: &str) -> WagoInstallSummary {
         version: Some("1.0.0".to_string()),
         dry_run: false,
     }
-}
-
-#[test]
-fn a_known_addons_folders_in_the_way_still_ask_and_name_them() {
-    let mut app = install_app();
-    search(&mut app, "known", vec![result("bagnon", "Bagnon")]);
-    mark(&mut app, "Known Raid Tools");
-    mark(&mut app, "Bagnon");
-    press(&mut app, KeyCode::Enter);
-    let Some(AppAction::StartDirectInstall { request, .. }) = pump(&mut app) else {
-        panic!("expected a GitHub install");
-    };
-    let clash = FolderClash {
-        replaceable: vec!["KnownRaidTools".to_string()],
-        ..FolderClash::default()
-    };
-    let mut error = SourceError::new(SourceErrorKind::FoldersInTheWay, "in the way");
-    error.clash = Some(Box::new(clash));
-    apply_all(
-        &mut app,
-        AppMessage::BackgroundTask(AppTaskEvent::DirectInstallFinished {
-            request: request.clone(),
-            result: Err(error),
-        }),
-    );
-    // The question waits: nothing else starts.
-    let (_, _, folders, _) = app.search_pane.pending_direct_replace().expect("question");
-    assert_eq!(folders, ["KnownRaidTools"]);
-    assert_eq!(pump(&mut app), None);
-    // The list stays under the question, and the row says it waits on you.
-    let text = render_rows(&mut app, 140, 40).join("\n");
-    assert!(text.contains("Needs your answer"), "{text}");
-    assert!(text.contains("Bagnon"), "{text}");
-    app.note_question_shown(Instant::now());
-
-    // Yes replaces exactly the folders the question named.
-    let yes = app.messages_for_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
-    assert_eq!(yes, vec![AppMessage::SearchConfirmReplace]);
-    let actions = app.update(AppMessage::SearchConfirmReplace);
-    assert!(actions.iter().any(|action| matches!(
-        action,
-        AppAction::StartDirectInstall { replace_folders, .. }
-            if replace_folders == &["KnownRaidTools".to_string()]
-    )));
-
-    // No skips it, and Bagnon still installs.
-    press(&mut app, KeyCode::Char('n'));
-    assert_eq!(started_wago_target(pump(&mut app)), "bagnon");
-    wago_installed(&mut app, "bagnon", "Bagnon");
-    pump(&mut app);
-    let text = screen(&mut app);
-    assert!(
-        run_row(&text, "Known Raid Tools").contains("Kept your copy"),
-        "{text}"
-    );
-}
-
-#[test]
-fn an_install_the_list_was_not_read_after_stops_the_run() {
-    let mut app = install_app();
-    search(
-        &mut app,
-        "bags",
-        vec![result("bagnon", "Bagnon"), result("adi", "AdiBags")],
-    );
-    mark(&mut app, "Bagnon");
-    mark(&mut app, "AdiBags");
-    press(&mut app, KeyCode::Enter);
-    pump(&mut app);
-    apply_all(
-        &mut app,
-        AppMessage::BackgroundTask(AppTaskEvent::WagoInstallFinished(Ok(
-            WagoInstallTaskOutcome::InstalledNotRefreshed {
-                summary: summary("bagnon", "Bagnon"),
-                reason: "database is locked".to_string(),
-            },
-        ))),
-    );
-    assert_eq!(pump(&mut app), None);
-    let text = screen(&mut app);
-    assert!(text.contains("! Installed 1 of 2."), "{text}");
-    assert!(run_row(&text, "AdiBags").contains("Not tried"), "{text}");
-    assert!(run_row(&text, "Bagnon").contains('✓'), "{text}");
-    // The list wasn't read again, so the screen doesn't say it shows Bagnon.
-    assert!(!text.contains("in your addon list now"), "{text}");
-    assert!(text.contains("Reload the game interface"), "{text}");
-    assert_eq!(marked_names(&app), ["AdiBags"]);
-}
-
-#[test]
-fn the_curseforge_note_of_an_addon_in_a_run_shows_in_the_summary() {
-    let mut app = install_app();
-    let _game = use_curseforge(&mut app, &["Bagnon"]);
-    search(&mut app, "bags", vec![result("bagnon", "Bagnon")]);
-    mark(&mut app, "Bagnon");
-    press(&mut app, KeyCode::Enter);
-    pump(&mut app);
-    wago_installed(&mut app, "bagnon", "Bagnon");
-    pump(&mut app);
-    let text = screen(&mut app);
-    assert!(
-        run_row(&text, "Bagnon").contains("CurseForge also manages it."),
-        "{text}"
-    );
 }
 
 #[test]
@@ -1025,154 +545,6 @@ fn space_on_a_row_that_cannot_be_selected_says_why_and_stays_in_the_results() {
         "{:?}",
         app.status_line
     );
-}
-
-fn github_failed(app: &mut App, kind: SourceErrorKind) {
-    let request =
-        crate::app::direct_install::known_direct_request(&app.known_addons[0]).expect("request");
-    apply_all(
-        app,
-        AppMessage::BackgroundTask(AppTaskEvent::DirectInstallFinished {
-            request,
-            result: Err(SourceError::new(kind, "test")),
-        }),
-    );
-}
-
-#[test]
-fn a_source_asking_to_slow_down_stops_only_its_own_addons() {
-    let mut app = install_app();
-    search(&mut app, "known", vec![result("bagnon", "Bagnon")]);
-    mark(&mut app, "Known Raid Tools");
-    mark(&mut app, "Bagnon");
-    press(&mut app, KeyCode::Enter);
-    pump(&mut app);
-    github_failed(&mut app, SourceErrorKind::SlowDown);
-    // GitHub's rate limit doesn't keep Bagnon from Wago.io.
-    assert_eq!(started_wago_target(pump(&mut app)), "bagnon");
-    wago_installed(&mut app, "bagnon", "Bagnon");
-    pump(&mut app);
-    let text = screen(&mut app);
-    assert!(text.contains("! Installed 1 of 2."), "{text}");
-
-    // Wago.io refusing the key leaves the other Wago.io addons untried.
-    let mut app = install_app();
-    search(
-        &mut app,
-        "bags",
-        vec![result("bagnon", "Bagnon"), result("adi", "AdiBags")],
-    );
-    mark(&mut app, "Bagnon");
-    mark(&mut app, "AdiBags");
-    press(&mut app, KeyCode::Enter);
-    pump(&mut app);
-    wago_failed(&mut app, SourceErrorKind::KeyRejected);
-    assert_eq!(pump(&mut app), None);
-    let text = screen(&mut app);
-    assert!(run_row(&text, "AdiBags").contains("Not tried"), "{text}");
-    // The key box doesn't open in the middle of the summary.
-    assert!(app.search_pane.key_box.is_none());
-}
-
-#[test]
-fn addons_that_failed_the_same_way_share_a_line() {
-    let mut app = install_app();
-    let names = ["Aa", "Bb", "Cc"];
-    search(
-        &mut app,
-        "x",
-        names
-            .iter()
-            .map(|name| result(&name.to_lowercase(), name))
-            .collect(),
-    );
-    for name in names {
-        mark(&mut app, name);
-    }
-    press(&mut app, KeyCode::Enter);
-    for _ in names {
-        pump(&mut app);
-        wago_failed(&mut app, SourceErrorKind::NotFound);
-    }
-    pump(&mut app);
-    let text = screen(&mut app);
-    for name in ["Aa", "Bb", "Cc"] {
-        assert!(run_row(&text, name).contains("✗ "), "{text}");
-        assert!(run_row(&text, name).contains("Didn't install"), "{text}");
-    }
-    // The advice they share is said once, under the list.
-    assert_eq!(
-        text.matches("Wago.io doesn't have that addon.").count(),
-        1,
-        "{text}"
-    );
-}
-
-#[test]
-fn saying_no_to_every_replace_only_keeps_your_copies() {
-    let mut app = install_app();
-    search(&mut app, "bags", vec![result("bagnon", "Bagnon")]);
-    mark(&mut app, "Bagnon");
-    press(&mut app, KeyCode::Enter);
-    let request = PendingWagoInstallRequest {
-        target: started_wago_target(pump(&mut app)),
-        source: WagoInstallSource::SearchResult,
-    };
-    apply_all(
-        &mut app,
-        AppMessage::BackgroundTask(AppTaskEvent::WagoInstallFinished(Ok(
-            WagoInstallTaskOutcome::NeedsConfirmation {
-                request,
-                inspection: WagoInstallInspection {
-                    addon_id: "bagnon".to_string(),
-                    addon_name: "Bagnon".to_string(),
-                    parent_folder: "Bagnon".to_string(),
-                    installed_folders: vec!["Bagnon".to_string()],
-                    stability: crate::wago::WagoStability::Stable,
-                    version: None,
-                    existing_folders: vec!["Bagnon".to_string()],
-                    tracked_parent: None,
-                },
-            },
-        ))),
-    );
-    app.note_question_shown(Instant::now());
-    press(&mut app, KeyCode::Char('n'));
-    pump(&mut app);
-    let text = screen(&mut app);
-    assert!(text.contains("Kept your copy."), "{text}");
-    assert!(!text.contains("! "), "{text}");
-    // Nothing went wrong, so the status bar doesn't call it a problem or a win.
-    assert_eq!(app.status_line.kind, StatusKind::Note);
-    assert!(
-        app.status_line.text.contains("Kept your copy"),
-        "{:?}",
-        app.status_line
-    );
-}
-
-#[test]
-fn the_count_moves_past_addons_left_untried() {
-    let mut app = install_app();
-    search(
-        &mut app,
-        "known",
-        vec![result("bagnon", "Bagnon"), result("adi", "AdiBags")],
-    );
-    mark(&mut app, "Bagnon");
-    mark(&mut app, "AdiBags");
-    mark(&mut app, "Known Raid Tools");
-    press(&mut app, KeyCode::Enter);
-    assert_eq!(started_wago_target(pump(&mut app)), "bagnon");
-    // Wago.io refusing the key leaves AdiBags untried, so the known addon is
-    // the third and last.
-    wago_failed(&mut app, SourceErrorKind::KeyRejected);
-    assert!(matches!(
-        pump(&mut app),
-        Some(AppAction::StartDirectInstall { .. })
-    ));
-    let batch = app.search_pane.batch.as_ref().expect("run");
-    assert_eq!((batch.position(), batch.total()), (3, 3));
 }
 
 #[test]
@@ -1458,55 +830,6 @@ fn a_check_marks_addons_you_have_and_the_dot_wins_once_selected() {
     assert!(!text.contains("✓ Bagnon"), "{text}");
 }
 
-#[test]
-fn a_rate_limit_in_a_run_says_when_it_ends() {
-    let mut app = install_app();
-    search(&mut app, "known", vec![]);
-    mark(&mut app, "Known Raid Tools");
-    press(&mut app, KeyCode::Enter);
-    pump(&mut app);
-    let request =
-        crate::app::direct_install::known_direct_request(&app.known_addons[0]).expect("request");
-    let until = time::OffsetDateTime::now_utc() + time::Duration::minutes(20);
-    apply_all(
-        &mut app,
-        AppMessage::BackgroundTask(AppTaskEvent::DirectInstallFinished {
-            request,
-            result: Err(SourceError::slow_down("test", Some(until))),
-        }),
-    );
-    pump(&mut app);
-    let text = screen(&mut app);
-    assert!(text.contains("GitHub is rate limited"), "{text}");
-}
-
-#[test]
-fn a_long_run_keeps_the_addon_installing_now_in_view() {
-    let mut app = install_app();
-    let names: Vec<String> = (1..=30).map(|n| format!("Addon {n:02}")).collect();
-    search(
-        &mut app,
-        "addon",
-        names
-            .iter()
-            .map(|name| result(&name.to_lowercase(), name))
-            .collect(),
-    );
-    for name in &names {
-        mark(&mut app, name);
-    }
-    press(&mut app, KeyCode::Enter);
-    for name in &names[..19] {
-        pump(&mut app);
-        wago_installed(&mut app, &name.to_lowercase(), name);
-    }
-    pump(&mut app);
-    let text = screen(&mut app);
-    assert!(text.contains("Installing 20 of 30"), "{text}");
-    assert!(run_row(&text, "Addon 20").contains("Installing"), "{text}");
-    assert!(!text.contains("Addon 01"), "{text}");
-}
-
 /// Marks the addons named `names` (searched as `addon`) and starts the run.
 fn start_run_of(app: &mut App, names: &[String]) {
     search(
@@ -1521,21 +844,6 @@ fn start_run_of(app: &mut App, names: &[String]) {
         mark(app, name);
     }
     press(app, KeyCode::Enter);
-}
-
-/// The current Wago.io addon failed on folders of a linked addon named after `folder`,
-/// so each failure has its own advice.
-fn wago_failed_on_folder(app: &mut App, folder: &str) {
-    let clash = FolderClash {
-        linked: vec![(folder.to_string(), format!("{folder} Linked"))],
-        ..FolderClash::default()
-    };
-    apply_all(
-        app,
-        AppMessage::BackgroundTask(AppTaskEvent::WagoInstallFinished(Err(
-            SourceError::folders(SourceErrorKind::FoldersOfLinkedAddon, "linked", clash),
-        ))),
-    );
 }
 
 /// The run's lines at `width` columns, without the question drawn over them.
@@ -1554,228 +862,6 @@ fn run_lines_in(app: &App, width: u16, height: u16) -> Vec<String> {
                 .collect()
         })
         .collect()
-}
-
-fn curseforge_asks_about(app: &mut App, name: &str) {
-    app.curseforge_mark = Some(crate::app::CurseForgeMark {
-        names: vec![name.to_string()],
-        folders: vec![name.to_string()],
-    });
-}
-
-#[test]
-fn the_curseforge_question_in_a_run_stays_on_the_addon_it_asks_about() {
-    let mut app = install_app();
-    let names: Vec<String> = ["Bagnon", "AdiBags", "Plater"]
-        .iter()
-        .map(ToString::to_string)
-        .collect();
-    start_run_of(&mut app, &names);
-    pump(&mut app);
-    wago_installed(&mut app, "bagnon", "Bagnon");
-    curseforge_asks_about(&mut app, "Bagnon");
-    // Nothing starts while the question is open, and the screen stays on Bagnon.
-    assert_eq!(pump(&mut app), None);
-    let text = run_lines(&app, 78).join("\n");
-    assert!(text.starts_with("Installing 1 of 3"), "{text}");
-    assert!(
-        run_row(&text, "Bagnon").contains("Needs your answer"),
-        "{text}"
-    );
-    assert!(!run_row(&text, "AdiBags").contains("Installing"), "{text}");
-    // The hint under the box still says the run is on, not the search's count.
-    let text = render_rows(&mut app, 140, 40).join("\n");
-    assert!(text.contains("Installing. You can type"), "{text}");
-
-    app.curseforge_mark = None;
-    assert_eq!(started_wago_target(pump(&mut app)), "adibags");
-    assert!(screen(&mut app).contains("Installing 2 of 3"));
-}
-
-#[test]
-fn the_run_waits_for_the_curseforge_question_about_its_last_addon() {
-    let mut app = install_app();
-    let names = vec!["Bagnon".to_string(), "AdiBags".to_string()];
-    start_run_of(&mut app, &names);
-    pump(&mut app);
-    wago_installed(&mut app, "bagnon", "Bagnon");
-    pump(&mut app);
-    wago_installed(&mut app, "adibags", "AdiBags");
-    curseforge_asks_about(&mut app, "AdiBags");
-    pump(&mut app);
-    assert!(
-        app.search_pane.batch.is_some(),
-        "the run ended with the question open"
-    );
-    let text = run_lines(&app, 78).join("\n");
-    assert!(text.starts_with("Installing 2 of 2"), "{text}");
-    assert!(
-        run_row(&text, "AdiBags").contains("Needs your answer"),
-        "{text}"
-    );
-
-    app.curseforge_mark = None;
-    pump(&mut app);
-    assert!(app.search_pane.batch.is_none());
-    assert!(screen(&mut app).contains("Installed 2 addons."));
-}
-
-#[test]
-fn a_long_run_keeps_the_addon_installing_now_in_view_after_long_failures() {
-    let mut app = install_app();
-    let names: Vec<String> = (1..=30).map(|n| format!("Addon {n:02}")).collect();
-    start_run_of(&mut app, &names);
-    for n in 1..=12 {
-        pump(&mut app);
-        wago_failed_on_folder(&mut app, &format!("Folder{n:02}"));
-    }
-    pump(&mut app);
-    let text = screen(&mut app);
-    assert!(text.contains("Installing 13 of 30"), "{text}");
-    assert!(run_row(&text, "Addon 13").contains("Installing"), "{text}");
-    // The list starts at a row, not inside an earlier row's advice.
-    let first = text
-        .lines()
-        .skip_while(|line| !line.contains("Installing 13 of 30"))
-        .skip(2)
-        .find(|line| !line.trim().is_empty())
-        .expect("a row");
-    assert!(first.contains("Addon "), "{text}");
-}
-
-#[test]
-fn long_names_keep_the_words_and_advice_in_their_column() {
-    let long = "A Very Long Addon Name That Goes On And On Forever".to_string();
-    for simple in [false, true] {
-        let mut app = install_app();
-        if simple {
-            app.ui_theme.symbols = crate::theme::Symbols::SIMPLE;
-        }
-        let names = vec![long.clone(), "Bagnon".to_string(), "AdiBags".to_string()];
-        start_run_of(&mut app, &names);
-        pump(&mut app);
-        wago_failed_on_folder(&mut app, "Folder01");
-        let request = PendingWagoInstallRequest {
-            target: started_wago_target(pump(&mut app)),
-            source: WagoInstallSource::SearchResult,
-        };
-        apply_all(
-            &mut app,
-            AppMessage::BackgroundTask(AppTaskEvent::WagoInstallFinished(Ok(
-                WagoInstallTaskOutcome::NeedsConfirmation {
-                    request,
-                    inspection: WagoInstallInspection {
-                        addon_id: "bagnon".to_string(),
-                        addon_name: "Bagnon".to_string(),
-                        parent_folder: "Bagnon".to_string(),
-                        installed_folders: vec!["Bagnon".to_string()],
-                        stability: crate::wago::WagoStability::Stable,
-                        version: None,
-                        existing_folders: vec!["Bagnon".to_string()],
-                        tracked_parent: None,
-                    },
-                },
-            ))),
-        );
-        for width in [78, 138] {
-            let rows = run_lines(&app, width);
-            let text = rows.join("\n");
-            let failed = rows
-                .iter()
-                .position(|line| line.contains("A Very Long"))
-                .unwrap_or_else(|| panic!("no long row:\n{text}"));
-            // The advice wraps under itself, never back to the left edge.
-            let row = &rows[failed];
-            let word_at = row[..row.find("Folder01").expect("advice")].chars().count();
-            let next = &rows[failed + 1];
-            assert_eq!(
-                next.len() - next.trim_start().len(),
-                word_at,
-                "{width}:\n{text}"
-            );
-            // The words of a row stay on it.
-            assert!(
-                run_row(&text, "Bagnon").ends_with("Needs your answer"),
-                "{width}:\n{text}"
-            );
-        }
-    }
-}
-
-#[test]
-fn stopping_after_a_long_name_still_fits_at_80x24() {
-    let mut app = install_app();
-    let long = "A Very Long Addon Name That Goes On And On Forever".to_string();
-    let mut names = vec![long.clone()];
-    names.extend((1..=12).map(|n| format!("Addon {n:02}")));
-    start_run_of(&mut app, &names);
-    pump(&mut app);
-    press(&mut app, KeyCode::Esc);
-    let text = screen(&mut app);
-    assert!(text.contains("Stopping after"), "{text}");
-    assert!(!text.contains(" more"), "{text}");
-    assert!(run_row(&text, "Addon 06").contains("Wago.io"), "{text}");
-}
-
-fn curseforge_is_running() -> bool {
-    true
-}
-
-#[test]
-fn the_answer_to_the_curseforge_question_stays_on_its_row() {
-    let mut app = install_app();
-    let names = vec!["Bagnon".to_string()];
-    start_run_of(&mut app, &names);
-    pump(&mut app);
-    wago_installed(&mut app, "bagnon", "Bagnon");
-    curseforge_asks_about(&mut app, "Bagnon");
-    // CurseForge is running, so a yes changes nothing: the row says so after the run.
-    app.curseforge_running = curseforge_is_running;
-    app.apply(AppAction::CurseForge(crate::app::CurseForgeAction::Mark));
-    pump(&mut app);
-    assert!(app.search_pane.batch.is_none());
-    let text = render_rows(&mut app, 140, 40).join("\n");
-    assert!(
-        run_row(&text, "Bagnon").contains("CurseForge is running. Nothing changed."),
-        "{text}"
-    );
-}
-
-#[test]
-fn a_long_name_is_not_cut_when_every_word_fits() {
-    let mut app = install_app();
-    let names = vec![
-        "OmniCD - Party Cooldown Tracker".to_string(),
-        "Bagnon".to_string(),
-    ];
-    start_run_of(&mut app, &names);
-    pump(&mut app);
-    wago_installed(&mut app, "omnicd - party cooldown tracker", &names[0]);
-    let text = run_lines(&app, 78).join("\n");
-    assert!(
-        run_row(&text, "OmniCD - Party Cooldown Tracker").contains("Installed"),
-        "{text}"
-    );
-}
-
-#[test]
-fn stopping_after_stays_in_the_header_while_the_curseforge_question_is_open() {
-    let mut app = install_app();
-    let names: Vec<String> = ["Bagnon", "AdiBags", "Plater"]
-        .iter()
-        .map(ToString::to_string)
-        .collect();
-    start_run_of(&mut app, &names);
-    pump(&mut app);
-    press(&mut app, KeyCode::Esc);
-    wago_installed(&mut app, "bagnon", "Bagnon");
-    curseforge_asks_about(&mut app, "Bagnon");
-    pump(&mut app);
-    let text = run_lines(&app, 78).join("\n");
-    assert!(
-        text.starts_with("Installing 1 of 3. Stopping after Bagnon."),
-        "{text}"
-    );
 }
 
 #[test]
@@ -1801,94 +887,6 @@ fn a_rule_sits_under_the_results_header() {
         assert!(rows[header + 1].contains("──────────"), "{text}");
         assert!(rows[header + 2].contains("Addon 01"), "{text}");
     }
-}
-
-#[test]
-fn the_box_takes_no_text_between_two_installs_of_a_run() {
-    let mut app = install_app();
-    let names = vec!["Bagnon".to_string(), "AdiBags".to_string()];
-    start_run_of(&mut app, &names);
-    pump(&mut app);
-    wago_installed(&mut app, "bagnon", "Bagnon");
-    curseforge_asks_about(&mut app, "Bagnon");
-    app.search_pane.focus = SearchFocus::Box;
-    assert!(!app.install_running());
-    assert_eq!(app.focused_text_box(), None);
-    app.curseforge_mark = None;
-    assert_eq!(app.focused_text_box(), None);
-}
-
-#[test]
-fn a_long_name_keeps_its_column_as_its_row_changes() {
-    let long = "A Very Long Addon Name That Goes On And On Forever".to_string();
-    for simple in [false, true] {
-        let mut app = install_app();
-        if simple {
-            app.ui_theme.symbols = crate::theme::Symbols::SIMPLE;
-        }
-        let names = vec![long.clone(), "Bagnon".to_string()];
-        start_run_of(&mut app, &names);
-        pump(&mut app);
-        let column = |app: &App| {
-            let text = run_lines(app, 78).join("\n");
-            let row = run_row(&text, "Bagnon");
-            let at = row[..row.find("Wago.io").expect("source")].chars().count();
-            (at, text)
-        };
-        let (installing, text) = column(&app);
-        assert!(
-            text.contains("A Very Long Addon Name That Goes On"),
-            "{text}"
-        );
-        wago_installed(&mut app, &long.to_lowercase(), &long);
-        curseforge_asks_about(&mut app, &long);
-        let (asking, text) = column(&app);
-        assert!(text.contains("Needs your answer"), "{text}");
-        app.curseforge_mark = None;
-        pump(&mut app);
-        let (next, _) = column(&app);
-        assert_eq!((installing, asking), (next, next), "{text}");
-    }
-}
-
-#[test]
-fn a_long_run_keeps_the_addon_asked_about_in_view() {
-    let mut app = install_app();
-    let names: Vec<String> = (1..=30).map(|n| format!("Addon {n:02}")).collect();
-    start_run_of(&mut app, &names);
-    for name in &names[..19] {
-        pump(&mut app);
-        wago_installed(&mut app, &name.to_lowercase(), name);
-    }
-    curseforge_asks_about(&mut app, "Addon 19");
-    let text = run_lines_in(&app, 78, 12).join("\n");
-    assert!(
-        run_row(&text, "Addon 19").contains("Needs your answer"),
-        "{text}"
-    );
-    assert!(!text.contains("Addon 01"), "{text}");
-}
-
-#[test]
-fn the_addon_a_question_is_about_has_its_name_in_bold() {
-    let mut app = install_app();
-    let names = vec!["Bagnon".to_string(), "AdiBags".to_string()];
-    start_run_of(&mut app, &names);
-    pump(&mut app);
-    wago_installed(&mut app, "bagnon", "Bagnon");
-    curseforge_asks_about(&mut app, "Bagnon");
-    let lines = app.batch_run_lines(78, 40);
-    let name = lines
-        .iter()
-        .flat_map(|line| line.spans.iter())
-        .find(|span| span.content.starts_with("Bagnon"))
-        .expect("Bagnon's name");
-    assert!(
-        name.style
-            .add_modifier
-            .contains(ratatui::style::Modifier::BOLD),
-        "{name:?}"
-    );
 }
 
 #[test]
@@ -1936,14 +934,1491 @@ fn the_cursor_row_stays_in_view_as_it_moves_down_the_results() {
     }
 }
 
+fn started(app: &mut App, id: &str) {
+    step(app, InstallEvent::Started { id: id.to_string() });
+}
+
+fn finished(app: &mut App, id: &str, result: InstallResult) {
+    step(
+        app,
+        InstallEvent::Finished {
+            id: id.to_string(),
+            result,
+        },
+    );
+}
+
+fn package(name: &str) -> InstalledPackage {
+    InstalledPackage {
+        name: name.to_string(),
+        parent_folder: name.to_string(),
+        folders: vec![name.to_string()],
+        warning: None,
+    }
+}
+
+fn installed(app: &mut App, id: &str, name: &str) {
+    finished(app, id, InstallResult::Installed(package(name)));
+}
+
+fn replace_question(name: &str, folders: &[&str]) -> ReplaceQuestion {
+    ReplaceQuestion {
+        name: name.to_string(),
+        folders: folders.iter().map(ToString::to_string).collect(),
+    }
+}
+
+/// The addon is downloaded, and its folder `name` is already there.
+fn held(app: &mut App, id: &str, name: &str) {
+    finished(
+        app,
+        id,
+        InstallResult::Held(replace_question(name, &[name])),
+    );
+}
+
+fn failed(app: &mut App, id: &str, kind: SourceErrorKind) {
+    finished(
+        app,
+        id,
+        InstallResult::Failed(SourceError::new(kind, "test")),
+    );
+}
+
+fn not_tried(app: &mut App, id: &str) {
+    finished(app, id, InstallResult::NotTried);
+}
+
+/// The install task is done with the downloads, and read the list again
+/// (`list`), or not when nothing installed.
+fn ended(app: &mut App, list: ListReadAgain) {
+    event(
+        app,
+        AppTaskEvent::InstallRunEnded(InstallRunEnded {
+            held: HeldInstalls::default(),
+            list,
+            crashed: None,
+        }),
+    );
+}
+
+fn downloads_done(app: &mut App) {
+    ended(app, Some(Ok(scan())));
+}
+
+/// A yes installed the held addon from its kept package.
+fn held_installed(app: &mut App, id: &str, name: &str) {
+    event(
+        app,
+        AppTaskEvent::HeldInstallFinished {
+            id: id.to_string(),
+            result: HeldInstallResult::Installed(package(name)),
+            list: Some(Ok(scan())),
+        },
+    );
+}
+
+/// A downloaded package kept for a yes, as the install task keeps one.
+fn kept_package(id: &str, folders: &[&str]) -> HeldInstall {
+    HeldInstall::keep(
+        id,
+        replace_question(id, folders),
+        b"zip",
+        Box::new(|_, _, _, _| Err("not installed in this test".into())),
+    )
+    .expect("kept")
+}
+
+fn run_question(id: &str, name: &str, source: &'static str, folders: &[&str]) -> Question {
+    Question::ReplaceAddon {
+        name: name.to_string(),
+        source,
+        asker: ReplaceAsker::Run(id.to_string()),
+        folders: folders.iter().map(ToString::to_string).collect(),
+        curseforge: false,
+    }
+}
+
+fn answer(app: &mut App, key: char) -> Vec<InstallRunAction> {
+    app.note_question_shown(Instant::now());
+    press(app, KeyCode::Char(key))
+}
+
+#[test]
+fn a_run_asks_before_it_reinstalls_an_addon_you_have_and_labels_its_row() {
+    let mut app = install_app_with_bagnon_linked();
+    mark(&mut app, "Bagnon");
+    mark(&mut app, "AdiBags");
+    assert_eq!(target_ids(&start(&mut app)), ["bagnon", "adi"]);
+
+    // Before it starts, the row already says it reinstalls.
+    let text = screen(&mut app);
+    assert!(run_row(&text, "Bagnon").contains("Reinstall"), "{text}");
+    assert!(!run_row(&text, "AdiBags").contains("Reinstall"), "{text}");
+
+    started(&mut app, "bagnon");
+    started(&mut app, "adi");
+    let text = screen(&mut app);
+    assert!(run_row(&text, "Bagnon").contains("Reinstalling"), "{text}");
+
+    // Its folders are already there: nothing changes for it, and its
+    // question waits for the downloads.
+    held(&mut app, "bagnon", "Bagnon");
+    assert_eq!(app.active_question(), None);
+    let text = screen(&mut app);
+    assert!(
+        run_row(&text, "Bagnon").contains("Needs your answer"),
+        "{text}"
+    );
+    installed(&mut app, "adi", "AdiBags");
+    assert_eq!(app.active_question(), None);
+
+    // Now it asks, as enter on it alone does.
+    downloads_done(&mut app);
+    assert_eq!(
+        app.active_question(),
+        Some(run_question("bagnon", "Bagnon", "Wago.io", &["Bagnon"]))
+    );
+    assert!(
+        app.status_line.text.contains("asked to reinstall"),
+        "{:?}",
+        app.status_line
+    );
+
+    // Yes reinstalls it from the package the run kept.
+    assert_eq!(
+        answer(&mut app, 'y'),
+        [InstallRunAction::InstallHeld {
+            id: "bagnon".to_string()
+        }]
+    );
+    assert_eq!(app.active_question(), None);
+    assert!(
+        app.status_line
+            .text
+            .contains("Reinstalling Bagnon from Wago.io"),
+        "{:?}",
+        app.status_line
+    );
+    let text = screen(&mut app);
+    assert!(run_row(&text, "Bagnon").contains("Reinstalling"), "{text}");
+    held_installed(&mut app, "bagnon", "Bagnon");
+
+    // The summary keeps the label.
+    let text = screen(&mut app);
+    assert!(text.contains("✓ Installed 2 addons."), "{text}");
+    assert!(run_row(&text, "Bagnon").contains("Reinstalled"), "{text}");
+    let adi = run_row(&text, "AdiBags");
+    assert!(
+        adi.contains("Installed") && !adi.contains("Reinstalled"),
+        "{adi}"
+    );
+}
+
+#[test]
+fn no_to_a_reinstall_in_a_run_keeps_your_copy_and_a_replaced_copy_says_installing() {
+    let mut app = install_app_with_bagnon_linked_and(vec![AddonRecord::new(
+        "AdiBags",
+        "AdiBags",
+        SourceKind::Manual,
+    )]);
+    mark(&mut app, "Bagnon");
+    mark(&mut app, "AdiBags");
+    assert_eq!(target_ids(&start(&mut app)), ["bagnon", "adi"]);
+    started(&mut app, "bagnon");
+    started(&mut app, "adi");
+    held(&mut app, "bagnon", "Bagnon");
+    held(&mut app, "adi", "AdiBags");
+    ended(&mut app, None);
+
+    // No to the reinstall keeps your copy, and the next question comes up.
+    assert_eq!(
+        app.active_question(),
+        Some(run_question("bagnon", "Bagnon", "Wago.io", &["Bagnon"]))
+    );
+    answer(&mut app, 'n');
+
+    // Yes to replacing a copy that isn't linked is an install, not a reinstall.
+    assert_eq!(
+        app.active_question(),
+        Some(run_question("adi", "AdiBags", "Wago.io", &["AdiBags"]))
+    );
+    assert!(
+        app.status_line.text.contains("asked to replace"),
+        "{:?}",
+        app.status_line
+    );
+    assert_eq!(
+        answer(&mut app, 'y'),
+        [InstallRunAction::InstallHeld {
+            id: "adi".to_string()
+        }]
+    );
+    assert!(
+        app.status_line
+            .text
+            .contains("Installing AdiBags from Wago.io"),
+        "{:?}",
+        app.status_line
+    );
+    let text = screen(&mut app);
+    assert!(
+        run_row(&text, "Bagnon").contains("Kept your copy"),
+        "{text}"
+    );
+    let adi = run_row(&text, "AdiBags");
+    assert!(
+        adi.contains("Installing") && !adi.contains("Reinstall"),
+        "{adi}"
+    );
+}
+
+#[test]
+fn enter_downloads_the_marked_addons_together_and_says_how_it_went() {
+    let mut app = install_app();
+    search(
+        &mut app,
+        "known",
+        vec![result("bagnon", "Bagnon"), result("adi", "AdiBags")],
+    );
+    mark(&mut app, "Bagnon");
+    mark(&mut app, "Known Raid Tools");
+    mark(&mut app, "AdiBags");
+    let known_id = app.search_pane.marks.items()[1].id().to_string();
+    let known =
+        crate::app::direct_install::known_direct_request(&app.known_addons[0]).expect("request");
+
+    // One run for all of them, in the order selected, each from its source.
+    // The known addon installs from GitHub without asking first.
+    let background = press(&mut app, KeyCode::Enter);
+    let [
+        InstallRunAction::Start {
+            addon_dir,
+            wago_api_key,
+            targets,
+        },
+    ] = background.as_slice()
+    else {
+        panic!("expected the run to start, got {background:?}");
+    };
+    assert_eq!(addon_dir, &PathBuf::from(ADDONS));
+    assert_eq!(wago_api_key, &app.wago_api_key);
+    assert_eq!(
+        targets,
+        &[
+            InstallTarget {
+                id: "bagnon".to_string(),
+                from: InstallFrom::Wago {
+                    target: "bagnon".to_string()
+                },
+            },
+            InstallTarget {
+                id: known_id.clone(),
+                from: InstallFrom::Github {
+                    target: known.target
+                },
+            },
+            InstallTarget {
+                id: "adi".to_string(),
+                from: InstallFrom::Wago {
+                    target: "adi".to_string()
+                },
+            },
+        ]
+    );
+    assert!(app.search_pane.batch.is_some());
+    assert!(app.install_running());
+    assert!(app.search_pane.pending_direct_install().is_none());
+    let keys = key_line(&mut app);
+    assert!(keys.contains("Installing 1 of 3."), "{keys}");
+    assert!(keys.contains("esc stop"), "{keys}");
+    assert!(!keys.contains("after this one"), "{keys}");
+
+    // Their requests are out at the same time.
+    for id in ["bagnon", known_id.as_str(), "adi"] {
+        started(&mut app, id);
+    }
+    let text = screen(&mut app);
+    assert!(text.contains("Installing 1 of 3"), "{text}");
+    assert!(
+        run_row(&text, "Bagnon").contains("Wago.io  Installing"),
+        "{text}"
+    );
+    assert!(
+        run_row(&text, "Known Raid Tools").contains("GitHub   Installing"),
+        "{text}"
+    );
+    assert!(run_row(&text, "AdiBags").contains("Installing"), "{text}");
+    // Other keys do nothing while they install.
+    assert!(
+        app.messages_for_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .is_empty()
+    );
+
+    installed(&mut app, "bagnon", "Bagnon");
+    let text = screen(&mut app);
+    assert!(text.contains("Installing 2 of 3"), "{text}");
+    assert!(run_row(&text, "Bagnon").contains("Installed"), "{text}");
+    assert!(
+        app.status_line.text.contains("Installing 2 of 3"),
+        "{:?}",
+        app.status_line
+    );
+    installed(&mut app, &known_id, "KnownRaidTools");
+
+    // AdiBags fails on its own: the others are installed all the same.
+    failed(&mut app, "adi", SourceErrorKind::NotFound);
+    // The run is over once the install task says its downloads are done.
+    assert!(app.search_pane.batch.is_some());
+    downloads_done(&mut app);
+    assert!(app.search_pane.batch.is_none());
+    assert!(!app.install_running());
+
+    let text = screen(&mut app);
+    assert!(text.contains("! Installed 2 of 3."), "{text}");
+    assert!(run_row(&text, "AdiBags").contains("✗ AdiBags"), "{text}");
+    assert!(
+        run_row(&text, "AdiBags").contains("Wago.io doesn't have that addon."),
+        "{text}"
+    );
+    // What failed stays marked, and enter tries it again.
+    assert_eq!(marked_names(&app), ["AdiBags"]);
+    let keys = key_line(&mut app);
+    assert!(keys.contains("enter try again"), "{keys}");
+    assert!(keys.contains("esc back to my addons"), "{keys}");
+    assert_eq!(target_ids(&start(&mut app)), ["adi"]);
+}
+
+#[test]
+fn addons_the_run_never_asked_for_say_not_tried() {
+    let mut app = install_app();
+    search(
+        &mut app,
+        "bags",
+        vec![
+            result("bagnon", "Bagnon"),
+            result("adi", "AdiBags"),
+            result("arken", "ArkInventory"),
+        ],
+    );
+    for name in ["Bagnon", "AdiBags", "ArkInventory"] {
+        mark(&mut app, name);
+    }
+    start(&mut app);
+    started(&mut app, "bagnon");
+    // Without a connection the install task asks for none of the rest.
+    failed(&mut app, "bagnon", SourceErrorKind::NoConnection);
+    not_tried(&mut app, "adi");
+    not_tried(&mut app, "arken");
+    ended(&mut app, None);
+    let text = screen(&mut app);
+    assert!(text.contains("! Installed none of the 3 addons."), "{text}");
+    assert!(run_row(&text, "AdiBags").contains("Not tried"), "{text}");
+    assert!(
+        run_row(&text, "ArkInventory").contains("Not tried"),
+        "{text}"
+    );
+    assert_eq!(marked_names(&app), ["Bagnon", "AdiBags", "ArkInventory"]);
+}
+
+#[test]
+fn esc_during_the_run_stops_it_and_leaves_the_rest_untried() {
+    let mut app = install_app();
+    search(
+        &mut app,
+        "bags",
+        vec![result("bagnon", "Bagnon"), result("adi", "AdiBags")],
+    );
+    mark(&mut app, "Bagnon");
+    mark(&mut app, "AdiBags");
+    start(&mut app);
+    started(&mut app, "bagnon");
+    started(&mut app, "adi");
+    // Esc tells the install task to stop.
+    assert!(
+        app.update(AppMessage::SearchStopBatch)
+            .contains(&AppAction::InstallRun(InstallRunAction::Stop))
+    );
+    press(&mut app, KeyCode::Esc);
+    // The sheet stays open and says so.
+    assert_eq!(app.dashboard.detail_mode, DetailMode::Search);
+    // A stopping run no longer counts: nothing more installs.
+    let text = screen(&mut app);
+    assert!(text.contains("Stopping."), "{text}");
+    assert!(!text.contains("Installing 1 of 2"), "{text}");
+    let keys = key_line(&mut app);
+    assert!(keys.contains("Stopping."), "{keys}");
+    assert!(!keys.contains("esc"), "{keys}");
+    // Esc again has nothing more to stop.
+    assert!(app.update(AppMessage::SearchStopBatch).is_empty());
+
+    // Bagnon's folders were changing, so it finished. AdiBags's download
+    // was dropped. The status still says the run is stopping.
+    installed(&mut app, "bagnon", "Bagnon");
+    assert_eq!(app.status_line.kind, StatusKind::Note);
+    assert!(
+        app.status_line.text.contains("Stopping") && !app.status_line.text.contains("Installing"),
+        "{:?}",
+        app.status_line
+    );
+    not_tried(&mut app, "adi");
+    downloads_done(&mut app);
+    let text = screen(&mut app);
+    assert!(text.contains("! Installed 1 of 2."), "{text}");
+    assert!(run_row(&text, "AdiBags").contains("Not tried"), "{text}");
+    assert!(key_line(&mut app).contains("enter install the rest"));
+    assert_eq!(marked_names(&app), ["AdiBags"]);
+}
+
+#[test]
+fn a_stopped_run_asks_nothing_and_drops_the_packages_it_kept() {
+    let mut app = install_app();
+    search(
+        &mut app,
+        "bags",
+        vec![result("bagnon", "Bagnon"), result("adi", "AdiBags")],
+    );
+    mark(&mut app, "Bagnon");
+    mark(&mut app, "AdiBags");
+    start(&mut app);
+    held(&mut app, "bagnon", "Bagnon");
+    started(&mut app, "adi");
+    press(&mut app, KeyCode::Esc);
+    not_tried(&mut app, "adi");
+
+    let package = kept_package("bagnon", &["Bagnon"]);
+    let path = package.package_path().to_path_buf();
+    assert!(path.exists());
+    event(
+        &mut app,
+        AppTaskEvent::InstallRunEnded(InstallRunEnded {
+            held: HeldInstalls::new(vec![package]),
+            list: None,
+            crashed: None,
+        }),
+    );
+    // Bagnon was downloaded, but nothing is asked and nothing changed.
+    assert_eq!(app.active_question(), None);
+    assert!(!path.exists(), "the kept package is still there");
+    assert!(app.search_pane.batch.is_none());
+    let text = screen(&mut app);
+    assert!(text.contains("! Installed none of the 2 addons."), "{text}");
+    assert!(run_row(&text, "Bagnon").contains("Not tried"), "{text}");
+    assert!(run_row(&text, "AdiBags").contains("Not tried"), "{text}");
+    assert_eq!(marked_names(&app), ["Bagnon", "AdiBags"]);
+}
+
+#[test]
+fn the_packages_a_run_keeps_go_with_a_no_with_the_run_and_when_lemonup_quits() {
+    let mut app = install_app();
+    let keep = |app: &mut App, ids: &[&str]| -> Vec<PathBuf> {
+        let packages: Vec<HeldInstall> =
+            ids.iter().map(|id| kept_package(id, &["Folder"])).collect();
+        let paths = packages
+            .iter()
+            .map(|package| package.package_path().to_path_buf())
+            .collect();
+        app.apply(AppAction::InstallRun(InstallRunAction::Keep(
+            HeldInstalls::new(packages),
+        )));
+        paths
+    };
+
+    app.install_run = Some(InstallRunHandle::for_tests(PathBuf::from(ADDONS)));
+    let paths = keep(&mut app, &["a", "b"]);
+    assert_eq!(
+        app.install_run.as_ref().expect("run").held_ids(),
+        ["a", "b"]
+    );
+    assert!(paths.iter().all(|path| path.exists()));
+    // A no drops that addon's package only.
+    app.apply(AppAction::InstallRun(InstallRunAction::Drop(vec![
+        "a".to_string(),
+    ])));
+    assert!(!paths[0].exists());
+    assert!(paths[1].exists());
+    assert_eq!(app.install_run.as_ref().expect("run").held_ids(), ["b"]);
+    // The end of the run drops what is left.
+    app.apply(AppAction::InstallRun(InstallRunAction::End));
+    assert!(!paths[1].exists());
+    assert!(app.install_run.is_none());
+
+    // Packages that arrive when the run is gone are not kept.
+    let paths = keep(&mut app, &["c"]);
+    assert!(!paths[0].exists());
+
+    // Quitting with a question open drops them too.
+    app.install_run = Some(InstallRunHandle::for_tests(PathBuf::from(ADDONS)));
+    let paths = keep(&mut app, &["d"]);
+    assert!(paths[0].exists());
+    app.apply(AppAction::Quit);
+    assert!(!paths[0].exists());
+}
+
+#[test]
+fn no_to_replacing_a_copy_keeps_it_and_the_next_question_comes() {
+    let mut app = install_app();
+    let names: Vec<String> = ["Bagnon", "AdiBags", "Plater"]
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    start_run_of(&mut app, &names);
+    held(&mut app, "bagnon", "Bagnon");
+    installed(&mut app, "adibags", "AdiBags");
+    held(&mut app, "plater", "Plater");
+    downloads_done(&mut app);
+
+    // One question at a time, in the order selected.
+    assert_eq!(
+        app.active_question(),
+        Some(run_question("bagnon", "Bagnon", "Wago.io", &["Bagnon"]))
+    );
+    // A no keeps your copy, and its package goes.
+    assert!(
+        app.update(AppMessage::InstallRunKeep("bagnon".to_string()))
+            .contains(&AppAction::InstallRun(InstallRunAction::Drop(vec![
+                "bagnon".to_string()
+            ])))
+    );
+    assert!(answer(&mut app, 'n').is_empty());
+
+    assert_eq!(
+        app.active_question(),
+        Some(run_question("plater", "Plater", "Wago.io", &["Plater"]))
+    );
+    // A y typed before this question was drawn doesn't answer it.
+    assert!(press(&mut app, KeyCode::Char('y')).is_empty());
+    assert_eq!(
+        app.active_question(),
+        Some(run_question("plater", "Plater", "Wago.io", &["Plater"]))
+    );
+    assert!(answer(&mut app, 'n').is_empty());
+    pump(&mut app);
+
+    let text = screen(&mut app);
+    // Keeping your copy is no problem: the sheet agrees with the status bar.
+    assert!(text.contains("✓ Installed 1 of 3."), "{text}");
+    assert_eq!(app.status_line.kind, StatusKind::Done);
+    for name in ["Bagnon", "Plater"] {
+        assert!(run_row(&text, name).contains("Kept your copy"), "{text}");
+    }
+    assert!(app.search_pane.marks.is_empty());
+    assert!(key_line(&mut app).contains("enter install another"));
+}
+
+#[test]
+fn a_run_where_all_install_says_so_in_green_words() {
+    let mut app = install_app();
+    search(&mut app, "bags", vec![result("bagnon", "Bagnon")]);
+    mark(&mut app, "Bagnon");
+    // With the box empty, enter installs the marked addons too.
+    app.search_pane.focus = SearchFocus::Box;
+    app.search_pane.query = TextInput::default();
+    assert_eq!(target_ids(&start(&mut app)), ["bagnon"]);
+    started(&mut app, "bagnon");
+    installed(&mut app, "bagnon", "Bagnon");
+    downloads_done(&mut app);
+    let text = screen(&mut app);
+    assert!(text.contains("✓ Installed 1 addon."), "{text}");
+    assert!(text.contains("It's in your addon list now."), "{text}");
+    assert!(app.search_pane.marks.is_empty());
+}
+
+#[test]
+fn a_known_addons_folders_in_the_way_still_ask_and_name_them() {
+    let mut app = install_app();
+    search(&mut app, "known", vec![result("bagnon", "Bagnon")]);
+    mark(&mut app, "Known Raid Tools");
+    mark(&mut app, "Bagnon");
+    let known_id = app.search_pane.marks.items()[0].id().to_string();
+    start(&mut app);
+    finished(
+        &mut app,
+        &known_id,
+        InstallResult::Held(replace_question("KnownRaidTools", &["KnownRaidTools"])),
+    );
+    installed(&mut app, "bagnon", "Bagnon");
+    downloads_done(&mut app);
+
+    assert_eq!(
+        app.active_question(),
+        Some(run_question(
+            &known_id,
+            "KnownRaidTools",
+            "GitHub",
+            &["KnownRaidTools"]
+        ))
+    );
+    // The list stays under the question, and the row says it waits on you.
+    let text = render_rows(&mut app, 140, 40).join("\n");
+    assert!(text.contains("Needs your answer"), "{text}");
+    assert!(text.contains("Bagnon"), "{text}");
+    app.note_question_shown(Instant::now());
+
+    // Yes installs it from its kept package.
+    let yes = app.messages_for_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+    assert_eq!(yes, vec![AppMessage::InstallRunReplace(known_id.clone())]);
+    assert!(
+        app.update(AppMessage::InstallRunReplace(known_id.clone()))
+            .contains(&AppAction::InstallRun(InstallRunAction::InstallHeld {
+                id: known_id.clone()
+            }))
+    );
+    // An answer about an addon that isn't asked about does nothing.
+    assert!(
+        app.update(AppMessage::InstallRunReplace("bagnon".to_string()))
+            .is_empty()
+    );
+    assert!(
+        app.update(AppMessage::InstallRunKeep("bagnon".to_string()))
+            .is_empty()
+    );
+    // Enter never answers it.
+    assert!(press(&mut app, KeyCode::Enter).is_empty());
+    assert!(app.active_question().is_some());
+
+    // No keeps your copy.
+    press(&mut app, KeyCode::Char('n'));
+    pump(&mut app);
+    let text = screen(&mut app);
+    assert!(
+        run_row(&text, "Known Raid Tools").contains("Kept your copy"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_yes_that_finds_other_folders_in_the_way_asks_again_and_names_them() {
+    let mut app = install_app();
+    search(&mut app, "bags", vec![result("bagnon", "Bagnon")]);
+    mark(&mut app, "Bagnon");
+    start(&mut app);
+    held(&mut app, "bagnon", "Bagnon");
+    ended(&mut app, None);
+    assert_eq!(answer(&mut app, 'y').len(), 1);
+
+    // Another folder of the package is there now: nothing was replaced, and
+    // the package is kept for the new question.
+    let folders = ["Bagnon", "Bagnon_Config"];
+    let package = kept_package("bagnon", &folders);
+    let path = package.package_path().to_path_buf();
+    event(
+        &mut app,
+        AppTaskEvent::HeldInstallFinished {
+            id: "bagnon".to_string(),
+            result: HeldInstallResult::AsksAgain(
+                replace_question("Bagnon", &folders),
+                HeldInstalls::new(vec![package]),
+            ),
+            list: None,
+        },
+    );
+    assert_eq!(
+        app.active_question(),
+        Some(run_question("bagnon", "Bagnon", "Wago.io", &folders))
+    );
+    assert_eq!(
+        app.install_run.as_ref().expect("run").held_ids(),
+        ["bagnon"]
+    );
+    assert!(path.exists());
+    // The yes to the first question doesn't answer this one.
+    assert!(press(&mut app, KeyCode::Char('y')).is_empty());
+    assert_eq!(
+        answer(&mut app, 'y'),
+        [InstallRunAction::InstallHeld {
+            id: "bagnon".to_string()
+        }]
+    );
+}
+
+#[test]
+fn a_yes_that_takes_a_folder_another_question_offered_fails_that_addon_without_asking() {
+    let mut app = install_app();
+    let names = vec![
+        "Bagnon".to_string(),
+        "AdiBags".to_string(),
+        "Combuctor".to_string(),
+    ];
+    start_run_of(&mut app, &names);
+    // Two of them would replace the same copy, and one something else.
+    for (id, name, folders) in [
+        ("bagnon", "Bagnon", ["Shared"]),
+        ("adibags", "AdiBags", ["shared"]),
+        ("combuctor", "Combuctor", ["Combuctor"]),
+    ] {
+        finished(
+            &mut app,
+            id,
+            InstallResult::Held(replace_question(name, &folders)),
+        );
+    }
+    let kept: Vec<HeldInstall> = ["bagnon", "adibags", "combuctor"]
+        .iter()
+        .map(|id| kept_package(id, &["Folder"]))
+        .collect();
+    let adibags_package = kept[1].package_path().to_path_buf();
+    event(
+        &mut app,
+        AppTaskEvent::InstallRunEnded(InstallRunEnded {
+            held: HeldInstalls::new(kept),
+            list: None,
+            crashed: None,
+        }),
+    );
+    assert_eq!(answer(&mut app, 'y').len(), 1);
+    event(
+        &mut app,
+        AppTaskEvent::HeldInstallFinished {
+            id: "bagnon".to_string(),
+            result: HeldInstallResult::Installed(InstalledPackage {
+                name: "Bagnon".to_string(),
+                parent_folder: "Bagnon".to_string(),
+                folders: vec!["Bagnon".to_string(), "Shared".to_string()],
+                warning: None,
+            }),
+            list: Some(Ok(scan())),
+        },
+    );
+
+    // The folder is Bagnon's now, so the question about it is never asked:
+    // the next question is about the addon whose copy is still there.
+    assert_eq!(
+        app.active_question(),
+        Some(run_question(
+            "combuctor",
+            "Combuctor",
+            "Wago.io",
+            &["Combuctor"]
+        ))
+    );
+    assert!(
+        !app.install_run
+            .as_ref()
+            .expect("run")
+            .held_ids()
+            .contains(&"adibags")
+    );
+    assert!(!adibags_package.exists());
+    answer(&mut app, 'n');
+    let text = screen(&mut app);
+    assert!(
+        run_row(&text, "AdiBags").contains("shared belongs to Bagnon, which LemonUp already keeps"),
+        "{text}"
+    );
+    assert!(marked_names(&app).contains(&"AdiBags".to_string()));
+}
+
+#[test]
+fn a_held_install_that_fails_says_why_and_the_next_question_comes() {
+    let mut app = install_app();
+    let names = vec!["Bagnon".to_string(), "AdiBags".to_string()];
+    start_run_of(&mut app, &names);
+    held(&mut app, "bagnon", "Bagnon");
+    held(&mut app, "adibags", "AdiBags");
+    ended(&mut app, None);
+    answer(&mut app, 'y');
+    let clash = FolderClash {
+        linked: vec![("Bagnon".to_string(), "Bagnon Linked".to_string())],
+        ..FolderClash::default()
+    };
+    event(
+        &mut app,
+        AppTaskEvent::HeldInstallFinished {
+            id: "bagnon".to_string(),
+            result: HeldInstallResult::Failed(SourceError::folders(
+                SourceErrorKind::FoldersOfLinkedAddon,
+                "linked",
+                clash,
+            )),
+            list: None,
+        },
+    );
+    let text = run_lines(&app, 138).join("\n");
+    assert!(run_row(&text, "Bagnon").contains("Bagnon Linked"), "{text}");
+    assert_eq!(
+        app.active_question(),
+        Some(run_question("adibags", "AdiBags", "Wago.io", &["AdiBags"]))
+    );
+}
+
+#[test]
+fn a_list_that_was_not_read_again_stops_the_run_before_its_questions() {
+    let mut app = install_app();
+    search(
+        &mut app,
+        "bags",
+        vec![result("bagnon", "Bagnon"), result("adi", "AdiBags")],
+    );
+    mark(&mut app, "Bagnon");
+    mark(&mut app, "AdiBags");
+    start(&mut app);
+    installed(&mut app, "bagnon", "Bagnon");
+    held(&mut app, "adi", "AdiBags");
+    // AdiBags's question would be about a list LemonUp can't read: the run
+    // stops here.
+    ended(&mut app, Some(Err("database is locked".to_string())));
+    assert_eq!(app.active_question(), None);
+    assert!(app.search_pane.batch.is_none());
+    let text = screen(&mut app);
+    assert!(text.contains("! Installed 1 of 2."), "{text}");
+    assert!(run_row(&text, "AdiBags").contains("Not tried"), "{text}");
+    assert!(run_row(&text, "Bagnon").contains('✓'), "{text}");
+    // The list wasn't read again, so the screen doesn't say it shows Bagnon.
+    assert!(!text.contains("in your addon list now"), "{text}");
+    assert!(text.contains("Reload the game interface"), "{text}");
+    assert_eq!(marked_names(&app), ["AdiBags"]);
+}
+
+#[test]
+fn a_list_that_was_not_read_after_a_yes_stops_the_questions() {
+    let mut app = install_app();
+    let names = vec!["Bagnon".to_string(), "AdiBags".to_string()];
+    start_run_of(&mut app, &names);
+    held(&mut app, "bagnon", "Bagnon");
+    held(&mut app, "adibags", "AdiBags");
+    ended(&mut app, None);
+    answer(&mut app, 'y');
+    event(
+        &mut app,
+        AppTaskEvent::HeldInstallFinished {
+            id: "bagnon".to_string(),
+            result: HeldInstallResult::Installed(package("Bagnon")),
+            list: Some(Err("database is locked".to_string())),
+        },
+    );
+    assert_eq!(app.active_question(), None);
+    let text = screen(&mut app);
+    assert!(text.contains("! Installed 1 of 2."), "{text}");
+    assert!(run_row(&text, "AdiBags").contains("Not tried"), "{text}");
+    assert!(text.contains("Reload the game interface"), "{text}");
+    assert_eq!(marked_names(&app), ["AdiBags"]);
+}
+
+#[test]
+fn a_list_that_was_not_read_after_a_yes_says_so_on_the_addon_that_yes_installed() {
+    let mut app = install_app();
+    let names = vec![
+        "Bagnon".to_string(),
+        "AdiBags".to_string(),
+        "Plater".to_string(),
+    ];
+    start_run_of(&mut app, &names);
+    for (id, name, folders) in [
+        ("bagnon", "Bagnon", vec!["Bagnon"]),
+        ("adibags", "AdiBags", vec!["Shared"]),
+    ] {
+        finished(
+            &mut app,
+            id,
+            InstallResult::Held(replace_question(name, &folders)),
+        );
+    }
+    installed(&mut app, "plater", "Plater");
+    ended(&mut app, None);
+    answer(&mut app, 'y');
+    // Bagnon installs and takes the folder AdiBags asked about, so AdiBags
+    // fails last. The list is about Bagnon's install all the same.
+    event(
+        &mut app,
+        AppTaskEvent::HeldInstallFinished {
+            id: "bagnon".to_string(),
+            result: HeldInstallResult::Installed(InstalledPackage {
+                name: "Bagnon".to_string(),
+                parent_folder: "Bagnon".to_string(),
+                folders: vec!["Bagnon".to_string(), "Shared".to_string()],
+                warning: None,
+            }),
+            list: Some(Err("database is locked".to_string())),
+        },
+    );
+    assert!(app.search_pane.batch.is_none());
+    let text = render_rows(&mut app, 200, 40).join("\n");
+    assert!(
+        run_row(&text, "Bagnon").contains("couldn't read your addon list again"),
+        "{text}"
+    );
+    assert!(
+        !run_row(&text, "Plater").contains("couldn't read"),
+        "{text}"
+    );
+}
+
+#[test]
+fn what_a_source_says_about_an_install_stays_on_its_row_through_the_curseforge_answer() {
+    let mut app = install_app();
+    let _game = use_markable_curseforge(&mut app, &[("Bagnon", &["Bagnon"])]);
+    let names = vec!["Bagnon".to_string()];
+    start_run_of(&mut app, &names);
+    finished(
+        &mut app,
+        "bagnon",
+        InstallResult::Installed(InstalledPackage {
+            warning: Some("Check that it loads.".to_string()),
+            ..package("Bagnon")
+        }),
+    );
+    downloads_done(&mut app);
+    assert!(app.curseforge_mark.is_some());
+    // Yes marks it in CurseForge: that part of the row goes, the rest stays.
+    answer(&mut app, 'y');
+    pump(&mut app);
+    assert!(app.search_pane.batch.is_none());
+    let text = render_rows(&mut app, 140, 40).join("\n");
+    assert!(
+        run_row(&text, "Bagnon").contains("Check that it loads."),
+        "{text}"
+    );
+    assert!(!run_row(&text, "Bagnon").contains("CurseForge"), "{text}");
+}
+
+#[test]
+fn esc_while_a_yes_installs_lets_it_finish_and_asks_nothing_more() {
+    let mut app = install_app();
+    let names = vec!["Bagnon".to_string(), "AdiBags".to_string()];
+    start_run_of(&mut app, &names);
+    held(&mut app, "bagnon", "Bagnon");
+    held(&mut app, "adibags", "AdiBags");
+    ended(&mut app, None);
+    answer(&mut app, 'y');
+    // Bagnon's folders are changing: esc stops what comes after it.
+    press(&mut app, KeyCode::Esc);
+    assert!(
+        app.status_line.text.contains("Stopping"),
+        "{:?}",
+        app.status_line
+    );
+    assert!(screen(&mut app).contains("Stopping."));
+    held_installed(&mut app, "bagnon", "Bagnon");
+    assert_eq!(app.active_question(), None);
+    assert!(app.search_pane.batch.is_none());
+    let text = screen(&mut app);
+    assert!(text.contains("! Installed 1 of 2."), "{text}");
+    assert!(run_row(&text, "Bagnon").contains('✓'), "{text}");
+    assert!(run_row(&text, "AdiBags").contains("Not tried"), "{text}");
+    assert_eq!(marked_names(&app), ["AdiBags"]);
+}
+
+#[test]
+fn a_run_whose_task_stopped_unexpectedly_ends_and_leaves_the_rest_untried() {
+    let mut app = install_app();
+    let names = vec![
+        "Bagnon".to_string(),
+        "AdiBags".to_string(),
+        "Plater".to_string(),
+    ];
+    start_run_of(&mut app, &names);
+    installed(&mut app, "bagnon", "Bagnon");
+    held(&mut app, "adibags", "AdiBags");
+    started(&mut app, "plater");
+    event(
+        &mut app,
+        AppTaskEvent::InstallRunEnded(InstallRunEnded {
+            held: HeldInstalls::default(),
+            list: Some(Ok(scan())),
+            crashed: Some("task panicked".to_string()),
+        }),
+    );
+    // Its kept packages went with it: nothing is asked.
+    assert_eq!(app.active_question(), None);
+    assert!(app.search_pane.batch.is_none());
+    assert!(!app.install_running());
+    let text = screen(&mut app);
+    assert!(text.contains("! Installed 1 of 3."), "{text}");
+    for name in ["AdiBags", "Plater"] {
+        assert!(run_row(&text, name).contains("Not tried"), "{text}");
+    }
+}
+
+#[test]
+fn the_curseforge_note_of_an_addon_in_a_run_shows_in_the_summary() {
+    let mut app = install_app();
+    let _game = use_curseforge(&mut app, &["Bagnon"]);
+    search(&mut app, "bags", vec![result("bagnon", "Bagnon")]);
+    mark(&mut app, "Bagnon");
+    start(&mut app);
+    installed(&mut app, "bagnon", "Bagnon");
+    downloads_done(&mut app);
+    assert!(app.search_pane.batch.is_none());
+    let text = screen(&mut app);
+    assert!(
+        run_row(&text, "Bagnon").contains("CurseForge also manages it."),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_source_asking_to_slow_down_stops_only_its_own_addons() {
+    let mut app = install_app();
+    search(&mut app, "known", vec![result("bagnon", "Bagnon")]);
+    mark(&mut app, "Known Raid Tools");
+    mark(&mut app, "Bagnon");
+    let known_id = app.search_pane.marks.items()[0].id().to_string();
+    start(&mut app);
+    failed(&mut app, &known_id, SourceErrorKind::SlowDown);
+    // GitHub's rate limit doesn't keep Bagnon from Wago.io.
+    installed(&mut app, "bagnon", "Bagnon");
+    downloads_done(&mut app);
+    let text = screen(&mut app);
+    assert!(text.contains("! Installed 1 of 2."), "{text}");
+
+    // Wago.io refusing the key leaves the other Wago.io addons untried.
+    let mut app = install_app();
+    search(
+        &mut app,
+        "bags",
+        vec![result("bagnon", "Bagnon"), result("adi", "AdiBags")],
+    );
+    mark(&mut app, "Bagnon");
+    mark(&mut app, "AdiBags");
+    start(&mut app);
+    failed(&mut app, "bagnon", SourceErrorKind::KeyRejected);
+    not_tried(&mut app, "adi");
+    ended(&mut app, None);
+    let text = screen(&mut app);
+    assert!(run_row(&text, "AdiBags").contains("Not tried"), "{text}");
+    // The key box doesn't open in the middle of the summary.
+    assert!(app.search_pane.key_box.is_none());
+}
+
+#[test]
+fn addons_that_failed_the_same_way_share_a_line() {
+    let mut app = install_app();
+    let names: Vec<String> = ["Aa", "Bb", "Cc"].iter().map(ToString::to_string).collect();
+    start_run_of(&mut app, &names);
+    for name in &names {
+        failed(&mut app, &name.to_lowercase(), SourceErrorKind::NotFound);
+    }
+    ended(&mut app, None);
+    let text = screen(&mut app);
+    for name in ["Aa", "Bb", "Cc"] {
+        assert!(run_row(&text, name).contains("✗ "), "{text}");
+        assert!(run_row(&text, name).contains("Didn't install"), "{text}");
+    }
+    // The advice they share is said once, under the list.
+    assert_eq!(
+        text.matches("Wago.io doesn't have that addon.").count(),
+        1,
+        "{text}"
+    );
+}
+
+#[test]
+fn saying_no_to_every_replace_only_keeps_your_copies() {
+    let mut app = install_app();
+    search(&mut app, "bags", vec![result("bagnon", "Bagnon")]);
+    mark(&mut app, "Bagnon");
+    start(&mut app);
+    held(&mut app, "bagnon", "Bagnon");
+    ended(&mut app, None);
+    answer(&mut app, 'n');
+    pump(&mut app);
+    let text = screen(&mut app);
+    assert!(text.contains("Kept your copy."), "{text}");
+    assert!(!text.contains("! "), "{text}");
+    // Nothing went wrong, so the status bar doesn't call it a problem or a win.
+    assert_eq!(app.status_line.kind, StatusKind::Note);
+    assert!(
+        app.status_line.text.contains("Kept your copy"),
+        "{:?}",
+        app.status_line
+    );
+}
+
+#[test]
+fn the_count_is_of_the_addons_that_are_done_plus_one() {
+    let mut app = install_app();
+    search(
+        &mut app,
+        "known",
+        vec![result("bagnon", "Bagnon"), result("adi", "AdiBags")],
+    );
+    mark(&mut app, "Bagnon");
+    mark(&mut app, "AdiBags");
+    mark(&mut app, "Known Raid Tools");
+    let known_id = app.search_pane.marks.items()[2].id().to_string();
+    start(&mut app);
+    for id in ["bagnon", "adi", known_id.as_str()] {
+        started(&mut app, id);
+    }
+    assert!(screen(&mut app).contains("Installing 1 of 3"));
+    // The one that ends first counts, whichever it is.
+    installed(&mut app, &known_id, "KnownRaidTools");
+    assert!(screen(&mut app).contains("Installing 2 of 3"));
+    // An addon left untried is done too, and a held one is not.
+    not_tried(&mut app, "adi");
+    assert!(screen(&mut app).contains("Installing 3 of 3"));
+    held(&mut app, "bagnon", "Bagnon");
+    let batch = app.search_pane.batch.as_ref().expect("run");
+    assert_eq!((batch.shown_position(), batch.total()), (3, 3));
+}
+
+#[test]
+fn a_rate_limit_in_a_run_says_when_it_ends() {
+    let mut app = install_app();
+    search(&mut app, "known", vec![]);
+    mark(&mut app, "Known Raid Tools");
+    let known_id = app.search_pane.marks.items()[0].id().to_string();
+    start(&mut app);
+    let until = time::OffsetDateTime::now_utc() + time::Duration::minutes(20);
+    finished(
+        &mut app,
+        &known_id,
+        InstallResult::Failed(SourceError::slow_down("test", Some(until))),
+    );
+    ended(&mut app, None);
+    let text = screen(&mut app);
+    assert!(text.contains("GitHub is rate limited"), "{text}");
+}
+
+#[test]
+fn a_long_run_keeps_the_first_addon_still_installing_in_view() {
+    let mut app = install_app();
+    let names: Vec<String> = (1..=30).map(|n| format!("Addon {n:02}")).collect();
+    start_run_of(&mut app, &names);
+    for name in &names[..19] {
+        installed(&mut app, &name.to_lowercase(), name);
+    }
+    // Several are out at once: the list shows from the first of them.
+    for name in &names[19..25] {
+        started(&mut app, &name.to_lowercase());
+    }
+    let text = screen(&mut app);
+    assert!(text.contains("Installing 20 of 30"), "{text}");
+    for name in ["Addon 20", "Addon 21"] {
+        assert!(run_row(&text, name).contains("Installing"), "{text}");
+    }
+    assert!(!text.contains("Addon 01"), "{text}");
+}
+
+/// The addon failed on a folder of a linked addon named after `folder`, so
+/// each failure has its own advice.
+fn failed_on_folder(app: &mut App, id: &str, folder: &str) {
+    let clash = FolderClash {
+        linked: vec![(folder.to_string(), format!("{folder} Linked"))],
+        ..FolderClash::default()
+    };
+    finished(
+        app,
+        id,
+        InstallResult::Failed(SourceError::folders(
+            SourceErrorKind::FoldersOfLinkedAddon,
+            "linked",
+            clash,
+        )),
+    );
+}
+
+/// A game whose CurseForge record manages each `(name, folders)`, which
+/// LemonUp can mark there. Keep the returned dir alive.
+fn use_markable_curseforge(app: &mut App, managed: &[(&str, &[&str])]) -> tempfile::TempDir {
+    let (temp, addons, record) = super::curseforge_mark::named_game(managed, None);
+    app.effective_addon_dir = Some(addons);
+    app.curseforge_files = vec![record];
+    app.curseforge_can_mark = true;
+    app.curseforge_running = || false;
+    temp
+}
+
+#[test]
+fn the_curseforge_question_comes_once_at_the_end_and_names_every_addon_it_manages() {
+    let mut app = install_app();
+    let _game = use_markable_curseforge(
+        &mut app,
+        &[("Bagnon", &["Bagnon"]), ("Plater", &["Plater"])],
+    );
+    let names: Vec<String> = ["Bagnon", "AdiBags", "Plater"]
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    start_run_of(&mut app, &names);
+    // Nothing is asked while the others still install.
+    installed(&mut app, "bagnon", "Bagnon");
+    assert_eq!(app.active_question(), None);
+    let text = run_lines(&app, 138).join("\n");
+    assert!(
+        run_row(&text, "Bagnon").contains("CurseForge also manages it."),
+        "{text}"
+    );
+    installed(&mut app, "adibags", "AdiBags");
+    installed(&mut app, "plater", "Plater");
+    assert_eq!(app.active_question(), None);
+
+    // One question for all of them, once the run is done.
+    downloads_done(&mut app);
+    assert_eq!(
+        app.active_question(),
+        Some(Question::MarkIgnored {
+            names: vec!["Bagnon".to_string(), "Plater".to_string()],
+        })
+    );
+    // The run waits for the answer, and the hint under the box still says
+    // it is on.
+    assert!(
+        app.search_pane.batch.is_some(),
+        "the run ended with the question open"
+    );
+    let text = run_lines(&app, 78).join("\n");
+    assert!(text.starts_with("Installing 3 of 3"), "{text}");
+    let text = render_rows(&mut app, 140, 40).join("\n");
+    assert!(text.contains("Installing. You can type"), "{text}");
+
+    // Skipping it leaves the note on their rows, and isn't asked again.
+    answer(&mut app, 'n');
+    pump(&mut app);
+    assert_eq!(app.active_question(), None);
+    assert!(app.search_pane.batch.is_none());
+    let text = render_rows(&mut app, 140, 40).join("\n");
+    assert!(text.contains("Installed 3 addons."), "{text}");
+    for name in ["Bagnon", "Plater"] {
+        assert!(
+            run_row(&text, name).contains("CurseForge also manages it."),
+            "{text}"
+        );
+    }
+    assert!(!run_row(&text, "AdiBags").contains("CurseForge"), "{text}");
+}
+
+#[test]
+fn the_answer_to_the_curseforge_question_stays_on_the_rows_it_asked_about() {
+    let mut app = install_app();
+    let _game = use_markable_curseforge(&mut app, &[("Bagnon", &["Bagnon"])]);
+    let names = vec!["Bagnon".to_string(), "AdiBags".to_string()];
+    start_run_of(&mut app, &names);
+    installed(&mut app, "bagnon", "Bagnon");
+    installed(&mut app, "adibags", "AdiBags");
+    downloads_done(&mut app);
+    assert!(app.curseforge_mark.is_some());
+    // CurseForge was opened meanwhile, so a yes changes nothing: the row
+    // says so after the run.
+    app.curseforge_running = || true;
+    answer(&mut app, 'y');
+    pump(&mut app);
+    assert!(app.search_pane.batch.is_none());
+    let text = render_rows(&mut app, 140, 40).join("\n");
+    assert!(
+        run_row(&text, "Bagnon").contains("CurseForge is running. Nothing changed."),
+        "{text}"
+    );
+    assert!(!run_row(&text, "AdiBags").contains("CurseForge"), "{text}");
+}
+
+#[test]
+fn a_run_that_cant_ask_about_curseforge_says_what_to_do_on_the_rows() {
+    let mut app = install_app();
+    let _game = use_markable_curseforge(&mut app, &[("Bagnon", &["Bagnon"])]);
+    app.curseforge_running = || true;
+    let names = vec!["Bagnon".to_string()];
+    start_run_of(&mut app, &names);
+    installed(&mut app, "bagnon", "Bagnon");
+    downloads_done(&mut app);
+    assert_eq!(app.active_question(), None);
+    assert!(app.search_pane.batch.is_none());
+    let text = render_rows(&mut app, 140, 40).join("\n");
+    assert!(
+        run_row(&text, "Bagnon").contains("Mark it Ignored there. Quit CurseForge to have"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_long_run_keeps_the_addon_installing_now_in_view_after_long_failures() {
+    let mut app = install_app();
+    let names: Vec<String> = (1..=30).map(|n| format!("Addon {n:02}")).collect();
+    start_run_of(&mut app, &names);
+    for n in 1..=12 {
+        failed_on_folder(&mut app, &format!("addon {n:02}"), &format!("Folder{n:02}"));
+    }
+    for name in &names[12..18] {
+        started(&mut app, &name.to_lowercase());
+    }
+    let text = screen(&mut app);
+    assert!(text.contains("Installing 13 of 30"), "{text}");
+    assert!(run_row(&text, "Addon 13").contains("Installing"), "{text}");
+    // The list starts at a row, not inside an earlier row's advice.
+    let first = text
+        .lines()
+        .skip_while(|line| !line.contains("Installing 13 of 30"))
+        .skip(2)
+        .find(|line| !line.trim().is_empty())
+        .expect("a row");
+    assert!(first.contains("Addon "), "{text}");
+}
+
+#[test]
+fn long_names_keep_the_words_and_advice_in_their_column() {
+    let long = "A Very Long Addon Name That Goes On And On Forever".to_string();
+    for simple in [false, true] {
+        let mut app = install_app();
+        if simple {
+            app.ui_theme.symbols = crate::theme::Symbols::SIMPLE;
+        }
+        let names = vec![long.clone(), "Bagnon".to_string(), "AdiBags".to_string()];
+        start_run_of(&mut app, &names);
+        failed_on_folder(&mut app, &long.to_lowercase(), "Folder01");
+        held(&mut app, "bagnon", "Bagnon");
+        for width in [78, 138] {
+            let rows = run_lines(&app, width);
+            let text = rows.join("\n");
+            let failed = rows
+                .iter()
+                .position(|line| line.contains("A Very Long"))
+                .unwrap_or_else(|| panic!("no long row:\n{text}"));
+            // The advice wraps under itself, never back to the left edge.
+            let row = &rows[failed];
+            let word_at = row[..row.find("Folder01").expect("advice")].chars().count();
+            let next = &rows[failed + 1];
+            assert_eq!(
+                next.len() - next.trim_start().len(),
+                word_at,
+                "{width}:\n{text}"
+            );
+            // The words of a row stay on it.
+            assert!(
+                run_row(&text, "Bagnon").ends_with("Needs your answer"),
+                "{width}:\n{text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_stopping_run_with_a_long_name_still_fits_at_80x24() {
+    let mut app = install_app();
+    let long = "A Very Long Addon Name That Goes On And On Forever".to_string();
+    let mut names = vec![long.clone()];
+    names.extend((1..=12).map(|n| format!("Addon {n:02}")));
+    start_run_of(&mut app, &names);
+    for name in &names[..6] {
+        started(&mut app, &name.to_lowercase());
+    }
+    press(&mut app, KeyCode::Esc);
+    let text = screen(&mut app);
+    assert!(text.contains("Stopping."), "{text}");
+    assert!(!text.contains(" more"), "{text}");
+    assert!(run_row(&text, "Addon 06").contains("Wago.io"), "{text}");
+}
+
+#[test]
+fn a_long_name_is_not_cut_when_every_word_fits() {
+    let mut app = install_app();
+    let names = vec![
+        "OmniCD - Party Cooldown Tracker".to_string(),
+        "Bagnon".to_string(),
+    ];
+    start_run_of(&mut app, &names);
+    installed(&mut app, "omnicd - party cooldown tracker", &names[0]);
+    let text = run_lines(&app, 78).join("\n");
+    assert!(
+        run_row(&text, "OmniCD - Party Cooldown Tracker").contains("Installed"),
+        "{text}"
+    );
+}
+
+#[test]
+fn the_box_takes_no_text_for_the_whole_run() {
+    let mut app = install_app();
+    let names = vec!["Bagnon".to_string(), "AdiBags".to_string()];
+    start_run_of(&mut app, &names);
+    app.search_pane.focus = SearchFocus::Box;
+    assert_eq!(app.focused_text_box(), None);
+    installed(&mut app, "bagnon", "Bagnon");
+    assert_eq!(app.focused_text_box(), None);
+    // Nor while a question of the run is open, when nothing is installing.
+    held(&mut app, "adibags", "AdiBags");
+    downloads_done(&mut app);
+    assert!(app.active_question().is_some());
+    assert_eq!(app.focused_text_box(), None);
+}
+
+#[test]
+fn a_long_name_keeps_its_column_as_its_row_changes() {
+    let long = "A Very Long Addon Name That Goes On And On Forever".to_string();
+    for simple in [false, true] {
+        let mut app = install_app();
+        if simple {
+            app.ui_theme.symbols = crate::theme::Symbols::SIMPLE;
+        }
+        let names = vec![long.clone(), "Bagnon".to_string()];
+        start_run_of(&mut app, &names);
+        started(&mut app, &long.to_lowercase());
+        let column = |app: &App| {
+            let text = run_lines(app, 78).join("\n");
+            let row = run_row(&text, "Bagnon");
+            let at = row[..row.find("Wago.io").expect("source")].chars().count();
+            (at, text)
+        };
+        let (installing, text) = column(&app);
+        assert!(
+            text.contains("A Very Long Addon Name That Goes On"),
+            "{text}"
+        );
+        held(&mut app, &long.to_lowercase(), &long);
+        let (waiting, text) = column(&app);
+        assert!(text.contains("Needs your answer"), "{text}");
+        installed(&mut app, "bagnon", "Bagnon");
+        ended(&mut app, None);
+        let (asking, _) = column(&app);
+        answer(&mut app, 'y');
+        held_installed(&mut app, &long.to_lowercase(), &long);
+        assert!(app.search_pane.batch.is_none());
+        assert_eq!((installing, waiting), (asking, asking), "{text}");
+    }
+}
+
+#[test]
+fn a_long_run_keeps_the_addon_asked_about_in_view() {
+    let mut app = install_app();
+    let names: Vec<String> = (1..=30).map(|n| format!("Addon {n:02}")).collect();
+    start_run_of(&mut app, &names);
+    for (index, name) in names.iter().enumerate() {
+        if index == 18 {
+            held(&mut app, &name.to_lowercase(), name);
+        } else {
+            installed(&mut app, &name.to_lowercase(), name);
+        }
+    }
+    downloads_done(&mut app);
+    let text = run_lines_in(&app, 78, 12).join("\n");
+    assert!(
+        run_row(&text, "Addon 19").contains("Needs your answer"),
+        "{text}"
+    );
+    assert!(!text.contains("Addon 01"), "{text}");
+}
+
+#[test]
+fn only_the_addon_the_open_question_is_about_has_its_name_in_bold() {
+    let mut app = install_app();
+    let names = vec!["Bagnon".to_string(), "AdiBags".to_string()];
+    start_run_of(&mut app, &names);
+    held(&mut app, "bagnon", "Bagnon");
+    held(&mut app, "adibags", "AdiBags");
+    let bold = |app: &App, name: &str| {
+        app.batch_run_lines(78, 40)
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .find(|span| span.content.starts_with(name))
+            .unwrap_or_else(|| panic!("{name}'s name"))
+            .style
+            .add_modifier
+            .contains(ratatui::style::Modifier::BOLD)
+    };
+    // Both wait for an answer, and neither is asked yet.
+    assert!(!bold(&app, "Bagnon"));
+    assert!(!bold(&app, "AdiBags"));
+    ended(&mut app, None);
+    assert!(bold(&app, "Bagnon"));
+    assert!(!bold(&app, "AdiBags"));
+}
+
 #[test]
 fn the_box_looks_quiet_for_the_whole_run_and_wakes_after_it() {
     use ratatui::{buffer::Buffer, layout::Rect};
     let mut app = install_app();
     let names = vec!["Bagnon".to_string(), "AdiBags".to_string()];
     start_run_of(&mut app, &names);
-    pump(&mut app);
-    wago_installed(&mut app, "bagnon", "Bagnon");
+    installed(&mut app, "bagnon", "Bagnon");
     app.search_pane.focus = SearchFocus::Box;
     let roles = app.ui_theme.roles;
     let draw = |app: &App| {
@@ -1952,16 +2427,62 @@ fn the_box_looks_quiet_for_the_whole_run_and_wakes_after_it() {
         app.render_search_input(area, &mut buffer);
         (buffer[(0, 0)].fg, buffer[(1, 1)].fg)
     };
-    // Between two installs: no lemon border, the text dimmed.
-    assert!(!app.install_running());
+    // While the run is on: no lemon border, the text dimmed.
     let (border, text) = draw(&app);
     assert_eq!(border, roles.border);
     assert_eq!(Some(text), roles.muted.fg);
 
-    pump(&mut app);
-    wago_installed(&mut app, "adibags", "AdiBags");
-    pump(&mut app);
+    installed(&mut app, "adibags", "AdiBags");
+    downloads_done(&mut app);
     assert!(app.search_pane.batch.is_none());
     let (border, _) = draw(&app);
     assert_eq!(border, roles.lemon);
+}
+
+/// What a left click on every cell above the key line would do, at `width` by `height`.
+fn clicks_anywhere(app: &mut App, width: u16, height: u16) -> Vec<(u16, u16, Vec<AppMessage>)> {
+    let _ = render_rows(app, width, height);
+    let mut clicks = Vec::new();
+    // The last row is the key line, where a click runs the key.
+    for row in 0..height - 1 {
+        for column in 0..width {
+            let messages = app.messages_for_mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column,
+                row,
+                modifiers: KeyModifiers::NONE,
+            });
+            if !messages.is_empty() {
+                clicks.push((column, row, messages));
+            }
+        }
+    }
+    clicks
+}
+
+#[test]
+fn a_click_does_nothing_while_a_run_downloads_stops_or_asks() {
+    for (width, height) in [(80, 24), (140, 40)] {
+        let mut app = install_app();
+        let names = ["Bagnon", "AdiBags", "Details"].map(str::to_string);
+        start_run_of(&mut app, &names);
+        started(&mut app, "bagnon");
+        started(&mut app, "adibags");
+        assert_eq!(clicks_anywhere(&mut app, width, height), vec![]);
+
+        // While it stops.
+        let mut stopping = install_app();
+        start_run_of(&mut stopping, &names);
+        started(&mut stopping, "bagnon");
+        press(&mut stopping, KeyCode::Esc);
+        assert_eq!(clicks_anywhere(&mut stopping, width, height), vec![]);
+
+        // With the run's question open, which only the keyboard answers.
+        held(&mut app, "bagnon", "Bagnon");
+        installed(&mut app, "adibags", "AdiBags");
+        installed(&mut app, "details", "Details");
+        downloads_done(&mut app);
+        assert!(app.active_question().is_some());
+        assert_eq!(clicks_anywhere(&mut app, width, height), vec![]);
+    }
 }

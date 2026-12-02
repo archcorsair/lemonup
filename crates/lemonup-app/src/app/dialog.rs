@@ -51,13 +51,12 @@ pub(super) enum Question {
         when: String,
         ago: String,
     },
-    /// `direct` is a GitHub, WoWInterface or TukUI install, `source` its
-    /// label; otherwise Wago.io. `folders` are exactly what a yes replaces.
-    /// `curseforge`: CurseForge also manages one of `folders`.
+    /// `source` is where the install comes from. `folders` are exactly what
+    /// a yes replaces. `curseforge`: CurseForge also manages one of `folders`.
     ReplaceAddon {
         name: String,
         source: &'static str,
-        direct: bool,
+        asker: ReplaceAsker,
         folders: Vec<String>,
         curseforge: bool,
     },
@@ -110,6 +109,17 @@ pub(super) enum Question {
         addons: Vec<HeldEntry>,
         offset: u16,
     },
+}
+
+/// The install a replace question is about, which gets its answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum ReplaceAsker {
+    /// A Wago.io install.
+    Wago,
+    /// A GitHub, WoWInterface or TukUI install.
+    Direct,
+    /// The addon with this id of a run of the selected addons.
+    Run(String),
 }
 
 impl Question {
@@ -193,11 +203,24 @@ impl Question {
                 AppMessage::BackupConfirmDelete,
                 AppMessage::BackupCancelRestore,
             ),
-            Self::ReplaceAddon { direct: true, .. } => (
+            Self::ReplaceAddon {
+                asker: ReplaceAsker::Direct,
+                ..
+            } => (
                 AppMessage::SearchConfirmReplace,
                 AppMessage::SearchCancelReplace,
             ),
-            Self::ReplaceAddon { .. } => (
+            Self::ReplaceAddon {
+                asker: ReplaceAsker::Run(id),
+                ..
+            } => (
+                AppMessage::InstallRunReplace(id.clone()),
+                AppMessage::InstallRunKeep(id.clone()),
+            ),
+            Self::ReplaceAddon {
+                asker: ReplaceAsker::Wago,
+                ..
+            } => (
                 AppMessage::WagoConfirmInstall,
                 AppMessage::WagoCancelInstall,
             ),
@@ -746,7 +769,7 @@ impl App {
             return Some(Question::ReplaceAddon {
                 name: confirmation.inspection.addon_name.clone(),
                 source: "Wago.io",
-                direct: false,
+                asker: ReplaceAsker::Wago,
                 folders: confirmation.inspection.existing_folders.clone(),
                 curseforge: confirmation.curseforge,
             });
@@ -758,9 +781,25 @@ impl App {
             return Some(Question::ReplaceAddon {
                 name: name.to_string(),
                 source: request.provider.label(),
-                direct: true,
+                asker: ReplaceAsker::Direct,
                 folders: folders.to_vec(),
                 curseforge,
+            });
+        }
+        // An addon of a run whose folders are already there: asked once the
+        // run's downloads are done, one addon at a time.
+        if let Some((row, held)) = self
+            .search_pane
+            .batch
+            .as_ref()
+            .and_then(|batch| batch.asking())
+        {
+            return Some(Question::ReplaceAddon {
+                name: held.name.clone(),
+                source: row.source,
+                asker: ReplaceAsker::Run(row.id.clone()),
+                folders: held.folders.clone(),
+                curseforge: held.curseforge,
             });
         }
         if let Some(question) = self.toc_apply_question() {

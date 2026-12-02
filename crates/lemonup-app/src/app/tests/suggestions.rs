@@ -627,29 +627,75 @@ fn the_spinner_stops_turning_once_install_closes() {
 
 #[test]
 fn a_selected_wowinterface_pick_installs_from_wowinterface() {
+    use crate::app::install_marks::InstallRunAction;
+    use crate::install_run::InstallFrom;
+
     let mut app = suggestions_app();
     open_install(&mut app);
     loaded(&mut app, usual_answer());
     app.search_pane.focus = SearchFocus::Results;
-    app.search_pane.selected_result = Some(2);
-    press(&mut app, KeyCode::Char(' '));
+    for row in [2, 1] {
+        app.search_pane.selected_result = Some(row);
+        press(&mut app, KeyCode::Char(' '));
+    }
     app.search_pane.focus = SearchFocus::Box;
-    press(&mut app, KeyCode::Enter);
+    // Enter starts the run. Its downloads are not started here.
+    let mut started = None;
+    for message in app.messages_for_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)) {
+        for action in app.update(message) {
+            match action {
+                AppAction::InstallRun(InstallRunAction::Start { targets, .. }) => {
+                    started = Some(targets);
+                }
+                action => app.apply(action),
+            }
+        }
+    }
     assert!(app.search_pane.batch.is_some());
-    let started = app
-        .install_batch_actions()
-        .into_iter()
-        .find(|action| matches!(action, AppAction::StartDirectInstall { .. }));
-    let Some(AppAction::StartDirectInstall { request, .. }) = started else {
-        panic!("no install started");
-    };
+    let targets = started.expect("the run started");
     assert_eq!(
-        (request.provider, request.target.as_str()),
-        (
-            crate::app::direct_install::DirectInstallProvider::Wowinterface,
-            "25031"
-        )
+        targets
+            .iter()
+            .map(|target| &target.from)
+            .collect::<Vec<_>>(),
+        [
+            &InstallFrom::Wowinterface {
+                target: "25031".to_string()
+            },
+            &InstallFrom::Wago {
+                target: "BagPick1".to_string()
+            },
+        ]
     );
+    // Each row says where it comes from, and the words after the sources
+    // start in one column whatever the sources are called.
+    for target in &targets {
+        apply_all(
+            &mut app,
+            AppMessage::BackgroundTask(AppTaskEvent::InstallRunStep(
+                crate::install_run::InstallEvent::Started {
+                    id: target.id.clone(),
+                },
+            )),
+        );
+    }
+    for (width, height) in [(80, 24), (140, 40)] {
+        let rows = render_rows(&mut app, width, height);
+        let text = rows.join("\n");
+        let word_at = |name: &str, source: &str| {
+            let row = rows
+                .iter()
+                .find(|row| row.contains(name) && row.contains(source))
+                .unwrap_or_else(|| panic!("no {name} row from {source}:\n{text}"));
+            let at = row.rfind("Installing").expect("its word");
+            row[..at].chars().count()
+        };
+        assert_eq!(
+            word_at("Trainer Pick", "WoWInterface"),
+            word_at("Bag Pick", "Wago.io"),
+            "{width}x{height}:\n{text}"
+        );
+    }
 }
 
 /// Install with no key, the lists still loading, and a key saved from the

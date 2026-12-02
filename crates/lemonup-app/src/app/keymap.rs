@@ -617,17 +617,13 @@ static INSTALL_HELP: HelpPage = HelpPage {
         HelpSection {
             title: "With addons selected",
             rows: &[
-                HelpRow::key("enter", "install the selected ones, one at a time", K_ENTER),
+                HelpRow::key("enter", "install the selected ones", K_ENTER),
                 HelpRow::key("esc", "clear the selection", K_ESC),
             ],
         },
         HelpSection {
             title: "While the selected ones install",
-            rows: &[HelpRow::key(
-                "esc",
-                "stop after the one installing now",
-                K_ESC,
-            )],
+            rows: &[HelpRow::key("esc", "stop installing", K_ESC)],
         },
         QUESTIONS,
         HelpSection {
@@ -1406,7 +1402,7 @@ impl App {
         }
         if let Some(batch) = &pane.batch {
             if batch.stopping() {
-                return vec![KeyHint::text("Stopping after this one.")];
+                return vec![KeyHint::text("Stopping.")];
             }
             return vec![
                 KeyHint::text(format!(
@@ -1414,9 +1410,7 @@ impl App {
                     batch.shown_position(),
                     batch.total()
                 )),
-                KeyHint::key(Id::Cancel, "esc", "stop after this one", ESC)
-                    .short("stop")
-                    .kept(),
+                KeyHint::key(Id::Cancel, "esc", "stop", ESC).kept(),
             ];
         }
         if pane.busy() {

@@ -13,6 +13,7 @@ use time::OffsetDateTime;
 use zip::ZipArchive;
 
 use crate::archive::safe_entry_relative_path;
+use crate::install_run::{Applied, InstalledPackage, PreparedInstall};
 use crate::source_error::{SourceError, SourceErrorKind};
 
 const API_BASE: &str = "https://api.mmoui.com/v3/game/WOW/filedetails";
@@ -170,6 +171,51 @@ pub(crate) async fn install_wowinterface_addon_checked(
         dry_run,
         replace,
     )
+}
+
+/// The network part of a WoWInterface install: what WoWInterface lists, then the package.
+/// Touches neither the database nor the AddOns folder.
+///
+/// Applying it replaces only the folders the person said yes to. Folders in the way that
+/// nobody agreed to ask first, naming them.
+pub(crate) async fn prepare_wowinterface_install(
+    client: Client,
+    target: String,
+) -> Result<PreparedInstall, SourceError> {
+    let addon_id = normalize_wowinterface_install_target(&target)?;
+    let addon = fetch_wowinterface_addon(&client, &addon_id).await?;
+    let bytes = download_wowinterface_release_bytes(&client, &addon).await?;
+    Ok(PreparedInstall::new(
+        bytes,
+        wowinterface_package_apply(addon),
+    ))
+}
+
+/// Applies a downloaded WoWInterface package of `addon`, for
+/// [`prepare_wowinterface_install`]. Its last argument is the folders the person said yes to
+/// replacing, `None` when nobody was asked.
+fn wowinterface_package_apply(
+    addon: WowinterfaceAddon,
+) -> impl Fn(&mut StateDatabase, &Path, &[u8], Option<&[String]>) -> Result<Applied, SourceError>
++ Send
++ 'static {
+    move |database, addon_dir, bytes, agreed| {
+        let installed = install_downloaded_wowinterface_addon(
+            database,
+            addon_dir,
+            &addon,
+            bytes,
+            false,
+            agreed.unwrap_or_default(),
+        )
+        .map(|summary| InstalledPackage {
+            name: summary.addon_name,
+            parent_folder: summary.parent_folder,
+            folders: summary.installed_folders,
+            warning: summary.warning,
+        });
+        Applied::from_install(installed, &addon.ui_name)
+    }
 }
 
 pub(crate) async fn fetch_wowinterface_remote_version(
@@ -1335,5 +1381,134 @@ mod tests {
         assert!(versions_match(Some("v4.16"), Some("4.16")));
         assert!(versions_match(Some("4.16"), Some("V4.16")));
         assert!(!versions_match(Some("v4.15"), Some("4.16")));
+    }
+
+    /// An AddOns folder of `game` (such as `_retail_`) in `temp` with a Not linked copy of
+    /// each of `not_linked`.
+    fn game_with(
+        temp: &tempfile::TempDir,
+        game: &str,
+        not_linked: &[&str],
+    ) -> (std::path::PathBuf, StateDatabase) {
+        let addon_dir = temp.path().join(game).join("Interface").join("AddOns");
+        std::fs::create_dir_all(&addon_dir).expect("create addon dir");
+        for folder in not_linked {
+            std::fs::create_dir_all(addon_dir.join(folder)).expect("not linked copy");
+            std::fs::write(addon_dir.join(folder).join("old.lua"), "-- old").expect("old file");
+        }
+        let database = StateDatabase::open(temp.path().join("state.sqlite")).expect("open db");
+        (addon_dir, database)
+    }
+
+    fn windtools_package() -> (super::WowinterfaceAddon, Vec<u8>) {
+        let addon = super::WowinterfaceAddon {
+            uid: "25687".to_string(),
+            ui_name: "ElvUI_WindTools".to_string(),
+            ui_version: "4.16".to_string(),
+            ui_download: "https://cdn.wowinterface.com/downloads/getfile.php?id=25687".to_string(),
+            ui_author_name: "fang2hou".to_string(),
+            ui_file_name: "ElvUI_WindTools-4.16.zip".to_string(),
+        };
+        let bytes = build_zip(&[(
+            "ElvUI_WindTools/ElvUI_WindTools.toc",
+            "## Title: ElvUI WindTools\n## Version: 4.16\n## Interface: 120105, 16001\n",
+        )]);
+        (addon, bytes)
+    }
+
+    #[test]
+    fn a_package_of_a_run_installs_without_asking_when_nothing_is_in_the_way() {
+        use crate::install_run::Applied;
+        let temp = tempdir().expect("tempdir");
+        let (addon_dir, mut database) = game_with(&temp, "_retail_", &[]);
+        let (addon, bytes) = windtools_package();
+        let apply = super::wowinterface_package_apply(addon);
+
+        let applied = apply(&mut database, &addon_dir, &bytes, None).expect("apply");
+        let Applied::Installed(installed) = applied else {
+            panic!("expected an install, got {applied:?}");
+        };
+        assert_eq!(installed.parent_folder, "ElvUI_WindTools");
+        assert_eq!(installed.folders, ["ElvUI_WindTools"]);
+        assert_eq!(installed.warning, None);
+        assert!(
+            addon_dir
+                .join("ElvUI_WindTools")
+                .join("ElvUI_WindTools.toc")
+                .exists()
+        );
+        let linked = database.list_addons().expect("list addons");
+        assert_eq!(linked.len(), 1);
+        assert_eq!(linked[0].source, SourceKind::WowInterface);
+    }
+
+    #[test]
+    fn a_package_of_a_run_carries_what_wowinterface_wants_said_about_a_forever_install() {
+        use crate::install_run::Applied;
+        let temp = tempdir().expect("tempdir");
+        let (addon_dir, mut database) = game_with(&temp, "_forever_", &[]);
+        let (addon, bytes) = windtools_package();
+        let apply = super::wowinterface_package_apply(addon);
+
+        let applied = apply(&mut database, &addon_dir, &bytes, None).expect("apply");
+        let Applied::Installed(installed) = applied else {
+            panic!("expected an install, got {applied:?}");
+        };
+        let warning = installed.warning.expect("forever warning");
+        assert!(
+            warning.contains("WoWInterface does not tag WoW Forever builds"),
+            "{warning}"
+        );
+    }
+
+    #[test]
+    fn a_package_of_a_run_changes_nothing_for_a_copy_already_there_until_a_yes() {
+        use crate::install_run::Applied;
+        let temp = tempdir().expect("tempdir");
+        let (addon_dir, mut database) = game_with(&temp, "_retail_", &["ElvUI_WindTools"]);
+        let (addon, bytes) = windtools_package();
+        let apply = super::wowinterface_package_apply(addon);
+        let folder = addon_dir.join("ElvUI_WindTools");
+
+        // Nobody was asked: the question names the folder, and nothing changed.
+        let applied = apply(&mut database, &addon_dir, &bytes, None).expect("apply");
+        let Applied::Asks(question) = applied else {
+            panic!("expected a question, got {applied:?}");
+        };
+        assert_eq!(question.folders, ["ElvUI_WindTools"]);
+        assert!(folder.join("old.lua").exists());
+        assert!(!folder.join("ElvUI_WindTools.toc").exists());
+        assert!(database.list_addons().expect("list addons").is_empty());
+
+        // A yes to that folder replaces it, from the same package.
+        let applied =
+            apply(&mut database, &addon_dir, &bytes, Some(&question.folders)).expect("apply");
+        assert!(matches!(applied, Applied::Installed(_)), "{applied:?}");
+        assert!(!folder.join("old.lua").exists());
+        assert!(folder.join("ElvUI_WindTools.toc").exists());
+        assert_eq!(database.list_addons().expect("list addons").len(), 1);
+    }
+
+    #[test]
+    fn a_package_of_a_run_never_takes_a_linked_addons_folder() {
+        use crate::source_error::SourceErrorKind;
+        let temp = tempdir().expect("tempdir");
+        // The linked addon's folder differs from the package's only in case.
+        let (addon_dir, mut database) = game_with(&temp, "_retail_", &["elvui_windtools"]);
+        let linked = AddonRecord::new("WindTools", "elvui_windtools", SourceKind::GitHub);
+        database.upsert_addon(&linked).expect("linked addon");
+        let (addon, bytes) = windtools_package();
+        let apply = super::wowinterface_package_apply(addon);
+
+        // It fails without a question, and a yes that named the folder changes nothing.
+        for agreed in [None, Some(vec!["ElvUI_WindTools".to_string()])] {
+            let error = apply(&mut database, &addon_dir, &bytes, agreed.as_deref())
+                .expect_err("a linked addon's folder");
+            assert_eq!(error.kind, SourceErrorKind::FoldersOfLinkedAddon);
+        }
+        assert!(addon_dir.join("elvui_windtools").join("old.lua").exists());
+        let rows = database.list_addons().expect("list addons");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].source, SourceKind::GitHub);
     }
 }
