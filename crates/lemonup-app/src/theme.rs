@@ -20,7 +20,14 @@ pub struct DisplayEnv {
     pub hyperlinks: bool,
     /// The terminal is one known to draw a progress bar of its own (OSC 9;4).
     pub progress_bar: bool,
+    /// The terminal is built on Ghostty, which can paint the window's padding
+    /// with the colors of the row next to it (`window-padding-color`).
+    pub ghostty_padding: bool,
 }
+
+/// The terminal's own background, for the few cells that must not take the
+/// theme's: see `App::keep_last_row_out_of_the_padding`.
+pub(crate) const TERMINAL_BACKGROUND: Color = Color::Reset;
 
 impl DisplayEnv {
     /// Everything available. Tests use this so they never depend on the
@@ -31,6 +38,7 @@ impl DisplayEnv {
         utf8: true,
         hyperlinks: true,
         progress_bar: true,
+        ghostty_padding: false,
     };
 
     pub fn detect() -> Self {
@@ -66,8 +74,17 @@ impl DisplayEnv {
             utf8,
             hyperlinks: hyperlinks(set),
             progress_bar: crate::terminal_progress::drawn_by_terminal(set),
+            ghostty_padding: built_on_ghostty(set),
         }
     }
+}
+
+/// Whether the terminal is Ghostty or built on it. Ghostty sets
+/// `TERM_PROGRAM=ghostty` and `TERM=xterm-ghostty`; terminals built on it
+/// keep its terminfo.
+fn built_on_ghostty(set: impl Fn(&str) -> Option<String>) -> bool {
+    set("TERM_PROGRAM").is_some_and(|value| value.eq_ignore_ascii_case("ghostty"))
+        || set("TERM").is_some_and(|value| value.eq_ignore_ascii_case("xterm-ghostty"))
 }
 
 /// Whether the terminal turns OSC 8 links into something to click. No terminal can be asked,
@@ -584,6 +601,30 @@ mod tests {
         let empty = DisplayEnv::from_vars(vars(&[("NO_COLOR", ""), ("COLORTERM", "24bit")]), false);
         assert!(!empty.no_color);
         assert!(empty.truecolor);
+    }
+
+    #[test]
+    fn ghostty_and_terminals_built_on_it_are_spotted() {
+        for pairs in [
+            vec![("TERM_PROGRAM", "ghostty")],
+            vec![("TERM", "xterm-ghostty")],
+            vec![("TERM_PROGRAM", "SomethingElse"), ("TERM", "xterm-ghostty")],
+        ] {
+            assert!(
+                DisplayEnv::from_vars(vars(&pairs), false).ghostty_padding,
+                "{pairs:?}"
+            );
+        }
+        for pairs in [
+            vec![],
+            vec![("TERM_PROGRAM", "iTerm.app"), ("TERM", "xterm-256color")],
+            vec![("TERM", "xterm-kitty")],
+        ] {
+            assert!(
+                !DisplayEnv::from_vars(vars(&pairs), false).ghostty_padding,
+                "{pairs:?}"
+            );
+        }
     }
 
     #[test]

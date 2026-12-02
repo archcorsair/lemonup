@@ -11094,31 +11094,44 @@ mod tests {
     }
 
     #[test]
-    fn the_key_line_ends_on_the_terminals_own_background() {
+    fn in_ghostty_the_key_line_ends_on_the_terminals_own_background() {
         use ratatui::{Terminal, backend::TestBackend};
-        let mut app = app_for_tests(ShellMode::Dashboard);
-        app.shell_ui.footer_pulse = Some(FooterKeyPulse {
-            hint: FooterHintId::Install,
-            expires_at_tick: app.shell_ui.motion.tick_count + 2,
-        });
-        for (width, height) in [(80, 24), (120, 36)] {
+        let bottom_row = |app: &mut App, width: u16, height: u16| {
             let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("terminal");
             terminal.draw(|frame| app.draw(frame)).expect("draw");
             let buffer = terminal.backend().buffer().clone();
-            let last = height - 1;
-            // The last cell is on the terminal's background, so terminals
-            // that paint the padding from the last row leave it plain.
-            assert_eq!(
-                buffer[(width - 1, last)].bg,
-                Color::Reset,
-                "{width}x{height}"
-            );
-            // The rest of the row keeps the theme, and the lit key its lemon.
-            assert_eq!(buffer[(0, last)].bg, app.ui_theme.roles.background);
-            let lit = (0..width)
-                .filter(|x| buffer[(*x, last)].bg == app.ui_theme.roles.lemon)
-                .count();
-            assert_eq!(lit, 1, "the i key lights up: {width}x{height}");
+            (0..width)
+                .map(|x| buffer[(x, height - 1)].bg)
+                .collect::<Vec<_>>()
+        };
+        for shell_mode in [ShellMode::Dashboard, ShellMode::Onboarding] {
+            let mut app = app_for_tests(shell_mode);
+            app.runtime.display.ghostty_padding = true;
+            app.shell_ui.footer_pulse = Some(FooterKeyPulse {
+                hint: if shell_mode == ShellMode::Dashboard {
+                    FooterHintId::Install
+                } else {
+                    FooterHintId::Cancel
+                },
+                expires_at_tick: app.shell_ui.motion.tick_count + 2,
+            });
+            let theme = app.ui_theme.roles.background;
+            let lemon = app.ui_theme.roles.lemon;
+            for (width, height) in [(80, 24), (120, 36)] {
+                let row = bottom_row(&mut app, width, height);
+                let at = format!("{shell_mode:?} {width}x{height}");
+                // The last cell is on the terminal's background, so Ghostty
+                // leaves the padding under the row plain.
+                assert_eq!(row[usize::from(width) - 1], Color::Reset, "{at}");
+                // The rest of the row keeps the theme, and the lit key its lemon.
+                assert_eq!(row[0], theme, "{at}");
+                assert!(row.contains(&lemon), "{at}: the key lights up");
+            }
+
+            // Other terminals keep the theme's background in every cell.
+            app.runtime.display.ghostty_padding = false;
+            let row = bottom_row(&mut app, 80, 24);
+            assert!(!row.contains(&Color::Reset), "{shell_mode:?}: {row:?}");
         }
     }
 

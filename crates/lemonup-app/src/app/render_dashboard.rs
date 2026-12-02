@@ -619,7 +619,7 @@ impl App {
             Paragraph::new(self.dashboard_key_line(area.width)),
             layout.keys,
         );
-        keep_last_row_out_of_the_padding(frame, layout.keys);
+        self.keep_last_row_out_of_the_padding(frame, layout.keys);
     }
 
     /// "LEMONUP" in the brand gradient, the logo below 110 columns.
@@ -1700,6 +1700,25 @@ impl App {
         Line::from(fit_spans(spans, usize::from(width)))
     }
 
+    /// Leaves the last cell of the key line on the terminal's own background,
+    /// in terminals built on Ghostty.
+    ///
+    /// The key line is the window's last row. Ghostty can paint the window's
+    /// padding with the colors of the row next to it, so a key that lights up
+    /// in lemon would draw a lemon stripe down to the window's edge. It
+    /// doesn't for a row with any cell on the terminal's own background, so
+    /// this one cell keeps the padding plain. Other terminals never do that,
+    /// so they keep the theme's background in every cell.
+    pub(super) fn keep_last_row_out_of_the_padding(&self, frame: &mut Frame<'_>, row: Rect) {
+        if !self.runtime.display.ghostty_padding || row.width == 0 || row.height == 0 {
+            return;
+        }
+        let corner = (row.right() - 1, row.bottom() - 1);
+        if let Some(cell) = frame.buffer_mut().cell_mut(corner) {
+            cell.set_bg(crate::theme::TERMINAL_BACKGROUND);
+        }
+    }
+
     /// The key a click at `column`, `row` lands on: a key the key line
     /// draws right now and that does something.
     pub(super) fn key_line_code_at(&self, column: u16, row: u16) -> Option<KeyCode> {
@@ -1726,23 +1745,6 @@ impl App {
             x += width + separator.len();
         }
         None
-    }
-}
-
-/// Leaves the last cell of the key line on the terminal's own background.
-///
-/// The key line is the window's last row. Ghostty and terminals built on it
-/// can paint the window's padding with the colors of the row next to it, so a
-/// key that lights up in lemon would draw a lemon stripe down to the window's
-/// edge. They don't do that for a row with any cell on the terminal's own
-/// background, so this one cell keeps the padding plain.
-fn keep_last_row_out_of_the_padding(frame: &mut Frame<'_>, keys: Rect) {
-    if keys.width == 0 || keys.height == 0 {
-        return;
-    }
-    let corner = (keys.right() - 1, keys.bottom() - 1);
-    if let Some(cell) = frame.buffer_mut().cell_mut(corner) {
-        cell.set_bg(Color::Reset);
     }
 }
 
