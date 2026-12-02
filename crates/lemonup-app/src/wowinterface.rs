@@ -17,6 +17,8 @@ use crate::install_run::{Applied, InstalledPackage, PreparedInstall};
 use crate::source_error::{SourceError, SourceErrorKind};
 
 const API_BASE: &str = "https://api.mmoui.com/v3/game/WOW/filedetails";
+/// Every addon on WoWInterface, with its pictures: the only list that has them.
+pub(crate) const V3_FILE_LIST_URL: &str = "https://api.mmoui.com/v3/game/WOW/filelist.json";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct WowinterfaceInstallSummary {
@@ -656,7 +658,7 @@ fn normalize_wowinterface_install_target(value: &str) -> Result<String, String> 
     parse_wowinterface_target(trimmed)
 }
 
-fn parse_wowinterface_id_from_url(value: &str) -> Result<String, String> {
+pub(crate) fn parse_wowinterface_id_from_url(value: &str) -> Result<String, String> {
     let url = Url::parse(value).map_err(|_| "WoWInterface URL is invalid".to_string())?;
     let host = url
         .host_str()

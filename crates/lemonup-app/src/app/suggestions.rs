@@ -798,6 +798,7 @@ impl App {
                         buffer,
                         &mut state,
                     );
+                    self.place_result_picture(result, row_area, buffer);
                 }
                 ListLine::Gap => {}
             }

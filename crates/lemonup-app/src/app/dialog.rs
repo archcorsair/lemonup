@@ -959,6 +959,7 @@ impl App {
         );
 
         dim_area(frame.buffer_mut(), region, roles);
+        self.pictures.cover(region);
         frame.render_widget(Clear, outer);
         let outline = Style::default().fg(if question.danger() {
             roles.red

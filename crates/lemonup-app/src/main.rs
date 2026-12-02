@@ -961,6 +961,7 @@ async fn run_tui(
         app.show_startup_notice(&notice.text, notice.is_error);
     }
     let mut tui = Tui::enter()?;
+    app.detect_pictures();
     let events = EventHandler::new(Duration::from_millis(100));
     let result = app.run(tui.terminal_mut(), events).await;
     tui.exit()?;

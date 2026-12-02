@@ -1,0 +1,356 @@
+//! Addon pictures, the parts that need no network: where each source's answer
+//! keeps an addon's picture, the initials of the box drawn where there is none,
+//! and the files that keep pictures between runs.
+
+use std::collections::HashMap;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+/// A picture is downloaded again once it is this old.
+pub const PICTURE_KEEP: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+/// A source that had no picture for an addon is asked again after this.
+pub const MISSING_KEEP: Duration = Duration::from_secs(24 * 60 * 60);
+/// WoWInterface's file list with its pictures is downloaded again after this.
+pub const WOWI_LIST_KEEP: Duration = Duration::from_secs(24 * 60 * 60);
+/// The name of the kept WoWInterface file list in the pictures folder.
+pub const WOWI_LIST_FILE: &str = "wowinterface-v3-filelist.json";
+
+/// The letters in the box drawn where an addon has no picture: the first
+/// letters of its first two words ("DB" for Deadly Boss Mods, "EW" for
+/// ElvUI_WindTools), the first two capitals of a single CamelCase word ("WA"
+/// for WeakAuras), else its first two letters ("De" for Details). "?" when the
+/// name has no letter or digit.
+pub fn initials(name: &str) -> String {
+    let words: Vec<&str> = name
+        .split(|letter: char| letter.is_whitespace() || letter == '_' || letter == '-')
+        .filter(|word| word.chars().next().is_some_and(char::is_alphanumeric))
+        .collect();
+    let mut out = String::new();
+    match words.as_slice() {
+        [] => {}
+        [word] => {
+            let capitals: Vec<char> = word.chars().filter(char::is_ascii_uppercase).collect();
+            let second_is_capital = word.chars().nth(1).is_some_and(|c| c.is_ascii_uppercase());
+            if capitals.len() >= 2 && !second_is_capital {
+                out.extend(capitals.iter().take(2));
+            } else {
+                let mut letters = word.chars();
+                out.extend(letters.next().map(|letter| letter.to_ascii_uppercase()));
+                out.extend(
+                    letters
+                        .next()
+                        .filter(|letter| letter.is_alphanumeric())
+                        .map(|letter| letter.to_ascii_lowercase()),
+                );
+            }
+        }
+        [first, second, ..] => {
+            for word in [first, second] {
+                out.extend(
+                    word.chars()
+                        .next()
+                        .map(|letter| letter.to_ascii_uppercase()),
+                );
+            }
+        }
+    }
+    if out.is_empty() {
+        out.push('?');
+    }
+    out
+}
+
+/// The first picture of every addon in WoWInterface's v3 file list, by addon
+/// id: its first full-size picture, else its first small one. Addons without
+/// any are left out, and so is anything that isn't a list of addons.
+pub fn wowi_pictures(json: &[u8]) -> HashMap<String, String> {
+    let Ok(serde_json::Value::Array(items)) = serde_json::from_slice(json) else {
+        return HashMap::new();
+    };
+    let mut pictures = HashMap::new();
+    for item in &items {
+        let id = match item.get("UID") {
+            Some(serde_json::Value::String(id)) => id.trim().to_string(),
+            Some(serde_json::Value::Number(id)) => id.to_string(),
+            _ => continue,
+        };
+        let first = |field: &str| {
+            item.get(field)
+                .and_then(serde_json::Value::as_array)
+                .and_then(|list| list.iter().find_map(web_address))
+        };
+        if let Some(url) = first("UIIMGs").or_else(|| first("UIIMG_Thumbs")) {
+            pictures.insert(id, url);
+        }
+    }
+    pictures
+}
+
+/// The square logo of the TukUI addon `slug` in TukUI's addon list.
+pub fn tukui_logo(json: &[u8], slug: &str) -> Option<String> {
+    let serde_json::Value::Array(addons) = serde_json::from_slice(json).ok()? else {
+        return None;
+    };
+    addons
+        .iter()
+        .find(|addon| {
+            addon
+                .get("slug")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|value| value.eq_ignore_ascii_case(slug))
+        })
+        .and_then(|addon| addon.get("logo_square_url").and_then(web_address))
+}
+
+/// `value` when it is an https address.
+fn web_address(value: &serde_json::Value) -> Option<String> {
+    let text = value.as_str()?.trim();
+    text.starts_with("https://").then(|| text.to_string())
+}
+
+/// What the pictures folder holds for one addon.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Kept {
+    /// The picture's file, and whether it is old enough to download again.
+    Picture { bytes: Vec<u8>, stale: bool },
+    /// The source had no picture when it was last asked, recently.
+    Missing,
+    /// Nothing, or a note of a missing picture that is too old to trust.
+    Nothing,
+}
+
+/// The pictures kept between runs, one file per addon, in the cache folder all
+/// games share.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PictureStore {
+    dir: PathBuf,
+}
+
+impl PictureStore {
+    pub fn new(cache_dir: &Path) -> Self {
+        Self {
+            dir: cache_dir.join("pictures"),
+        }
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// What is kept for `key` at `now`. A key that isn't a safe file name
+    /// never names a file.
+    pub fn read(&self, key: &str, now: SystemTime) -> Kept {
+        if !safe_key(key) {
+            return Kept::Nothing;
+        }
+        let picture = self.dir.join(format!("{key}.img"));
+        if let Ok(bytes) = fs::read(&picture) {
+            return Kept::Picture {
+                bytes,
+                stale: !fresh(&picture, PICTURE_KEEP, now),
+            };
+        }
+        if fresh(&self.dir.join(format!("{key}.none")), MISSING_KEEP, now) {
+            return Kept::Missing;
+        }
+        Kept::Nothing
+    }
+
+    /// Keeps `bytes` as `key`'s picture, in place of a note that it had none.
+    pub fn write_picture(&self, key: &str, bytes: &[u8]) -> io::Result<()> {
+        let path = self.path(key, "img")?;
+        fs::create_dir_all(&self.dir)?;
+        write_whole(&path, bytes)?;
+        remove_if_there(&self.dir.join(format!("{key}.none")))
+    }
+
+    /// Notes that the source has no picture for `key`. A picture kept from
+    /// before goes: the author took it away.
+    pub fn write_missing(&self, key: &str) -> io::Result<()> {
+        let path = self.path(key, "none")?;
+        fs::create_dir_all(&self.dir)?;
+        fs::write(&path, b"")?;
+        remove_if_there(&self.dir.join(format!("{key}.img")))
+    }
+
+    /// A file of the store that isn't an addon's picture, such as a kept list.
+    pub fn file(&self, name: &str) -> PathBuf {
+        self.dir.join(name)
+    }
+
+    fn path(&self, key: &str, extension: &str) -> io::Result<PathBuf> {
+        if !safe_key(key) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "not a picture name",
+            ));
+        }
+        Ok(self.dir.join(format!("{key}.{extension}")))
+    }
+}
+
+/// Whether the file at `path` was written less than `keep` before `now`.
+pub fn fresh(path: &Path, keep: Duration, now: SystemTime) -> bool {
+    fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|modified| now.duration_since(modified).ok())
+        .is_some_and(|age| age < keep)
+}
+
+/// Writes the whole file or leaves the old one: a run that stops halfway never
+/// leaves half a picture.
+pub fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let partial = path.with_extension("partial");
+    fs::write(&partial, bytes)?;
+    fs::rename(&partial, path)
+}
+
+fn remove_if_there(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
+}
+
+/// Keys are made of lowercase letters, digits, `-` and `_`, so one can never
+/// name a file outside the store.
+fn safe_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 120
+        && key
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+}
+
+/// The key of a source's addon id: the id lowercased, with anything but
+/// letters, digits, `-` and `_` left out. `None` when nothing is left.
+pub fn picture_key(source: &str, id: &str) -> Option<String> {
+    let id: String = id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    let key = format!("{source}-{id}");
+    (!id.is_empty() && safe_key(&key)).then_some(key)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn initials_take_two_words_camel_case_or_two_letters() {
+        assert_eq!(initials("Deadly Boss Mods"), "DB");
+        assert_eq!(initials("ElvUI_WindTools"), "EW");
+        assert_eq!(initials("WeakAuras"), "WA");
+        assert_eq!(initials("Details"), "De");
+        assert_eq!(initials("ElvUI"), "EU");
+        assert_eq!(initials("Details! Damage Meter"), "DD");
+        assert_eq!(initials("HandyNotes: Midnight Treasures"), "HM");
+        assert_eq!(initials("x"), "X");
+        assert_eq!(initials("!!"), "?");
+        assert_eq!(initials(""), "?");
+    }
+
+    #[test]
+    fn wowi_pictures_take_the_first_full_picture_then_the_small_one() {
+        let json = br#"[
+            {"UID":"29","UIIMG_Thumbs":["https://cdn-wow.mmoui.com/preview/tiny/pvw29.jpg"],
+             "UIIMGs":["https://cdn-wow.mmoui.com/preview/pvw29.jpg"]},
+            {"UID":8814,"UIIMG_Thumbs":["https://cdn-wow.mmoui.com/preview/tiny/pvw20498.png"],
+             "UIIMGs":[]},
+            {"UID":"5","UIIMG_Thumbs":[],"UIIMGs":null},
+            {"UID":"6","UIIMGs":["http://example.com/a.png"]},
+            {"UIName":"no id"}
+        ]"#;
+        let pictures = wowi_pictures(json);
+        assert_eq!(
+            pictures.get("29").map(String::as_str),
+            Some("https://cdn-wow.mmoui.com/preview/pvw29.jpg")
+        );
+        assert_eq!(
+            pictures.get("8814").map(String::as_str),
+            Some("https://cdn-wow.mmoui.com/preview/tiny/pvw20498.png")
+        );
+        assert!(!pictures.contains_key("5"));
+        // Only https addresses are taken.
+        assert!(!pictures.contains_key("6"));
+        assert_eq!(pictures.len(), 2);
+        assert!(wowi_pictures(b"{\"ERROR\":\"x\"}").is_empty());
+        assert!(wowi_pictures(b"not json").is_empty());
+    }
+
+    #[test]
+    fn tukui_logo_is_the_square_logo_of_the_slug() {
+        let json = br#"[
+            {"slug":"elvui","logo_url":"https://storage.tukui.org/ElvUI-Logo.png",
+             "logo_square_url":"https://storage.tukui.org/ElvUI-Logo-Square.png"},
+            {"slug":"tukui","logo_square_url":""}
+        ]"#;
+        assert_eq!(
+            tukui_logo(json, "ElvUI").as_deref(),
+            Some("https://storage.tukui.org/ElvUI-Logo-Square.png")
+        );
+        assert_eq!(tukui_logo(json, "tukui"), None);
+        assert_eq!(tukui_logo(json, "other"), None);
+        assert_eq!(tukui_logo(b"{}", "elvui"), None);
+    }
+
+    #[test]
+    fn keys_are_safe_file_names() {
+        assert_eq!(
+            picture_key("wago", "VBNBxKx5").as_deref(),
+            Some("wago-vbnbxkx5")
+        );
+        assert_eq!(
+            picture_key("github", "../../etc").as_deref(),
+            Some("github-etc")
+        );
+        assert_eq!(picture_key("wago", "/.."), None);
+    }
+
+    #[test]
+    fn the_store_keeps_pictures_and_notes_of_missing_ones() {
+        let temp = tempfile::tempdir().expect("temp");
+        let store = PictureStore::new(temp.path());
+        let now = SystemTime::now();
+        assert_eq!(store.read("wago-a", now), Kept::Nothing);
+
+        store.write_picture("wago-a", b"png").expect("write");
+        assert_eq!(
+            store.read("wago-a", now),
+            Kept::Picture {
+                bytes: b"png".to_vec(),
+                stale: false
+            }
+        );
+        // A week on it is downloaded again, and shown meanwhile.
+        assert_eq!(
+            store.read("wago-a", now + PICTURE_KEEP + Duration::from_secs(1)),
+            Kept::Picture {
+                bytes: b"png".to_vec(),
+                stale: true
+            }
+        );
+
+        // The author took the picture away.
+        store.write_missing("wago-a").expect("missing");
+        assert_eq!(store.read("wago-a", now), Kept::Missing);
+        // A day on the source is asked again.
+        assert_eq!(
+            store.read("wago-a", now + MISSING_KEEP + Duration::from_secs(1)),
+            Kept::Nothing
+        );
+
+        // A picture again replaces the note.
+        store.write_picture("wago-a", b"new").expect("write");
+        assert!(matches!(store.read("wago-a", now), Kept::Picture { .. }));
+
+        // A key that isn't a safe name never touches a file.
+        assert!(store.write_picture("../x", b"png").is_err());
+        assert_eq!(store.read("../x", now), Kept::Nothing);
+    }
+}

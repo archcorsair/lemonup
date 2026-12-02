@@ -1,4 +1,5 @@
 use super::keymap::fit_key_line;
+use super::pictures;
 use super::render_inspect::docked_widths;
 use super::sheet::{SheetScroll, wrap_lines};
 use super::*;
@@ -1082,8 +1083,14 @@ impl App {
             }
             spans
         };
-        let mut spans = vec![Span::raw(" ".repeat(usize::from(GUTTER_WIDTH)))];
-        spans.extend(cell("Addon", Some(DashboardSortColumn::Name), columns.name));
+        // The row pictures take the first columns of the name.
+        let picture = self.row_picture_columns();
+        let mut spans = vec![Span::raw(" ".repeat(usize::from(GUTTER_WIDTH + picture)))];
+        spans.extend(cell(
+            "Addon",
+            Some(DashboardSortColumn::Name),
+            columns.name.saturating_sub(picture),
+        ));
         spans.extend(cell(
             "Status",
             Some(DashboardSortColumn::Status),
@@ -1155,6 +1162,44 @@ impl App {
             .column_spacing(0)
             .row_highlight_style(roles.cursor_row_style());
         frame.render_stateful_widget(table, area, &mut self.dashboard.list_state);
+        self.place_dashboard_row_pictures(frame, area);
+    }
+
+    /// The columns a picture takes before each addon's name: none when pictures are off.
+    pub(super) fn row_picture_columns(&self) -> u16 {
+        if self.pictures_on() {
+            pictures::ROW_PICTURE_COLUMNS
+        } else {
+            0
+        }
+    }
+
+    /// A small picture before the name of each addon the list shows.
+    fn place_dashboard_row_pictures(&self, frame: &mut Frame<'_>, area: Rect) {
+        if !self.pictures_on() {
+            return;
+        }
+        let roles = self.ui_theme.roles;
+        let offset = self.dashboard.list_state.offset();
+        let rows = self.dashboard.rows.iter().skip(offset);
+        for (y, row) in (area.top()..area.bottom()).zip(rows) {
+            if matches!(row.kind, DashboardRowKind::OwnedChild { .. }) {
+                continue;
+            }
+            let Some(item) = (self.dashboard.items.iter()).find(|item| item.folder == row.folder)
+            else {
+                continue;
+            };
+            let id = pictures::PictureId::for_linked(item.source, item.source_url.as_deref());
+            self.pictures.place(
+                &id,
+                &row.name,
+                Rect::new(area.x + GUTTER_WIDTH, y, 2, 1),
+                frame.buffer_mut(),
+                &roles,
+                pictures::PictureSize::Row,
+            );
+        }
     }
 
     /// The one time card while nothing is linked: every addon is "Not
@@ -1412,12 +1457,14 @@ impl App {
         } else {
             Span::raw(" ")
         };
-        let name_width = usize::from(columns.name.saturating_sub(1));
+        // Room for the row's picture before the name; a folder's child rows move with it.
+        let picture = usize::from(self.row_picture_columns());
+        let name_width = usize::from(columns.name.saturating_sub(1)).saturating_sub(picture);
 
         if matches!(row.kind, DashboardRowKind::OwnedChild { .. }) {
             let gutter = Line::from(vec![bar, Span::raw("    ")]);
             let name = Line::from(vec![
-                Span::raw("  "),
+                Span::raw(" ".repeat(2 + picture)),
                 Span::styled(child_row_prefix(row), Style::default().fg(roles.dim)),
                 Span::styled(
                     truncate_text(&row.name, name_width.saturating_sub(4)),
@@ -1460,10 +1507,10 @@ impl App {
         };
         let mut cells = vec![
             Cell::from(gutter),
-            Cell::from(Line::from(Span::styled(
-                truncate_text(&row.name, name_width),
-                name_style,
-            ))),
+            Cell::from(Line::from(vec![
+                Span::raw(" ".repeat(picture)),
+                Span::styled(truncate_text(&row.name, name_width), name_style),
+            ])),
         ];
         if let Some(item) = item {
             let spinner = self.spinner_frame();

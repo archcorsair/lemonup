@@ -76,6 +76,7 @@ mod install_marks;
 mod keymap;
 mod links;
 mod newer_lemonup;
+pub(crate) mod pictures;
 mod render_backup;
 mod render_config;
 mod render_dashboard;
@@ -892,6 +893,8 @@ enum ConfigField {
     ReduceMotion,
     /// Whether progress shows in the terminal's own progress bar.
     TerminalProgress,
+    /// Whether addons show the pictures their authors gave them.
+    AddonPictures,
     ShowLibs,
     ChangeGameFolder,
     SaveAddonList,
@@ -918,13 +921,14 @@ const TIME_STEPS_SECS: [u64; 9] = [60, 300, 900, 1_800, 3_600, 10_800, 21_600, 4
 impl ConfigField {
     /// Every row in the order Settings shows them: first the ones all
     /// games share, then the ones of the game in use.
-    const ALL: [Self; 18] = [
+    const ALL: [Self; 19] = [
         Self::WagoApiKey,
         Self::GithubToken,
         Self::Theme,
         Self::SimpleSymbols,
         Self::ReduceMotion,
         Self::TerminalProgress,
+        Self::AddonPictures,
         Self::AutoCheckEnabled,
         Self::AutoCheckInterval,
         Self::CheckInterval,
@@ -955,6 +959,7 @@ impl ConfigField {
             Self::SimpleSymbols => "Simple symbols",
             Self::ReduceMotion => "Reduce motion",
             Self::TerminalProgress => "Terminal progress bar",
+            Self::AddonPictures => "Addon pictures",
             Self::ShowLibs => "Start with folders shown",
             Self::ChangeGameFolder => "Change game folder…",
             Self::SaveAddonList => "Export addon list to a file…",
@@ -973,6 +978,7 @@ impl ConfigField {
             | Self::SimpleSymbols
             | Self::ReduceMotion
             | Self::TerminalProgress
+            | Self::AddonPictures
             | Self::ShowLibs => ConfigRowKind::Toggle,
             Self::AutoCheckInterval
             | Self::CheckInterval
@@ -1228,6 +1234,9 @@ impl ConfigPaneState {
             }
             ConfigField::TerminalProgress => {
                 draft.terminal_progress = !draft.terminal_progress;
+            }
+            ConfigField::AddonPictures => {
+                draft.addon_pictures = !draft.addon_pictures;
             }
             ConfigField::ShowLibs => {
                 draft.show_libs = !draft.show_libs;
@@ -3567,6 +3576,8 @@ pub struct App {
     find: FindState,
     /// A newer LemonUp on GitHub, and this launch's look for one.
     newer_lemonup: newer_lemonup::NewerLemonupState,
+    /// Addons' pictures: what the terminal draws, the ones kept and the ones on their way.
+    pictures: pictures::Pictures,
 }
 
 impl App {
@@ -3679,6 +3690,7 @@ impl App {
         let (games_tx, games_rx) = mpsc::unbounded_channel();
         let roots = paths.roots.clone();
         let newer_lemonup = newer_lemonup::NewerLemonupState::read(&roots);
+        let pictures = pictures::Pictures::new(&roots.cache_dir);
         let games = GamesState {
             games: games::read_games(&roots, &runtime.profile_name).unwrap_or_default(),
             ..GamesState::default()
@@ -3768,6 +3780,7 @@ impl App {
             games_rx,
             find: FindState::default(),
             newer_lemonup,
+            pictures,
         };
         app.status_line = app.initial_status_line();
         if let Some(notice) = binding_notice {
@@ -3916,6 +3929,11 @@ impl App {
         }
 
         if self.suggestions_spinning() {
+            return true;
+        }
+
+        // A picture on its way lands on a tick.
+        if self.pictures_on() && self.pictures.loading() {
             return true;
         }
 
@@ -7902,12 +7920,30 @@ impl App {
         self.note_question_shown(Instant::now());
         self.search_marquee_live.set(false);
         self.newer_lemonup.badge_drawn.set(false);
+        let flavor = self.search_flavor();
+        self.pictures.set_source(self.wago_api_key.clone(), flavor);
+        let area = frame.area();
+        self.pictures.begin_frame((area.width, area.height));
         if self.shell_mode == ShellMode::Dashboard {
             self.draw_dashboard_frame(frame);
         } else {
             self.draw_setup_frame(frame);
         }
+        // Before the theme's last touches, so the boxes get them too. A picture's colors are
+        // in its own cells' text, which those leave alone.
+        self.pictures
+            .finish_frame(frame.buffer_mut(), &self.ui_theme.roles);
         self.ui_theme.finish_frame(frame.buffer_mut());
+    }
+
+    /// Asks the terminal whether it draws pictures. Once, after the terminal starts.
+    pub fn detect_pictures(&mut self) {
+        self.pictures.detect(|name| std::env::var(name).ok());
+    }
+
+    /// Whether addons show pictures: the terminal draws them and the setting is on.
+    fn pictures_on(&self) -> bool {
+        self.config_pane.draft.addon_pictures && self.pictures.support() == pictures::Support::Kitty
     }
 
     /// The links in a drawn frame to write as links again: only where the terminal has links,
@@ -7942,14 +7978,16 @@ impl App {
     }
 
     /// A Look setting that the terminal decides right now: Theme while
-    /// `NO_COLOR` is set, Simple symbols while the locale is not UTF-8, and the terminal
-    /// progress bar in a terminal that draws none.
+    /// `NO_COLOR` is set, Simple symbols while the locale is not UTF-8, the terminal
+    /// progress bar in a terminal that draws none, and addon pictures in one that can't
+    /// show them.
     fn look_setting_forced(&self, field: ConfigField) -> bool {
         let display = self.runtime.display;
         match field {
             ConfigField::Theme => display.no_color,
             ConfigField::SimpleSymbols => !display.utf8,
             ConfigField::TerminalProgress => !display.progress_bar,
+            ConfigField::AddonPictures => self.pictures.support() != pictures::Support::Kitty,
             _ => false,
         }
     }
@@ -8627,6 +8665,10 @@ impl App {
             ConfigField::SimpleSymbols => on_off(draft.simple_symbols || !display.utf8).to_string(),
             ConfigField::TerminalProgress => {
                 on_off(draft.terminal_progress && display.progress_bar).to_string()
+            }
+            ConfigField::AddonPictures => {
+                on_off(draft.addon_pictures && self.pictures.support() == pictures::Support::Kitty)
+                    .to_string()
             }
             ConfigField::WagoApiKey if self.wago_key_from_environment(draft) => {
                 "From WAGO_API_KEY".to_string()
@@ -10202,6 +10244,7 @@ fn config_value_text(draft: &AppConfig, field: ConfigField) -> String {
         ConfigField::Theme => theme_name(draft.theme).to_string(),
         ConfigField::SimpleSymbols => on_off(draft.simple_symbols).to_string(),
         ConfigField::TerminalProgress => on_off(draft.terminal_progress).to_string(),
+        ConfigField::AddonPictures => on_off(draft.addon_pictures).to_string(),
         ConfigField::ReduceMotion => on_off(draft.reduce_motion).to_string(),
         ConfigField::ShowLibs => on_off(draft.show_libs).to_string(),
         ConfigField::ChangeGameFolder | ConfigField::SaveAddonList | ConfigField::LoadAddonList => {
@@ -10484,6 +10527,7 @@ mod tests {
     mod find_sheet;
     mod install_marks;
     mod newer_lemonup;
+    mod pictures;
     mod sheet_mouse;
     mod source_pauses;
     mod suggestions;
@@ -10649,6 +10693,9 @@ mod tests {
             games_rx: mpsc::unbounded_channel().1,
             find: crate::app::FindState::default(),
             newer_lemonup: crate::app::newer_lemonup::NewerLemonupState::with(None),
+            pictures: crate::app::pictures::Pictures::new(
+                &std::env::temp_dir().join("lemonup-test-roots/cache"),
+            ),
         }
     }
 
@@ -13685,7 +13732,7 @@ mod tests {
     fn settings_explains_a_wago_key_from_the_environment() {
         let (mut app, _temp) = app_with_environment_wago_key("ENVKEY1234567890");
         select_config_field(&mut app, ConfigField::WagoApiKey);
-        let wide = render_rows(&mut app, 120, 36).join("\n");
+        let wide = render_rows(&mut app, 120, 37).join("\n");
         assert!(wide.contains("WAGO_API_KEY environment variable"), "{wide}");
         assert!(wide.contains("A key you save here is used"), "{wide}");
         let narrow = render_rows(&mut app, 80, 24).join("\n");
@@ -13708,7 +13755,7 @@ mod tests {
 
         app.config_pane.draft.github_token = Some(secret.to_string());
         open_overlay(&mut app, DetailMode::Config, OverlayKind::Config);
-        for (width, height) in [(80, 24), (120, 36)] {
+        for (width, height) in [(80, 24), (120, 37)] {
             let rows = render_rows(&mut app, width, height);
             let text = rows.join("\n");
             let at = |label: &str| rows.iter().position(|row| row.contains(label));
@@ -13723,18 +13770,18 @@ mod tests {
         apply_all(&mut app, AppMessage::ConfigToggleSelected);
         assert!(app.config_pane.edit.is_some());
         type_text(&mut app, "XYZ");
-        for (width, height) in [(80, 24), (120, 36)] {
+        for (width, height) in [(80, 24), (120, 37)] {
             let text = render_rows(&mut app, width, height).join("\n");
             assert!(!text.contains(secret), "{text}");
             assert!(!text.contains("XYZ"), "{text}");
             assert!(text.contains(&"•".repeat(secret.len() + 3)), "{text}");
         }
-        let wide = render_rows(&mut app, 120, 36).join("\n");
+        let wide = render_rows(&mut app, 120, 37).join("\n");
         assert!(wide.contains("An empty box removes the token."), "{wide}");
 
         app.config_pane.draft.github_token = None;
         app.config_pane.edit = None;
-        let rows = render_rows(&mut app, 120, 36);
+        let rows = render_rows(&mut app, 120, 37);
         let row = rows.iter().find(|row| row.contains("GitHub token"));
         assert!(row.expect("row").contains("Not set"), "{rows:?}");
     }
@@ -13747,7 +13794,7 @@ mod tests {
         open_overlay(&mut app, DetailMode::Config, OverlayKind::Config);
         select_config_field(&mut app, ConfigField::GithubToken);
         // At 80x24 the row has room only for its one-line explanation, which has no link.
-        for (width, height) in [(120, 36), (160, 48)] {
+        for (width, height) in [(120, 37), (160, 48)] {
             let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("terminal");
             terminal.draw(|frame| app.draw(frame)).expect("draw");
             let buffer = terminal.backend().buffer().clone();
@@ -13823,7 +13870,7 @@ mod tests {
 
         app.apply(AppAction::SetInspectOverlay(true));
         // The sheet at 80x24, the docked panel at 120 (where the address wraps) and wider.
-        for (width, height) in [(80, 24), (120, 36), (160, 48)] {
+        for (width, height) in [(80, 24), (120, 37), (160, 48)] {
             let found = links_at(&mut app, width, height);
             assert!(!found.is_empty(), "{width}x{height}");
             assert!(
@@ -13836,7 +13883,7 @@ mod tests {
                 "{width}x{height}"
             );
         }
-        assert!(links_at(&mut app, 120, 36).len() > 1, "wraps when docked");
+        assert!(links_at(&mut app, 120, 37).len() > 1, "wraps when docked");
 
         // Not under a question, where Details is dimmed.
         app.dashboard
@@ -13860,7 +13907,7 @@ mod tests {
         app.config_pane.draft.github_token = None;
         open_overlay(&mut app, DetailMode::Config, OverlayKind::Config);
         select_config_field(&mut app, ConfigField::GithubToken);
-        let wide = render_rows(&mut app, 120, 36).join("\n");
+        let wide = render_rows(&mut app, 120, 37).join("\n");
         assert!(
             wide.contains("Optional: raises GitHub's limit from 60 to 5,000 requests an hour."),
             "{wide}"
@@ -13900,12 +13947,12 @@ mod tests {
         app.github_env_var = Some("GH_TOKEN");
         open_overlay(&mut app, DetailMode::Config, OverlayKind::Config);
         select_config_field(&mut app, ConfigField::GithubToken);
-        for (width, height) in [(80, 24), (120, 36)] {
+        for (width, height) in [(80, 24), (120, 37)] {
             let rows = render_rows(&mut app, width, height);
             let row = rows.iter().find(|row| row.contains("GitHub token"));
             assert!(row.expect("row").contains("From GH_TOKEN"), "{rows:?}");
         }
-        let wide = render_rows(&mut app, 120, 36).join("\n");
+        let wide = render_rows(&mut app, 120, 37).join("\n");
         assert!(wide.contains("GH_TOKEN environment variable"), "{wide}");
         let long = app.config_description_text(ConfigField::GithubToken, false, 200, true);
         assert_eq!(
@@ -20078,7 +20125,7 @@ pick = "A Pick from TukUI."
                 select_field(&mut app, ConfigField::Theme);
                 press_key(&mut app, KeyCode::Right);
                 assert_eq!(app.config_pane.draft.theme, ThemeMode::Dark);
-                let rows = render_rows(&mut app, 138, 36);
+                let rows = render_rows(&mut app, 138, 37);
                 assert!(row_with(&rows, "Theme").contains("Terminal"));
                 assert!(rows.join("\n").contains("NO_COLOR is set now."));
             }
@@ -20646,8 +20693,9 @@ pick = "A Pick from TukUI."
             assert_eq!((placed.outer.y, placed.outer.bottom()), (0, 28));
             assert_eq!(placed.body.height, 24);
 
-            // Drawn: the header and the status and key lines stay visible.
-            for (width, height) in [(120, 30), (138, 36)] {
+            // Drawn: the header and the status and key lines stay visible. Settings, the
+            // tallest, fits under the header from 31 rows.
+            for (width, height) in [(120, 31), (138, 36)] {
                 for open in [
                     open_config as fn(&mut App),
                     open_backups_empty,
