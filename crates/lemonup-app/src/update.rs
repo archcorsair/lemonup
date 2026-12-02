@@ -774,12 +774,16 @@ where
                     continue;
                 }
             };
+            // Files installed for another game than the folder runs now are replaced
+            // whatever the versions say: the same version has other files for this game.
+            // A row no scan has seen since the folder changed still has the old game.
+            let for_another_game = addon.files_for_another_game_than(flavor).is_some();
             let prepared = prepare(PrepareRequest {
                 addon: addon.clone(),
                 client,
                 flavor,
                 wago_api_key: api_key,
-                force,
+                force: force || for_another_game,
                 dry_run,
             });
             let task = spawn_prepare(&mut join_set, limits, &started_tx, index, addon, prepared);
@@ -1538,6 +1542,28 @@ pub(crate) fn determine_update_status(addon: &AddonRecord) -> (UpdateStatus, Opt
         );
     }
 
+    // The AddOns folder runs another game than the one the files were installed for (a Classic
+    // folder moved to a new expansion). Whatever the versions say, the source's files for this
+    // game are the update. A scan forgot the old game's check, so a remote version here is
+    // what the source has for this game.
+    if let Some(files_game) = addon.files_for_another_game() {
+        let checked = addon
+            .remote_version
+            .as_deref()
+            .is_some_and(|remote| !remote.trim().is_empty());
+        return if checked {
+            (
+                UpdateStatus::UpdateAvailable,
+                Some(format!(
+                    "the installed files are for {}",
+                    lemonup_core::profiles::game_name(files_game)
+                )),
+            )
+        } else {
+            (UpdateStatus::Unknown, Some("not checked yet".to_string()))
+        };
+    }
+
     if addon.source == lemonup_core::SourceKind::GitHub {
         return determine_github_update_status(addon);
     }
@@ -1753,6 +1779,7 @@ pub(crate) fn build_managed_update_record(
         toc_overrides: existing.toc_overrides.clone(),
         source_name: existing.source_name.clone(),
         release_tag: existing.release_tag.clone(),
+        installed_for: existing.installed_for,
         unrecognized: existing.unrecognized.clone(),
     };
     refreshed.set_managed_owned_folders(existing.owned_folders.clone());
@@ -2568,6 +2595,68 @@ mod tests {
         addon.remote_version = Some("20241118".to_string());
         assert_eq!(
             determine_update_status(&addon).0,
+            UpdateStatus::UpdateAvailable
+        );
+    }
+
+    #[test]
+    fn files_installed_for_another_game_are_an_update_whatever_the_versions_say() {
+        // Installed while the folder ran TBC, and the folder runs Wrath now.
+        let moved = |source| {
+            let mut addon = AddonRecord::new("Foo", "Foo", source);
+            addon.flavor = lemonup_core::GameFlavor::Wrath;
+            addon.installed_for = Some(lemonup_core::GameFlavor::Tbc);
+            addon.version = Some("1.0".to_string());
+            addon.release_tag = Some("1.0".to_string());
+            addon
+        };
+
+        // Wago.io and GitHub have files for each game.
+        for source in [SourceKind::Wago, SourceKind::GitHub] {
+            let mut addon = moved(source);
+
+            // Nothing was asked of the source for Wrath yet.
+            let (status, message) = determine_update_status(&addon);
+            assert_eq!(status, UpdateStatus::Unknown, "{source:?}");
+            assert_eq!(message.as_deref(), Some("not checked yet"));
+
+            // The source has the same version for Wrath, a newer one, or an older one.
+            for remote in ["1.0", "1.1", "0.9"] {
+                addon.remote_version = Some(remote.to_string());
+                let (status, message) = determine_update_status(&addon);
+                assert_eq!(status, UpdateStatus::UpdateAvailable, "{source:?} {remote}");
+                assert_eq!(
+                    message.as_deref(),
+                    Some("the installed files are for TBC Anniversary")
+                );
+            }
+
+            // Once the update installed Wrath's files, versions decide again.
+            addon.installed_for = Some(lemonup_core::GameFlavor::Wrath);
+            addon.remote_version = Some("1.0".to_string());
+            assert_eq!(
+                determine_update_status(&addon).0,
+                UpdateStatus::UpToDate,
+                "{source:?}"
+            );
+        }
+
+        // WoWInterface and TukUI have one download, whatever the game: versions decide.
+        for source in [SourceKind::WowInterface, SourceKind::Tukui] {
+            let mut addon = moved(source);
+            addon.remote_version = Some("1.0".to_string());
+            assert_eq!(
+                determine_update_status(&addon).0,
+                UpdateStatus::UpToDate,
+                "{source:?}"
+            );
+        }
+
+        // A "Not linked" addon has no files LemonUp chose.
+        let mut manual = moved(SourceKind::Manual);
+        manual.remote_version = Some("1.0".to_string());
+        assert_ne!(
+            determine_update_status(&manual).0,
             UpdateStatus::UpdateAvailable
         );
     }
@@ -3546,6 +3635,60 @@ mod tests {
 
     fn stored(database: &StateDatabase, folder: &str) -> Option<AddonRecord> {
         database.get_addon_by_folder(folder).expect("get addon")
+    }
+
+    /// The folder of these tests runs Retail. An addon whose files were installed for
+    /// another game is downloaded again even when the versions are the same.
+    #[tokio::test]
+    async fn an_update_replaces_files_installed_for_another_game_at_the_same_version() {
+        let temp = tempdir().expect("tempdir");
+        let (addon_dir, mut database) =
+            linked_addons(&temp, &["Moved", "Here", "Old", "Stale", "OneFile"], &[]);
+        let (retail, mists) = (
+            lemonup_core::GameFlavor::Retail,
+            lemonup_core::GameFlavor::Mists,
+        );
+        for (folder, source, row_game, installed_for) in [
+            ("Moved", SourceKind::GitHub, retail, Some(mists)),
+            ("Here", SourceKind::GitHub, retail, Some(retail)),
+            // A row from before LemonUp noted the game.
+            ("Old", SourceKind::GitHub, retail, None),
+            // No scan has seen the row since the folder changed game.
+            ("Stale", SourceKind::GitHub, mists, None),
+            // WoWInterface has one download, whatever the game.
+            ("OneFile", SourceKind::WowInterface, retail, Some(mists)),
+        ] {
+            let mut addon = stored(&database, folder).expect("row");
+            addon.source = source;
+            addon.flavor = row_game;
+            addon.installed_for = installed_for;
+            database.upsert_addon(&addon).expect("seed game");
+        }
+        let forced = Arc::new(std::sync::Mutex::new(Vec::new()));
+
+        let noted = Arc::clone(&forced);
+        update_with(
+            &mut database,
+            &addon_dir,
+            &[],
+            false,
+            move |request| {
+                assert_eq!(request.flavor, lemonup_core::GameFlavor::Retail);
+                if request.force {
+                    noted
+                        .lock()
+                        .expect("lock")
+                        .push(request.addon.folder.clone());
+                }
+                async { Ok(up_to_date()) }
+            },
+            &mut Vec::new(),
+        )
+        .await;
+
+        let mut forced = forced.lock().expect("lock").clone();
+        forced.sort();
+        assert_eq!(forced, vec!["Moved".to_string(), "Stale".to_string()]);
     }
 
     /// Three downloads that each wait for the other two: only downloads that run at the

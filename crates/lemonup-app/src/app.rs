@@ -1473,6 +1473,10 @@ struct DashboardItem {
     interface: Option<String>,
     git_commit: Option<String>,
     release_tag: Option<String>,
+    /// The game its folder runs, and the game its files were installed for; see
+    /// `AddonRecord::files_for_another_game`.
+    flavor: GameFlavor,
+    installed_for: Option<GameFlavor>,
     remote_version: Option<String>,
     installed_at: OffsetDateTime,
     updated_at: OffsetDateTime,
@@ -1665,6 +1669,8 @@ impl DashboardState {
                     interface: addon.interface,
                     git_commit: addon.git_commit,
                     release_tag: addon.release_tag,
+                    flavor: addon.flavor,
+                    installed_for: addon.installed_for,
                     remote_version: addon.remote_version,
                     installed_at: addon.installed_at,
                     updated_at: addon.updated_at,
@@ -9999,6 +10005,8 @@ fn dashboard_item_to_addon_record(item: &DashboardItem) -> AddonRecord {
     addon.remote_version = item.remote_version.clone();
     addon.git_commit = item.git_commit.clone();
     addon.release_tag = item.release_tag.clone();
+    addon.flavor = item.flavor;
+    addon.installed_for = item.installed_for;
     addon.last_checked_at = item.last_checked_at;
     addon
 }
@@ -16832,6 +16840,80 @@ pick = "A Pick from TukUI."
                 .iter()
                 .any(|action| matches!(action, AppAction::StartDashboardUpdateSelected { .. }))
         );
+    }
+
+    #[test]
+    fn update_all_targets_an_addon_whose_files_are_for_another_game() {
+        let mut app = app_for_tests(ShellMode::Dashboard);
+        app.effective_addon_dir = Some(PathBuf::from("C:\\Sandbox\\AddOns"));
+        // The same version at the source, but the files were installed for TBC and the
+        // folder runs Wrath now.
+        let mut moved = versioned(SourceKind::Wago, "1.0", Some("1.0"));
+        moved.name = "Moved".to_string();
+        moved.folder = "Moved".to_string();
+        moved.flavor = lemonup_core::GameFlavor::Wrath;
+        moved.installed_for = Some(lemonup_core::GameFlavor::Tbc);
+        let mut here = versioned(SourceKind::Wago, "2.0", Some("2.0"));
+        here.flavor = lemonup_core::GameFlavor::Wrath;
+        here.installed_for = Some(lemonup_core::GameFlavor::Wrath);
+        app.dashboard = DashboardState::from_addons(vec![moved, here]);
+
+        let statuses = app
+            .dashboard
+            .items
+            .iter()
+            .map(|item| {
+                (
+                    item.folder.as_str(),
+                    super::dashboard_item_update_status(item),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            statuses,
+            vec![
+                ("Moved", lemonup_core::UpdateStatus::UpdateAvailable),
+                ("Addon", lemonup_core::UpdateStatus::UpToDate),
+            ]
+        );
+        let actions = app.update(AppMessage::DashboardRunUpdateAll);
+        let folders = actions.iter().find_map(|action| match action {
+            AppAction::StartDashboardUpdateSelected { folders, .. } => Some(folders.clone()),
+            _ => None,
+        });
+        assert_eq!(folders, Some(vec!["Moved".to_string()]));
+        // The row Details and an update work from says the same.
+        let files_for = app
+            .dashboard
+            .items
+            .iter()
+            .map(|item| super::dashboard_item_to_addon_record(item).files_for_another_game())
+            .collect::<Vec<_>>();
+        assert_eq!(files_for, vec![Some(lemonup_core::GameFlavor::Tbc), None]);
+
+        // Details says why the same version is an update, and only for that addon.
+        let why =
+            "Your files are for TBC Anniversary. The update installs the ones for Wrath Classic.";
+        for (folder, said) in [("Moved", true), ("Addon", false)] {
+            let index = app
+                .dashboard
+                .rows
+                .iter()
+                .position(|row| row.folder == folder)
+                .expect("row");
+            app.dashboard.list_state.select(Some(index));
+            app.apply(AppAction::SetInspectOverlay(true));
+            for (width, height) in [(80, 24), (140, 40)] {
+                // The sentence wraps, so it is read with the line breaks and the panel's
+                // edge taken out.
+                let text = render_rows(&mut app, width, height)
+                    .join(" ")
+                    .replace('│', " ");
+                let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                assert_eq!(text.contains(why), said, "{folder} {width}: {text}");
+            }
+            app.apply(AppAction::SetInspectOverlay(false));
+        }
     }
 
     #[test]

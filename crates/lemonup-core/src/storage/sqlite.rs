@@ -21,7 +21,7 @@ pub struct StateDatabase {
 
 const BOUND_ADDON_DIR_KEY: &str = "bound_addon_dir";
 /// The `addons` schema this version creates and migrates to (`PRAGMA user_version`).
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 
 /// How long a connection waits for another process's write lock before failing, so a
 /// TUI session and a scheduled `lemonup sync` overlap instead of erroring with
@@ -95,8 +95,9 @@ impl StateDatabase {
 
     /// The addons the database at `path` lists, read without creating or modifying anything:
     /// a missing file, or one without the addons table, lists none. The database is not
-    /// migrated, so one from before schema version 4 lists its addons without source names, and
-    /// one from before version 5 without release tags.
+    /// migrated, so one from before schema version 4 lists its addons without source names, one
+    /// from before version 5 without release tags, and one from before version 6 without the
+    /// game their files are for.
     pub fn read_addons(path: &Path) -> Result<Vec<AddonRecord>> {
         Ok(Self::read_addons_waiting(path, BUSY_TIMEOUT)?.unwrap_or_default())
     }
@@ -127,7 +128,8 @@ impl StateDatabase {
         };
         let source_name = column_or_null("source_name")?;
         let release_tag = column_or_null("release_tag")?;
-        match Self::select_addons(&connection, source_name, release_tag) {
+        let installed_for = column_or_null("installed_for")?;
+        match Self::select_addons(&connection, source_name, release_tag, installed_for) {
             Ok(addons) => Ok(Some(addons)),
             Err(LemonupError::Sqlite(rusqlite::Error::SqliteFailure(_, Some(message))))
                 if message.contains("no such table") =>
@@ -200,7 +202,7 @@ impl StateDatabase {
                 version, git_commit, author, interface, source, source_url,
                 required_deps, optional_deps, embedded_libs,
                 installed_at, updated_at, last_checked_at, remote_version, toc_overrides,
-                source_name, release_tag
+                source_name, release_tag, installed_for
              FROM addons
              WHERE folder = ?1",
         )?;
@@ -703,9 +705,10 @@ impl StateDatabase {
                     remote_version TEXT,
                     toc_overrides TEXT,
                     source_name TEXT,
-                    release_tag TEXT
+                    release_tag TEXT,
+                    installed_for TEXT
                 );
-                PRAGMA user_version = 5;
+                PRAGMA user_version = 6;
                 ",
             )?;
             return Ok(());
@@ -757,19 +760,31 @@ impl StateDatabase {
                 ",
             )?;
         }
+
+        // Version 6 remembers the game each linked addon's files are for. It starts empty: the
+        // next scan fills it in with the game the AddOns folder ran until now.
+        if (1..=5).contains(&user_version) {
+            connection.execute_batch(
+                "
+                ALTER TABLE addons ADD COLUMN installed_for TEXT;
+                PRAGMA user_version = 6;
+                ",
+            )?;
+        }
         Ok(())
     }
 
     fn list_addons_from_connection(connection: &Connection) -> Result<Vec<AddonRecord>> {
-        Self::select_addons(connection, "source_name", "release_tag")
+        Self::select_addons(connection, "source_name", "release_tag", "installed_for")
     }
 
-    /// Every row, with `source_name` and `release_tag` read from the expressions given (`NULL`
-    /// for a database from before the column).
+    /// Every row, with `source_name`, `release_tag` and `installed_for` read from the
+    /// expressions given (`NULL` for a database from before the column).
     fn select_addons(
         connection: &Connection,
         source_name: &str,
         release_tag: &str,
+        installed_for: &str,
     ) -> Result<Vec<AddonRecord>> {
         let mut statement = connection.prepare(&format!(
             "SELECT
@@ -777,7 +792,7 @@ impl StateDatabase {
                 version, git_commit, author, interface, source, source_url,
                 required_deps, optional_deps, embedded_libs,
                 installed_at, updated_at, last_checked_at, remote_version, toc_overrides,
-                {source_name}, {release_tag}
+                {source_name}, {release_tag}, {installed_for}
              FROM addons
              ORDER BY name ASC"
         ))?;
@@ -816,8 +831,8 @@ impl StateDatabase {
                 version, git_commit, author, interface, source, source_url,
                 required_deps, optional_deps, embedded_libs,
                 installed_at, updated_at, last_checked_at, remote_version, toc_overrides,
-                source_name, release_tag
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)
+                source_name, release_tag, installed_for
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)
              ON CONFLICT(folder) DO UPDATE SET
                 name = excluded.name,
                 owned_folders = excluded.owned_folders,
@@ -839,6 +854,7 @@ impl StateDatabase {
                 last_checked_at = excluded.last_checked_at,
                 remote_version = excluded.remote_version,
                 release_tag = excluded.release_tag,
+                installed_for = CASE WHEN ?25 THEN installed_for ELSE excluded.installed_for END,
                 source_name = CASE
                     WHEN excluded.source = source
                         AND (excluded.source_url IS NULL OR source_url IS NULL
@@ -870,6 +886,9 @@ impl StateDatabase {
                 toc_overrides,
                 addon.source_name,
                 addon.release_tag,
+                addon.installed_for.map(serialize_flavor),
+                // A row kept as a newer LemonUp wrote it keeps the game its files are for too.
+                kept.is_some(),
             ],
         )?;
 
@@ -948,6 +967,11 @@ impl StateDatabase {
                 .unwrap_or_default(),
             source_name: row.get(22)?,
             release_tag: row.get(23)?,
+            // A game this version does not know reads as not known; the next scan fills it in.
+            installed_for: row
+                .get::<_, Option<String>>(24)?
+                .as_deref()
+                .and_then(parse_flavor),
             unrecognized: any_unrecognized.then_some(unrecognized),
         })
     }
@@ -1033,6 +1057,14 @@ fn merge_scanned_addon(
     let toc_overrides = existing
         .map(|addon| addon.toc_overrides.clone())
         .unwrap_or_default();
+    // A scan installs nothing, so the game a linked addon's files are for stays as stored. A
+    // row from before the column gets the game its folder ran until now.
+    let linked = existing.filter(|_| merged_source != SourceKind::Manual);
+    let installed_for = linked.map(|addon| addon.installed_for.unwrap_or(addon.flavor));
+    // The folder runs another game than at the last scan (a Classic folder moved to a new
+    // expansion). What the last check found was for the old game, so it is forgotten: the
+    // list says "Not checked yet" until a check asks the source for this game.
+    let game_changed = linked.is_some_and(|addon| addon.flavor != scanned_addon.flavor);
     AddonRecord {
         id: existing.and_then(|addon| addon.id),
         // An addon with a Title override is listed under it, the same as after an update.
@@ -1071,8 +1103,12 @@ fn merge_scanned_addon(
         embedded_libs: scanned_addon.embedded_libs.clone(),
         installed_at: existing.map(|addon| addon.installed_at).unwrap_or(now),
         updated_at: now,
-        last_checked_at: existing.and_then(|addon| addon.last_checked_at),
-        remote_version: existing.and_then(|addon| addon.remote_version.clone()),
+        last_checked_at: existing
+            .filter(|_| !game_changed)
+            .and_then(|addon| addon.last_checked_at),
+        remote_version: existing
+            .filter(|_| !game_changed)
+            .and_then(|addon| addon.remote_version.clone()),
         toc_overrides,
         // A scan reads only the TOC files; the source's name stays as stored, unless the row
         // stops being linked to that source.
@@ -1083,6 +1119,7 @@ fn merge_scanned_addon(
         release_tag: existing
             .filter(|addon| addon.source == merged_source)
             .and_then(|addon| addon.release_tag.clone()),
+        installed_for,
         unrecognized: existing.and_then(|addon| addon.unrecognized.clone()),
     }
 }
@@ -1298,6 +1335,10 @@ fn merge_managed_addon(
         }),
         // An install or update says which release it installed, if any.
         release_tag: incoming.release_tag.clone(),
+        // And which game its files are for: the game of the record, which an install, an
+        // update or a link builds for the game the folder runs. An undone delete brings its
+        // own value back.
+        installed_for: incoming.installed_for.or(Some(incoming.flavor)),
         unrecognized: incoming
             .unrecognized
             .clone()
@@ -3383,7 +3424,7 @@ mod tests {
     }
 
     #[test]
-    fn fresh_database_is_schema_version_5() {
+    fn fresh_database_is_schema_version_6() {
         let temp = tempdir().expect("tempdir");
         let path = temp.path().join("state.sqlite");
         let database = StateDatabase::open(&path).expect("open db");
@@ -3393,7 +3434,7 @@ mod tests {
         addon.release_tag = Some("v1.0".to_string());
         database.upsert_addon(&addon).expect("upsert");
         drop(database);
-        assert_eq!(user_version(&path), 5);
+        assert_eq!(user_version(&path), 6);
         let reopened = StateDatabase::open(&path).expect("reopen");
         let stored = reopened
             .get_addon_by_folder("Foo")
@@ -3427,13 +3468,13 @@ mod tests {
     }
 
     #[test]
-    fn a_version_4_database_migrates_to_5_and_keeps_its_rows() {
+    fn a_version_4_database_migrates_to_6_and_keeps_its_rows() {
         let temp = tempdir().expect("tempdir");
         let path = temp.path().join("v4.sqlite");
         seed_v4_database(&path);
 
         let database = StateDatabase::open(&path).expect("migrate");
-        assert_eq!(user_version(&path), 5);
+        assert_eq!(user_version(&path), 6);
         let mut stored = database
             .get_addon_by_folder("Foo")
             .expect("get")
@@ -3492,6 +3533,207 @@ mod tests {
             .expect("row");
         assert_eq!(stored.release_tag.as_deref(), Some("v1.0"));
         assert_eq!(stored.installed_release_tag(), None);
+    }
+
+    /// Creates a schema version 5 database at `path` with one Wago.io row, `Foo`, for TBC.
+    fn seed_v5_database(path: &std::path::Path) {
+        let raw = rusqlite::Connection::open(path).expect("open raw");
+        raw.execute_batch(&format!(
+            "{}
+             INSERT INTO addons (name, folder, owned_folders, ownership_source, kind, kind_override, flavor, version, source, required_deps, optional_deps, embedded_libs, installed_at, updated_at, remote_version, last_checked_at)
+             VALUES ('Foo', 'Foo', '[]', 'managed', 'addon', 0, 'tbc', '1.0', 'wago', '[]', '[]', '[]', 1, 1, '1.0', 1795121719);
+             PRAGMA user_version = 5;",
+            v3_addons_table().replace(
+                "toc_overrides TEXT",
+                "toc_overrides TEXT, source_name TEXT, release_tag TEXT"
+            )
+        ))
+        .expect("seed v5 database");
+    }
+
+    #[test]
+    fn a_version_5_database_migrates_to_6_and_keeps_its_rows() {
+        let temp = tempdir().expect("tempdir");
+        let path = temp.path().join("v5.sqlite");
+        seed_v5_database(&path);
+
+        // Another profile's list is read without migrating it.
+        let addons = StateDatabase::read_addons(&path).expect("read v5");
+        assert_eq!(addons.len(), 1);
+        assert_eq!(addons[0].installed_for, None);
+        assert_eq!(user_version(&path), 5, "reading must not migrate");
+
+        let database = StateDatabase::open(&path).expect("migrate");
+        assert_eq!(user_version(&path), 6);
+        let stored = database
+            .get_addon_by_folder("Foo")
+            .expect("get")
+            .expect("row");
+        assert_eq!(stored.flavor, GameFlavor::Tbc);
+        assert_eq!(stored.installed_for, None);
+        assert_eq!(stored.files_for_another_game(), None);
+        // The last check stays: the game did not change.
+        assert_eq!(stored.remote_version.as_deref(), Some("1.0"));
+        assert!(stored.last_checked_at.is_some());
+    }
+
+    fn scanned_for(folder: &str, game: GameFlavor) -> ScannedAddon {
+        ScannedAddon {
+            flavor: game,
+            ..scanned_with(folder, Some("1.0"), None)
+        }
+    }
+
+    /// `Foo` from Wago.io, installed while the AddOns folder ran TBC and checked there.
+    fn linked_for_tbc(database: &mut StateDatabase) {
+        // As a source's install builds it: for the game the folder runs.
+        let mut addon = AddonRecord::new("Foo", "Foo", SourceKind::Wago);
+        addon.flavor = GameFlavor::Tbc;
+        addon.version = Some("1.0".to_string());
+        database.record_managed_addon(&addon).expect("install");
+        database
+            .record_check_result(&addon, Some("1.0"), None, None, OffsetDateTime::now_utc())
+            .expect("check")
+            .expect("row checked");
+    }
+
+    fn stored(database: &StateDatabase, folder: &str) -> AddonRecord {
+        database
+            .get_addon_by_folder(folder)
+            .expect("get")
+            .expect("row")
+    }
+
+    #[test]
+    fn a_scan_as_another_game_keeps_the_game_the_files_are_for_and_forgets_the_check() {
+        let temp = tempdir().expect("tempdir");
+        let mut database = StateDatabase::open(temp.path().join("state.sqlite")).expect("open db");
+        linked_for_tbc(&mut database);
+        database
+            .upsert_addon(&AddonRecord::new("Mine", "Mine", SourceKind::Manual))
+            .expect("not linked");
+
+        // The same game: nothing to forget.
+        database
+            .reconcile_scanned_addons(&[
+                scanned_for("Foo", GameFlavor::Tbc),
+                scanned_for("Mine", GameFlavor::Tbc),
+            ])
+            .expect("scan as TBC");
+        let foo = stored(&database, "Foo");
+        assert_eq!(foo.installed_for, Some(GameFlavor::Tbc));
+        assert_eq!(foo.files_for_another_game(), None);
+        assert_eq!(foo.remote_version.as_deref(), Some("1.0"));
+        assert!(foo.last_checked_at.is_some());
+
+        // The folder moved to Wrath.
+        for _ in 0..2 {
+            database
+                .reconcile_scanned_addons(&[
+                    scanned_for("Foo", GameFlavor::Wrath),
+                    scanned_for("Mine", GameFlavor::Wrath),
+                ])
+                .expect("scan as Wrath");
+            let foo = stored(&database, "Foo");
+            assert_eq!(foo.source, SourceKind::Wago, "still linked");
+            assert_eq!(foo.flavor, GameFlavor::Wrath);
+            assert_eq!(foo.installed_for, Some(GameFlavor::Tbc));
+            assert_eq!(foo.files_for_another_game(), Some(GameFlavor::Tbc));
+            assert_eq!(foo.remote_version, None);
+            assert_eq!(foo.last_checked_at, None);
+            // A "Not linked" addon has no files LemonUp chose.
+            let mine = stored(&database, "Mine");
+            assert_eq!(mine.installed_for, None);
+            assert_eq!(mine.files_for_another_game(), None);
+        }
+
+        // A check as Wrath stays through the next scan.
+        let foo = stored(&database, "Foo");
+        database
+            .record_check_result(&foo, Some("1.0"), None, None, OffsetDateTime::now_utc())
+            .expect("check")
+            .expect("row checked");
+        database
+            .reconcile_scanned_addons(&[scanned_for("Foo", GameFlavor::Wrath)])
+            .expect("scan again");
+        let foo = stored(&database, "Foo");
+        assert_eq!(foo.remote_version.as_deref(), Some("1.0"));
+        assert_eq!(foo.files_for_another_game(), Some(GameFlavor::Tbc));
+
+        // An undone delete brings the row back as it was.
+        database.remove_addon("Foo").expect("delete");
+        database.record_managed_addon(&foo).expect("undo");
+        let foo = stored(&database, "Foo");
+        assert_eq!(foo.files_for_another_game(), Some(GameFlavor::Tbc));
+
+        // The update installs Wrath's files: its record is built new, for the folder's game.
+        let mut updated = AddonRecord::new("Foo", "Foo", SourceKind::Wago);
+        updated.flavor = GameFlavor::Wrath;
+        updated.version = Some("1.0".to_string());
+        database.record_managed_addon(&updated).expect("update");
+        let foo = stored(&database, "Foo");
+        assert_eq!(foo.installed_for, Some(GameFlavor::Wrath));
+        assert_eq!(foo.files_for_another_game(), None);
+    }
+
+    #[test]
+    fn a_row_a_newer_lemonup_linked_keeps_the_game_its_files_are_for() {
+        let temp = tempdir().expect("tempdir");
+        let mut database = StateDatabase::open(temp.path().join("state.sqlite")).expect("open db");
+        linked_for_tbc(&mut database);
+        // Linked to a source this version doesn't know: it shows as Not linked here.
+        store_value(&database, "Foo", "source", "addonhub");
+        assert_eq!(stored(&database, "Foo").source, SourceKind::Manual);
+
+        database
+            .reconcile_scanned_addons(&[scanned_for("Foo", GameFlavor::Wrath)])
+            .expect("scan as Wrath");
+        database
+            .upsert_addon(&stored(&database, "Foo"))
+            .expect("write");
+
+        let kept: Option<String> = database
+            .connection
+            .query_row(
+                "SELECT installed_for FROM addons WHERE folder = 'Foo'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("column");
+        assert_eq!(kept.as_deref(), Some("tbc"));
+    }
+
+    #[test]
+    fn a_row_from_before_the_column_gets_the_game_its_folder_ran() {
+        let temp = tempdir().expect("tempdir");
+        let path = temp.path().join("v5.sqlite");
+        seed_v5_database(&path);
+        let mut database = StateDatabase::open(&path).expect("migrate");
+
+        // The first scan with this version already sees Wrath.
+        database
+            .reconcile_scanned_addons(&[scanned_for("Foo", GameFlavor::Wrath)])
+            .expect("scan as Wrath");
+        let foo = stored(&database, "Foo");
+        assert_eq!(foo.flavor, GameFlavor::Wrath);
+        assert_eq!(foo.installed_for, Some(GameFlavor::Tbc));
+        assert_eq!(foo.remote_version, None);
+    }
+
+    #[test]
+    fn linking_an_addon_says_its_files_are_for_this_game() {
+        let temp = tempdir().expect("tempdir");
+        let mut database = StateDatabase::open(temp.path().join("state.sqlite")).expect("open db");
+        let mut mine = AddonRecord::new("Mine", "Mine", SourceKind::Manual);
+        mine.flavor = GameFlavor::Wrath;
+        database.upsert_addon(&mine).expect("not linked");
+
+        let mut link = mine.clone();
+        link.source = SourceKind::Wago;
+        database.record_managed_addon(&link).expect("link");
+        let linked = stored(&database, "Mine");
+        assert_eq!(linked.installed_for, Some(GameFlavor::Wrath));
+        assert_eq!(linked.files_for_another_game(), None);
     }
 
     #[test]
@@ -3559,13 +3801,13 @@ mod tests {
     }
 
     #[test]
-    fn a_version_3_database_migrates_to_5_and_keeps_its_rows() {
+    fn a_version_3_database_migrates_to_6_and_keeps_its_rows() {
         let temp = tempdir().expect("tempdir");
         let path = temp.path().join("v3.sqlite");
         seed_v3_database(&path);
 
         let database = StateDatabase::open(&path).expect("migrate");
-        assert_eq!(user_version(&path), 5);
+        assert_eq!(user_version(&path), 6);
         let stored = database
             .get_addon_by_folder("Foo")
             .expect("get")
@@ -3752,7 +3994,7 @@ mod tests {
     }
 
     #[test]
-    fn older_databases_migrate_to_5_and_keep_their_rows() {
+    fn older_databases_migrate_to_6_and_keep_their_rows() {
         let temp = tempdir().expect("tempdir");
         for (version, create) in [
             (3, v3_addons_table()),
@@ -3793,7 +4035,7 @@ mod tests {
                 .set_toc_override("Foo", TocField::Title, Some("Bar"))
                 .expect("set after migration");
             drop(database);
-            assert_eq!(user_version(&path), 5, "v{version}");
+            assert_eq!(user_version(&path), 6, "v{version}");
 
             let reopened = StateDatabase::open(&path).expect("reopen");
             assert_eq!(

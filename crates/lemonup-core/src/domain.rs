@@ -168,6 +168,12 @@ pub struct AddonRecord {
     /// source. See [`AddonRecord::installed_release_tag`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release_tag: Option<String>,
+    /// The game the installed files of a linked addon were chosen for. `flavor` follows the
+    /// AddOns folder, so the two differ once a Classic folder moves to a new expansion, until
+    /// the addon is updated; see [`AddonRecord::files_for_another_game`]. `None` for an addon
+    /// that is not linked, and for a row from before the column until a scan fills it in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed_for: Option<GameFlavor>,
     /// Set only for a row written by a newer LemonUp with values this version does not know.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unrecognized: Option<UnrecognizedValues>,
@@ -201,8 +207,29 @@ impl AddonRecord {
             toc_overrides: BTreeMap::new(),
             source_name: None,
             release_tag: None,
+            installed_for: None,
             unrecognized: None,
         }
+    }
+
+    /// The game a linked addon's installed files are for, when that is not the game its AddOns
+    /// folder runs now: the folder moved to a new expansion since the addon was installed or
+    /// last updated. An update installs the files for the game the folder runs.
+    pub fn files_for_another_game(&self) -> Option<GameFlavor> {
+        self.files_for_another_game_than(self.flavor)
+    }
+
+    /// Like [`Self::files_for_another_game`], for a folder that runs `game` now, which a row
+    /// no scan has seen since the folder changed does not say yet. A row from before LemonUp
+    /// noted the game has the files of the game it was last scanned as.
+    ///
+    /// Only Wago.io and GitHub have files per game. WoWInterface and TukUI have one download
+    /// for every game, so the same version there is the same files.
+    pub fn files_for_another_game_than(&self, game: GameFlavor) -> Option<GameFlavor> {
+        if !matches!(self.source, SourceKind::Wago | SourceKind::GitHub) {
+            return None;
+        }
+        Some(self.installed_for.unwrap_or(self.flavor)).filter(|files| *files != game)
     }
 
     /// The GitHub release tag the installed copy came from. A release install stores no commit,
@@ -504,6 +531,40 @@ mod tests {
             serde_json::to_string(&GameFlavor::ClassicEra).expect("json"),
             "\"classic_era\""
         );
+    }
+
+    #[test]
+    fn only_sources_with_files_per_game_have_files_for_another_game() {
+        for (source, per_game) in [
+            (SourceKind::Wago, true),
+            (SourceKind::GitHub, true),
+            // One download for every game: the same version is the same files.
+            (SourceKind::WowInterface, false),
+            (SourceKind::Tukui, false),
+            (SourceKind::Manual, false),
+        ] {
+            let mut addon = AddonRecord::new("Foo", "Foo", source);
+            addon.flavor = GameFlavor::Wrath;
+            addon.installed_for = Some(GameFlavor::Tbc);
+            let expected = per_game.then_some(GameFlavor::Tbc);
+            assert_eq!(addon.files_for_another_game(), expected, "{source:?}");
+            assert_eq!(
+                addon.files_for_another_game_than(GameFlavor::Wrath),
+                expected,
+                "{source:?}"
+            );
+            assert_eq!(addon.files_for_another_game_than(GameFlavor::Tbc), None);
+
+            // A row from before the game was noted has the files of the game it was
+            // last scanned as.
+            addon.installed_for = None;
+            assert_eq!(addon.files_for_another_game(), None, "{source:?}");
+            assert_eq!(
+                addon.files_for_another_game_than(GameFlavor::Cata),
+                per_game.then_some(GameFlavor::Wrath),
+                "{source:?}"
+            );
+        }
     }
 
     #[test]
