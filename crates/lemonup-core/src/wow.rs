@@ -241,7 +241,7 @@ fn validate_install_layout(path: &Path) -> std::result::Result<(), String> {
         GameDetection::Supported(_) => {}
         GameDetection::Unsupported { version, .. } => {
             return Err(format!(
-                "LemonUp doesn't support game version {version} yet | update LemonUp, then try again"
+                "LemonUp doesn't support game version {version} yet. Update LemonUp, then try again."
             ));
         }
         GameDetection::NotAClient => return Err(NOT_A_GAME_FOLDER.to_string()),
@@ -743,7 +743,7 @@ mod tests {
         let error = validate_addons_path(&addons).expect_err("no rules for 6.0.1");
         assert_eq!(
             error,
-            "LemonUp doesn't support game version 6.0.1 yet | update LemonUp, then try again"
+            "LemonUp doesn't support game version 6.0.1 yet. Update LemonUp, then try again."
         );
         assert_eq!(validate_addons_location(&addons), Err(error));
         assert!(resolve_install_addons_paths(&addons).is_empty());
@@ -1063,6 +1063,33 @@ mod tests {
         fs::create_dir_all(client.join("wow.exe")).expect("folder named like the game");
         fs::write(client.join("World of Warcraft.app"), "file").expect("file named like the app");
         assert!(validate_addons_location(&addons).is_err());
+    }
+
+    #[test]
+    fn a_classic_client_never_started_counts_its_own_executable() {
+        let temp = tempdir().expect("tempdir");
+        let game = temp.path().join("World of Warcraft");
+        fs::create_dir_all(game.join("Data")).expect("Data");
+        fs::write(game.join(".build.info"), "build").expect(".build.info");
+        let client = game.join("_classic_era_");
+        fs::create_dir_all(&client).expect("_classic_era_");
+        let addons = client.join("Interface").join("AddOns");
+
+        // Tools and test builds are not the game.
+        for other in [
+            "WowClassicLauncher.exe",
+            "WowClassicT.exe",
+            "Battle.net.exe",
+        ] {
+            fs::write(client.join(other), "other").expect("other");
+        }
+        assert!(validate_addons_location(&addons).is_err());
+        for exe in ["WowClassic.exe", "WOWCLASSIC-ARM64.EXE", "Wow.exe"] {
+            fs::write(client.join(exe), "wow").expect("exe");
+            assert_eq!(validate_addons_location(&addons), Ok(()), "{exe}");
+            assert_eq!(resolve_install_addons_paths(&game), vec![addons.clone()]);
+            fs::remove_file(client.join(exe)).expect("remove exe");
+        }
     }
 
     #[test]

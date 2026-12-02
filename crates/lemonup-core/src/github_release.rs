@@ -135,13 +135,19 @@ pub fn choose_release_asset<'a>(
     }
 
     // Zips whose name says another game are set aside too, so the unsuffixed Mainline zip
-    // next to `-classic` and `-cata` zips is the one left.
+    // next to `-classic` and `-cata` zips is the one left. That zip is Retail's, which only
+    // Retail and WoW Forever load: a Classic game takes a zip without a game in its name
+    // only when no zip beside it names one, so it is the one zip for every game.
+    let loads_mainline = family_names(flavor).any(|name| name == "mainline");
+    let a_zip_names_a_game = packaged
+        .iter()
+        .any(|asset| name_flavor_suffix(&asset.name).is_some());
     let mut left = packaged
         .iter()
         .copied()
         .filter(|asset| match name_flavor_suffix(&asset.name) {
             Some(suffix) => family_names(flavor).any(|name| name == suffix),
-            None => true,
+            None => loads_mainline || !a_zip_names_a_game,
         });
     match (left.next(), left.next()) {
         (Some(only), None) => Some(only),
@@ -582,16 +588,30 @@ mod tests {
 
     #[test]
     fn a_classic_game_never_takes_a_zip_named_for_another_game() {
-        // No zip for Mists: the one zip that names no game is left, never Classic Era's.
+        // No zip for Mists. The zip that names no game is Retail's when the zips beside it
+        // name theirs, so Mists takes neither it nor Classic Era's: the source is left.
+        let beside_named = ["Foo-1.0.zip", "Foo-1.0-classic.zip", "Foo-1.0-bcc.zip"];
+        assert_eq!(chosen(GameFlavor::Mists, &beside_named, None), None);
         assert_eq!(
-            chosen(
-                GameFlavor::Mists,
-                &["Foo-1.0.zip", "Foo-1.0-classic.zip", "Foo-1.0-bcc.zip"],
-                None
-            )
-            .as_deref(),
-            Some("Foo-1.0.zip")
+            chosen(GameFlavor::Wrath, &["Foo.zip", "Foo-classic.zip"], None),
+            None
         );
+        // Retail and WoW Forever load that zip, as before.
+        for flavor in [GameFlavor::Retail, GameFlavor::Forever] {
+            assert_eq!(
+                chosen(flavor, &beside_named, None).as_deref(),
+                Some("Foo-1.0.zip"),
+                "{flavor:?}"
+            );
+        }
+        // Alone, a zip that names no game is the one zip for every game.
+        for flavor in GameFlavor::ALL {
+            assert_eq!(
+                chosen(flavor, &["Foo-1.0.zip", "Foo-1.0-nolib.zip"], None).as_deref(),
+                Some("Foo-1.0.zip"),
+                "{flavor:?}"
+            );
+        }
         // Only zips for other games: the source.
         for flavor in [GameFlavor::Tbc, GameFlavor::Mists, GameFlavor::ClassicEra] {
             assert_eq!(

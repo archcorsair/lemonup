@@ -379,7 +379,7 @@ impl App {
             let selected = found.selected == index;
             let guarded = self.is_guarded_path(&install.addons_dir);
             let client = GameFlavor::detect_from_path(&install.addons_dir)
-                .map_or("Retail", lemonup_core::profiles::game_name);
+                .map_or("AddOns", lemonup_core::profiles::game_name);
             let game_dir = install
                 .addons_dir
                 .ancestors()

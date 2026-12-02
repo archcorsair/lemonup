@@ -17795,10 +17795,46 @@ pick = "A Pick from TukUI."
             Err(error) => error,
         };
 
+        let error = error.to_string();
+        assert!(error.contains("invalid --addon-dir for profile 'dev'"));
+        // The hint shows what a game's folder looks like, for any game.
         assert!(
-            error
-                .to_string()
-                .contains("invalid --addon-dir for profile 'dev'")
+            error.contains(
+                "pass a game's Interface\\AddOns folder, such as _retail_\\Interface\\AddOns"
+            ),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_classic_game_is_named_in_the_header_and_in_backups() {
+        let temp = tempdir().expect("tempdir");
+        let (paths, _retail, _forever) = two_client_profile(temp.path());
+        let wow = temp.path().join("World of Warcraft");
+        let classic = wow.join("_classic_").join("Interface").join("AddOns");
+        std::fs::create_dir_all(&classic).expect("addons dir");
+        std::fs::write(wow.join("_classic_").join("WowClassic.exe"), "").expect("exe");
+        let mut config = AppConfig::new_unconfigured();
+        config.addon_dir = Some(classic);
+        ConfigStore::new(paths.config_file.clone())
+            .write_config(&config)
+            .expect("write config");
+
+        let mut app = App::bootstrap(
+            paths,
+            AppRuntime::new(DEFAULT_PROFILE.to_string(), None, Vec::new()),
+        )
+        .expect("bootstrap");
+        assert_eq!(app.shell_mode, ShellMode::Dashboard);
+        assert_eq!(app.game_client_label(), "MoP Classic");
+        let header = render_rows(&mut app, 100, 30).remove(0);
+        assert!(header.contains("MoP Classic"), "{header}");
+
+        app.apply(AppAction::SetDetailMode(DetailMode::Backup));
+        let backups = render_rows(&mut app, 100, 30).join("\n");
+        assert!(
+            backups.contains("Your keybinds, macros and addon setups for MoP Classic"),
+            "{backups}"
         );
     }
 

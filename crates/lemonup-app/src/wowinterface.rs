@@ -76,17 +76,22 @@ pub(crate) struct WowinterfaceRemoteVersion {
     pub(crate) name: Option<String>,
 }
 
-/// WoWInterface has one download per addon and no WoW Forever category, and its game tags
-/// for the Classic clients are not reliable. Installs into any AddOns folder but Retail's are
-/// allowed but carry this warning.
+/// WoWInterface has one download per addon. It has no WoW Forever category, and nothing in
+/// a download says which Classic game it is for. Installs into any AddOns folder but Retail's
+/// are allowed but carry this warning.
 pub(crate) fn other_game_warning(addon_dir: &Path, addon_name: &str) -> Option<String> {
-    let flavor = GameFlavor::for_addons_dir(addon_dir);
-    (flavor != GameFlavor::Retail).then(|| {
-        format!(
-            "WoWInterface does not tag {} builds; the files for '{addon_name}' may target another game version",
-            lemonup_core::profiles::game_name(flavor)
-        )
-    })
+    let game = match GameFlavor::for_addons_dir(addon_dir) {
+        GameFlavor::Retail => return None,
+        GameFlavor::Forever => {
+            return Some(format!(
+                "WoWInterface does not tag WoW Forever builds; the files for '{addon_name}' may target another game version"
+            ));
+        }
+        flavor => lemonup_core::profiles::game_name(flavor),
+    };
+    Some(format!(
+        "WoWInterface has one download per addon; the files for '{addon_name}' may be for another game than {game}"
+    ))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -1402,8 +1407,13 @@ mod tests {
             super::other_game_warning(&addon_dir, "Bags")
         };
         assert_eq!(warning("_retail_"), None);
+        assert_eq!(
+            warning("_forever_").as_deref(),
+            Some(
+                "WoWInterface does not tag WoW Forever builds; the files for 'Bags' may target another game version"
+            )
+        );
         for (client, game) in [
-            ("_forever_", "WoW Forever"),
             ("_classic_era_", "Classic Era"),
             ("_anniversary_", "TBC Anniversary"),
             ("_classic_", "MoP Classic"),
@@ -1411,7 +1421,7 @@ mod tests {
             assert_eq!(
                 warning(client),
                 Some(format!(
-                    "WoWInterface does not tag {game} builds; the files for 'Bags' may target another game version"
+                    "WoWInterface has one download per addon; the files for 'Bags' may be for another game than {game}"
                 )),
                 "{client}"
             );
