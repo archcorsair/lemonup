@@ -30,6 +30,11 @@ impl App {
             Paragraph::new(self.setup_lines(area.width, area.height)),
             area,
         );
+        // The key line is the last row, as on the addon list.
+        if area.height > 0 {
+            let keys = Rect::new(area.x, area.bottom() - 1, area.width, 1);
+            self.keep_last_row_out_of_the_padding(frame, keys);
+        }
         // "Quit setup?" sits over the page, between the two rules.
         let top = ABOVE_PAGE_ROWS.min(area.height);
         let region = Rect::new(
