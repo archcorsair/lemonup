@@ -946,7 +946,10 @@ impl StateDatabase {
 /// Notices when the state database changes on disk: another LemonUp's commit (a CLI command
 /// next to the TUI, say), or this one's own. It only looks at the size and modification time
 /// of the database file and its write-ahead log, so it never opens the database and holds no
-/// file open: another LemonUp can still remove or replace it, on Windows too.
+/// file open: another LemonUp can still remove or replace it, on Windows too. A commit that
+/// leaves both the same size within one tick of the file system's clock (or that Windows
+/// hasn't timed yet) shows up late: at the next change, and at the latest when that LemonUp
+/// closes the database, as the last connection to close removes the log.
 #[derive(Debug)]
 pub struct StateChanges {
     path: PathBuf,

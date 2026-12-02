@@ -2201,9 +2201,10 @@ impl DashboardState {
     /// Brings what the list remembers beside the stored rows in line with `addons`, as another
     /// LemonUp stored them. A check or update failure is forgotten once a check of the addon
     /// worked since, the addon changed (updated or linked anew), or it left the list or came
-    /// back to it. What the last scan read from an addon's .toc files is forgotten when its
-    /// stored row changed, so Details shows the stored values until the next scan instead of
-    /// calling them "not in the files". Other addons keep theirs.
+    /// back to it. What the last scan read from an addon's .toc files, and which of its
+    /// folders it found missing, is forgotten when its stored row changed, so Details shows
+    /// the stored values until the next scan instead of calling them "not in the files" or a
+    /// folder "missing". Other addons keep theirs.
     fn forget_what_stored_rows_superseded(&mut self, addons: &[AddonRecord]) {
         let items = self
             .items
@@ -2212,11 +2213,13 @@ impl DashboardState {
             .collect::<HashMap<_, _>>();
         let mut stale_failure = HashSet::new();
         let mut stale_update_failure = HashSet::new();
+        let mut stale_folders = HashSet::new();
         let mut stale_toc = HashSet::new();
         for addon in addons {
             let Some(item) = items.get(addon.folder.as_str()) else {
                 stale_failure.insert(addon.folder.clone());
                 stale_update_failure.insert(addon.folder.clone());
+                stale_folders.insert(addon.folder.clone());
                 stale_toc.insert(addon.folder.clone());
                 continue;
             };
@@ -2226,15 +2229,25 @@ impl DashboardState {
                 || addon.release_tag != item.release_tag
                 || addon.source != item.source
                 || addon.source_url != item.source_url;
-            let checked =
-                addon.last_checked_at.is_some() && addon.last_checked_at != item.last_checked_at;
+            // Check times are whole seconds: a check that found a new version counts too.
+            let checked = (addon.last_checked_at.is_some()
+                && addon.last_checked_at != item.last_checked_at)
+                || addon.remote_version != item.remote_version;
             if changed || checked {
                 stale_failure.insert(addon.folder.clone());
             }
             if changed {
                 stale_update_failure.insert(addon.folder.clone());
             }
-            if changed || addon.toc_overrides != item.toc_overrides {
+            let folders_changed = addon
+                .owned_folders
+                .iter()
+                .map(|owned| owned.name.as_str())
+                .ne(item.owned_folders.iter().map(String::as_str));
+            if changed || folders_changed {
+                stale_folders.insert(addon.folder.clone());
+            }
+            if changed || addon.toc_overrides != item.toc_overrides || addon.name != item.toc_name {
                 stale_toc.insert(addon.folder.clone());
             }
         }
@@ -2251,6 +2264,9 @@ impl DashboardState {
         if let Some(report) = &mut self.drift_report {
             report.toc_fields.retain(|folder, _| {
                 stored.contains(folder.as_str()) && !stale_toc.contains(folder)
+            });
+            report.parent_missing_owned_children.retain(|folder, _| {
+                stored.contains(folder.as_str()) && !stale_folders.contains(folder)
             });
         }
     }
@@ -3591,6 +3607,8 @@ pub struct App {
     state_changes: StateChanges,
     /// When the list next looks for those changes.
     next_state_check: Instant,
+    /// Why the last read after such a change failed, so the log says it once.
+    state_reload_error: Option<String>,
     /// When the key being handled was read from the terminal; `None` in tests.
     key_read_at: Option<Instant>,
     /// The question last drawn and when it first was, so a key typed before
@@ -3822,6 +3840,7 @@ impl App {
             import_running: false,
             state_changes,
             next_state_check: Instant::now() + STATE_CHANGE_CHECK_INTERVAL,
+            state_reload_error: None,
             key_read_at: None,
             question_shown: None,
             last_dashboard_list_area: None,
@@ -4088,11 +4107,17 @@ impl App {
                 self.dashboard.forget_what_stored_rows_superseded(&addons);
                 self.apply(AppAction::ReplaceDashboardAddons(addons));
                 self.state_changes.saw(stamp);
+                self.state_reload_error = None;
             }
             // Being created or replaced: the list stays until there is something to read.
             Ok(None) => {}
+            // Said once for each new reason, not at every look.
             Err(error) => {
-                tracing::warn!(%error, "could not read the addons another LemonUp changed");
+                let reason = error.to_string();
+                if self.state_reload_error.as_ref() != Some(&reason) {
+                    tracing::warn!(%reason, "could not read the addons another LemonUp changed");
+                    self.state_reload_error = Some(reason);
+                }
             }
         }
     }
@@ -10831,6 +10856,7 @@ mod tests {
                 &std::env::temp_dir().join("lemonup-test-state.sqlite"),
             ),
             next_state_check: Instant::now() + STATE_CHANGE_CHECK_INTERVAL,
+            state_reload_error: None,
             key_read_at: None,
             question_shown: None,
             last_dashboard_list_area: None,
@@ -18186,7 +18212,13 @@ pick = "A Pick from TukUI."
             record("Renamed"),
             record("Untouched"),
         );
-        for addon in [&checked, &updated, &rescanned, &renamed, &untouched] {
+        let (mut retitled, mut found) = (record("Retitled"), record("Found"));
+        // Checked earlier in the same second the CLI checks it again below.
+        found.last_checked_at = Some(base);
+        found.remote_version = Some("1.0".to_string());
+        for addon in [
+            &checked, &updated, &rescanned, &renamed, &untouched, &retitled, &found,
+        ] {
             cli.upsert_addon(addon).expect("seed");
         }
         app.apply(AppAction::ReplaceDashboardAddons(
@@ -18194,7 +18226,14 @@ pick = "A Pick from TukUI."
         ));
         app.state_changes = StateChanges::watch(&app.state_db_file);
         // "Returned" was deleted here earlier, while its check had failed.
-        for folder in ["Checked", "Updated", "Rescanned", "Untouched", "Returned"] {
+        for folder in [
+            "Checked",
+            "Updated",
+            "Rescanned",
+            "Untouched",
+            "Returned",
+            "Found",
+        ] {
             app.dashboard
                 .check_failures
                 .insert(folder.to_string(), failure());
@@ -18210,7 +18249,16 @@ pick = "A Pick from TukUI."
         app.dashboard.set_drift_report(Some(DriftReport {
             toc_fields: [
                 ("Renamed".to_string(), toc("Renamed")),
+                ("Retitled".to_string(), toc("Retitled")),
                 ("Untouched".to_string(), toc("Untouched")),
+            ]
+            .into(),
+            parent_missing_owned_children: [
+                ("Updated".to_string(), vec!["Updated_Options".to_string()]),
+                (
+                    "Untouched".to_string(),
+                    vec!["Untouched_Options".to_string()],
+                ),
             ]
             .into(),
             ..DriftReport::empty()
@@ -18229,13 +18277,19 @@ pick = "A Pick from TukUI."
         cli.set_toc_override("Renamed", lemonup_core::TocField::Title, Some("Mine"))
             .expect("set a Title");
         cli.upsert_addon(&record("Returned")).expect("reinstall");
+        retitled.name = "A new Title".to_string();
+        cli.upsert_addon(&retitled)
+            .expect("a scan reads a new Title");
+        cli.record_check_result(&found, Some("2.0"), None, None, base)
+            .expect("check")
+            .expect("row");
 
         app.next_state_check = Instant::now();
         for action in app.update(AppMessage::Tick) {
             app.apply(action);
         }
 
-        for folder in ["Checked", "Updated", "Returned"] {
+        for folder in ["Checked", "Updated", "Returned", "Found"] {
             assert!(app.dashboard.check_failure(folder).is_none(), "{folder}");
         }
         assert!(app.dashboard.update_result("Updated").is_none());
@@ -18247,7 +18301,14 @@ pick = "A Pick from TukUI."
         );
         let report = app.dashboard.drift_report().expect("report");
         assert!(!report.toc_fields.contains_key("Renamed"));
+        assert!(!report.toc_fields.contains_key("Retitled"));
         assert!(report.toc_fields.contains_key("Untouched"));
+        assert!(!report.parent_missing_owned_children.contains_key("Updated"));
+        assert!(
+            report
+                .parent_missing_owned_children
+                .contains_key("Untouched")
+        );
     }
 
     #[test]
