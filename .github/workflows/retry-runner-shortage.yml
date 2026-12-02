@@ -42,21 +42,12 @@ jobs:
         run: |
           set -euo pipefail
 
-          # A newer run for the same branch replaces this one. Re-running the
-          # old one would put it back in the concurrency group and could
-          # cancel the newer run.
-          newer=$(gh api -X GET "repos/$REPO/actions/workflows/$WORKFLOW_ID/runs" \
-            -f branch="$HEAD_BRANCH" -f event="$EVENT" -F per_page=20 \
-            --jq "[.workflow_runs[] | select(.id > $RUN_ID and .head_repository.full_name == \"$HEAD_REPO\")] | length")
-          if [ "$newer" -gt 0 ]; then
-            echo "A newer run exists for $HEAD_BRANCH, so this one is not retried."
-            exit 0
-          fi
-
           # Jobs that failed or were cancelled in this attempt.
-          mapfile -t bad < <(gh api "repos/$REPO/actions/runs/$RUN_ID/attempts/1/jobs?per_page=100" \
+          # Read into a variable first so a failed request stops the step.
+          jobs=$(gh api "repos/$REPO/actions/runs/$RUN_ID/attempts/1/jobs?per_page=100" \
             --jq '.jobs[] | select(.conclusion == "failure" or .conclusion == "cancelled") | "\(.id)|\(.runner_name // "")|\(.name)"')
-          if [ "${#bad[@]}" -eq 0 ]; then
+          mapfile -t bad <<< "$jobs"
+          if [ -z "$jobs" ]; then
             echo "No failed jobs found."
             exit 0
           fi
@@ -74,6 +65,18 @@ jobs:
               exit 0
             fi
           done
+
+          # A newer run for the same branch replaces this one. Re-running the
+          # old one would put it back in the concurrency group and could
+          # cancel the newer run. Checked last to keep the gap before the
+          # re-run short.
+          newer=$(gh api -X GET "repos/$REPO/actions/workflows/$WORKFLOW_ID/runs" \
+            -f branch="$HEAD_BRANCH" -f event="$EVENT" -F per_page=20 \
+            --jq "[.workflow_runs[] | select(.id > $RUN_ID and .head_repository.full_name == \"$HEAD_REPO\")] | length")
+          if [ "$newer" -gt 0 ]; then
+            echo "A newer run exists for $HEAD_BRANCH, so this one is not retried."
+            exit 0
+          fi
 
           # Re-running one job also re-runs the jobs that need it. Only one
           # job per attempt can be re-run on its own, so several go through a
