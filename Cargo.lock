@@ -1156,6 +1156,7 @@ dependencies = [
  "dotenvy",
  "image",
  "lemonup-core",
+ "libc",
  "ratatui",
  "reqwest",
  "serde",

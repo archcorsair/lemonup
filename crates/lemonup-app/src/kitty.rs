@@ -57,26 +57,72 @@ const QUERY: &str = "\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[16t\x1b[5n";
 /// when nothing complete came back within a second.
 #[cfg(unix)]
 fn ask(query: &str) -> Option<Vec<u8>> {
-    use std::io::{Read, Write};
-    use std::sync::mpsc;
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
 
     let mut stdout = std::io::stdout();
     stdout.write_all(query.as_bytes()).ok()?;
     stdout.flush().ok()?;
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let mut stdin = std::io::stdin();
-        let mut answers = Vec::new();
-        let mut chunk = [0u8; 64];
-        while !answers_end(&answers) {
-            match stdin.read(&mut chunk) {
-                Ok(0) | Err(_) => return,
-                Ok(read) => answers.extend_from_slice(&chunk[..read]),
-            }
+    read_until_end(std::io::stdin().as_raw_fd(), Duration::from_secs(1))
+}
+
+/// Reads `fd` until the answers end, for at most `timeout`. Reads only what is already
+/// there, so nothing is left reading once it returns: a key typed after a terminal that
+/// never answered goes to LemonUp, not to a reader left behind.
+#[cfg(unix)]
+fn read_until_end(fd: std::os::fd::RawFd, timeout: Duration) -> Option<Vec<u8>> {
+    let deadline = std::time::Instant::now() + timeout;
+    let mut answers = Vec::new();
+    let mut chunk = [0u8; 256];
+    while !answers_end(&answers) {
+        let left = deadline.checked_duration_since(std::time::Instant::now())?;
+        if !readable(fd, left)? {
+            return None;
         }
-        let _ = tx.send(answers);
-    });
-    rx.recv_timeout(Duration::from_secs(1)).ok()
+        // SAFETY: `chunk` is a writable buffer of `chunk.len()` bytes for the whole call.
+        let read = unsafe { libc::read(fd, chunk.as_mut_ptr().cast(), chunk.len()) };
+        match read {
+            0 => return None,
+            read if read < 0 => {
+                if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                    return None;
+                }
+            }
+            read => answers.extend_from_slice(&chunk[..read.unsigned_abs()]),
+        }
+    }
+    Some(answers)
+}
+
+/// Whether `fd` has something to read within `timeout`; `None` when it can't be asked.
+/// `select`, because macOS's `poll` doesn't work on terminals.
+#[cfg(unix)]
+fn readable(fd: std::os::fd::RawFd, timeout: Duration) -> Option<bool> {
+    if !(0..libc::FD_SETSIZE as i32).contains(&fd) {
+        return None;
+    }
+    // `suseconds_t` is 64 bits on Linux but 32 on macOS, so the conversion can fail there.
+    #[allow(clippy::unnecessary_fallible_conversions)]
+    let mut wait = libc::timeval {
+        tv_sec: libc::time_t::try_from(timeout.as_secs()).unwrap_or(libc::time_t::MAX),
+        tv_usec: libc::suseconds_t::try_from(timeout.subsec_micros()).unwrap_or(0),
+    };
+    // SAFETY: `fds` is a zeroed `fd_set` that FD_ZERO and FD_SET fill in, and `fd` is below
+    // FD_SETSIZE, checked above. `select` reads and writes only `fds` and `wait`.
+    let ready = unsafe {
+        let mut fds: libc::fd_set = std::mem::zeroed();
+        libc::FD_ZERO(&mut fds);
+        libc::FD_SET(fd, &mut fds);
+        let ready = libc::select(
+            fd + 1,
+            &mut fds,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut wait,
+        );
+        ready > 0 && libc::FD_ISSET(fd, &fds)
+    };
+    Some(ready)
 }
 
 /// Windows terminals don't draw kitty pictures.
@@ -645,6 +691,41 @@ mod tests {
         assert_eq!(query(&wezterm), None);
         let konsole = |name: &str| (name == "KONSOLE_VERSION").then(|| "230804".to_string());
         assert_eq!(query(&konsole), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_terminal_that_doesnt_answer_leaves_nothing_reading_its_input() {
+        use std::io::{Read, Write};
+        use std::os::fd::AsRawFd;
+
+        let (mut reader, mut writer) = std::io::pipe().expect("pipe");
+        let started = std::time::Instant::now();
+        assert_eq!(
+            read_until_end(reader.as_raw_fd(), Duration::from_millis(50)),
+            None
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
+        // A key typed afterwards is still there for LemonUp.
+        writer.write_all(b"j").expect("write");
+        let mut key = [0u8; 1];
+        reader.read_exact(&mut key).expect("read");
+        assert_eq!(&key, b"j");
+        // A terminal that answers: read up to its status report.
+        writer
+            .write_all(b"\x1b_Gi=31;OK\x1b\\\x1b[6;20;10t\x1b[0n")
+            .expect("write");
+        let answers = read_until_end(reader.as_raw_fd(), Duration::from_secs(1)).expect("answers");
+        assert_eq!(
+            read_answers(&answers),
+            (
+                true,
+                Some(CellSize {
+                    width: 10,
+                    height: 20
+                })
+            )
+        );
     }
 
     #[test]
