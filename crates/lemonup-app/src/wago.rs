@@ -1199,9 +1199,16 @@ pub(crate) async fn fetch_picture(
         .build()
         .map_err(SourceError::from_reqwest)?;
     let details = fetch_addon_details(&client, addon_id, api_key, flavor).await?;
-    Ok(known_picture(addon_id)
-        .or_else(|| known_picture(&details.id))
-        .flatten())
+    answered_picture(addon_id, &details.id)
+}
+
+/// What Wago.io's answer about `addon_id` (whose id is `details_id`) said about its picture.
+/// An answer without the picture field is an error, not "no picture": it says nothing, and the
+/// picture kept from before stays.
+fn answered_picture(addon_id: &str, details_id: &str) -> Result<Option<String>, SourceError> {
+    known_picture(addon_id)
+        .or_else(|| known_picture(details_id))
+        .ok_or_else(|| SourceError::from("Wago.io's answer had no picture field".to_string()))
 }
 
 async fn fetch_addon_search_results(
@@ -1901,6 +1908,12 @@ mod tests {
         // Not answered about yet, or the answer left the picture out.
         assert_eq!(super::known_picture("neveraskedid4"), None);
         assert_eq!(super::known_picture("silentid5"), None);
+        // A details answer without the field is no answer about the picture.
+        assert!(super::answered_picture("silentid5", "silentid5").is_err());
+        assert_eq!(
+            super::answered_picture("plainid2", "plainid2").ok(),
+            Some(None)
+        );
     }
 
     #[test]
