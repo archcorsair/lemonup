@@ -68,8 +68,9 @@ Coming from LemonUp 1? Your settings and linked addons carry over on the first r
 
 ## Features
 
-- **Setup in three steps:** LemonUp searches for your game, lists Retail and WoW Forever with
-  their addon counts, and accepts any folder inside the install
+- **Setup in three steps:** LemonUp searches for your game, lists the ones it finds (Retail, WoW
+  Forever, MoP Classic, TBC Anniversary and Classic Era) with their addon counts, and accepts any
+  folder inside the install
 - **Addon list:** every addon with its status (Update ready, Up to date, Newer than source, Not
   linked), sorting, a `/` filter, multi-select, and Details docked on the right in wide terminals
 - **Install** by name (Wago.io) or by pasting a GitHub, WoWInterface, TukUI or Wago.io link
@@ -134,11 +135,10 @@ GitHub, WoWInterface and TukUI links work without one.
 
 ### Your games
 
-LemonUp looks after each game version you play, such as Retail and WoW Forever, with its own
-addon list, backups of your game settings and game folder. If Setup finds both Retail and WoW
-Forever, its last step can set up the other one too ("Also set up", off until you turn it on).
-Press `p` on the addon list to switch
-games or to add another one; Add another game finds the installs you haven't set up yet. In the
+LemonUp looks after each game you play (Retail, WoW Forever, MoP Classic, TBC Anniversary and
+Classic Era), with its own addon list, backups of your game settings and game folder. If Setup
+finds both Retail and WoW Forever, its last step can set up the other one too ("Also set up", off
+until you turn it on). Press `p` on the addon list to switch games or to add another one; Add another game finds the installs you haven't set up yet. In the
 same sheet, `x` removes a game you're not using from LemonUp after asking. Its addons, game
 settings and backups stay on disk.
 

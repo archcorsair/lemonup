@@ -1127,13 +1127,17 @@ async fn download_wago_release_bytes(
         .map_err(SourceError::from_reqwest)
 }
 
-/// Wago `game_version` key for a client flavor (`forever` for WoW Forever installs).
+/// Wago `game_version` key for a client flavor, as `api/data/game` lists them (`forever` for
+/// WoW Forever installs, `bc` for The Burning Crusade, `mop` for Mists of Pandaria).
 pub(crate) fn wago_game_version(flavor: GameFlavor) -> &'static str {
     match flavor {
         GameFlavor::Retail => "retail",
         GameFlavor::Forever => "forever",
-        GameFlavor::Classic => "classic",
+        GameFlavor::ClassicEra => "classic",
+        GameFlavor::Tbc => "bc",
+        GameFlavor::Wrath => "wotlk",
         GameFlavor::Cata => "cata",
+        GameFlavor::Mists => "mop",
     }
 }
 
@@ -1648,6 +1652,30 @@ mod tests {
             retail
                 .query_pairs()
                 .any(|(key, value)| key == "game_version" && value == "retail")
+        );
+    }
+
+    #[test]
+    fn each_game_asks_wago_for_its_own_game_version() {
+        let keys = GameFlavor::ALL.map(|flavor| (flavor, super::wago_game_version(flavor)));
+        assert_eq!(
+            keys,
+            [
+                (GameFlavor::Retail, "retail"),
+                (GameFlavor::ClassicEra, "classic"),
+                (GameFlavor::Tbc, "bc"),
+                (GameFlavor::Wrath, "wotlk"),
+                (GameFlavor::Cata, "cata"),
+                (GameFlavor::Mists, "mop"),
+                (GameFlavor::Forever, "forever"),
+            ]
+        );
+        assert!(addon_details_url("details", GameFlavor::Tbc).ends_with("?game_version=bc"));
+        let mists = addon_search_url("details", GameFlavor::Mists).expect("search url");
+        assert!(
+            mists
+                .query_pairs()
+                .any(|(key, value)| key == "game_version" && value == "mop")
         );
     }
 

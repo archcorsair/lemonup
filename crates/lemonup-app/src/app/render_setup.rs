@@ -378,10 +378,8 @@ impl App {
         for (index, install) in found.installs.iter().enumerate() {
             let selected = found.selected == index;
             let guarded = self.is_guarded_path(&install.addons_dir);
-            let client = match GameFlavor::detect_from_path(&install.addons_dir) {
-                Some(GameFlavor::Forever) => "WoW Forever",
-                _ => "Retail",
-            };
+            let client = GameFlavor::detect_from_path(&install.addons_dir)
+                .map_or("Retail", lemonup_core::profiles::game_name);
             let game_dir = install
                 .addons_dir
                 .ancestors()
@@ -441,8 +439,13 @@ impl App {
                 "LemonUp looks after one game version at a time.",
                 muted,
             )));
+            let others = if found.installs.len() > 2 {
+                "You can add the others later: "
+            } else {
+                "You can add the other one later: "
+            };
             let mut later = vec![
-                Span::styled("You can add the other one later: ", muted),
+                Span::styled(others, muted),
                 Span::styled(
                     "lemonup.org/getting-started",
                     Style::default().fg(roles.blue),

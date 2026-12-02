@@ -3606,7 +3606,7 @@ impl App {
             Some(path) => {
                 if runtime.is_guarded_path(path) {
                     return Err(lemonup_core::LemonupError::InvalidArgument(format!(
-                        "invalid --addon-dir for profile '{}': {} | reason: this matches the default profile AddOns directory | hint: omit --addon-dir to use the Location Finder, or pass a valid sandbox _retail_ or _forever_ \\Interface\\AddOns path",
+                        "invalid --addon-dir for profile '{}': {} | reason: this matches the default profile AddOns directory | hint: omit --addon-dir to use the Location Finder, or pass a sandbox game's Interface\\AddOns folder, such as _retail_\\Interface\\AddOns",
                         runtime.profile_name,
                         path.display()
                     )));
@@ -3614,7 +3614,7 @@ impl App {
 
                 validate_addons_path(path).map_err(|error| {
                     lemonup_core::LemonupError::InvalidArgument(format!(
-                        "invalid --addon-dir for profile '{}': {} | reason: {} | hint: omit --addon-dir to use the Location Finder, or pass a valid _retail_ or _forever_ \\Interface\\AddOns path",
+                        "invalid --addon-dir for profile '{}': {} | reason: {} | hint: omit --addon-dir to use the Location Finder, or pass a game's Interface\\AddOns folder, such as _retail_\\Interface\\AddOns",
                         runtime.profile_name,
                         path.display(),
                         error
@@ -8604,11 +8604,9 @@ impl App {
     fn game_client_label(&self) -> String {
         match self.effective_addon_dir.as_deref() {
             None => "No AddOns folder set".to_string(),
-            Some(path) => match GameFlavor::detect_from_path(path) {
-                Some(GameFlavor::Forever) => "WoW Forever".to_string(),
-                Some(_) => "Retail".to_string(),
-                None => "AddOns".to_string(),
-            },
+            Some(path) => GameFlavor::detect_from_path(path)
+                .map_or("AddOns", lemonup_core::profiles::game_name)
+                .to_string(),
         }
     }
 
@@ -17122,6 +17120,54 @@ pick = "A Pick from TukUI."
             );
             assert!(!text.contains("Review"), "{text}");
             assert!(!text.contains("--profile"), "{text}");
+        }
+    }
+
+    #[test]
+    fn every_found_game_is_listed_by_the_name_players_know() {
+        let temp = tempdir().expect("tempdir");
+        let install = |client: &str| {
+            let addons = temp
+                .path()
+                .join("World of Warcraft")
+                .join(client)
+                .join("Interface")
+                .join("AddOns");
+            std::fs::create_dir_all(&addons).expect("addons");
+            addons
+        };
+        let found = [
+            "_retail_",
+            "_forever_",
+            "_classic_",
+            "_anniversary_",
+            "_classic_era_",
+        ]
+        .map(install);
+        let mut app = quick_checking_app();
+        let actions = task(
+            &app,
+            crate::onboarding::OnboardingTaskEvent::QuickCheckFinished(found.to_vec()),
+        );
+        apply_actions(&mut app, actions);
+
+        for (width, height) in [(80, 24), (120, 36)] {
+            let rows = render_rows(&mut app, width, height);
+            let listed = [
+                ("Retail", "_retail_"),
+                ("WoW Forever", "_forever_"),
+                ("MoP Classic", "_classic_"),
+                ("TBC Anniversary", "_anniversary_"),
+                ("Classic Era", "_classic_era_"),
+            ]
+            .map(|(name, folder)| {
+                rows.iter()
+                    .position(|row| row.contains(name) && row.trim_end().ends_with(folder))
+                    .unwrap_or_else(|| panic!("{name} at {width}x{height}: {rows:#?}"))
+            });
+            assert!(listed.is_sorted(), "{listed:?}");
+            let text = rows.join("\n");
+            assert!(text.contains("You can add the others later"), "{text}");
         }
     }
 

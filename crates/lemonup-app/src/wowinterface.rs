@@ -76,12 +76,15 @@ pub(crate) struct WowinterfaceRemoteVersion {
     pub(crate) name: Option<String>,
 }
 
-/// WoWInterface has no WoW Forever category, so its files are not tagged for that client.
-/// Installs into a Forever AddOns folder are allowed but carry this warning.
-pub(crate) fn forever_install_warning(addon_dir: &Path, addon_name: &str) -> Option<String> {
-    (GameFlavor::for_addons_dir(addon_dir) == GameFlavor::Forever).then(|| {
+/// WoWInterface has one download per addon and no WoW Forever category, and its game tags
+/// for the Classic clients are not reliable. Installs into any AddOns folder but Retail's are
+/// allowed but carry this warning.
+pub(crate) fn other_game_warning(addon_dir: &Path, addon_name: &str) -> Option<String> {
+    let flavor = GameFlavor::for_addons_dir(addon_dir);
+    (flavor != GameFlavor::Retail).then(|| {
         format!(
-            "WoWInterface does not tag WoW Forever builds; the files for '{addon_name}' may target another game version"
+            "WoWInterface does not tag {} builds; the files for '{addon_name}' may target another game version",
+            lemonup_core::profiles::game_name(flavor)
         )
     })
 }
@@ -443,7 +446,7 @@ fn install_downloaded_wowinterface_addon(
                 installed_folders: extracted.folders,
                 version: Some(addon.ui_version.clone()),
                 dry_run: true,
-                warning: forever_install_warning(
+                warning: other_game_warning(
                     addon_dir,
                     &lemonup_core::domain::shown_source_name(&addon.ui_name),
                 ),
@@ -472,7 +475,7 @@ fn install_downloaded_wowinterface_addon(
             installed_folders: extracted.folders,
             version: Some(addon.ui_version.clone()),
             dry_run: false,
-            warning: forever_install_warning(
+            warning: other_game_warning(
                 addon_dir,
                 &lemonup_core::domain::shown_source_name(&addon.ui_name),
             ),
@@ -551,7 +554,7 @@ fn update_downloaded_wowinterface_addon(
                 remote_older: false,
                 dry_run,
                 not_linked: plan.not_linked,
-                warning: forever_install_warning(
+                warning: other_game_warning(
                     addon_dir,
                     &lemonup_core::domain::shown_source_name(&addon.ui_name),
                 ),
@@ -587,7 +590,7 @@ fn update_downloaded_wowinterface_addon(
             remote_older: false,
             dry_run: false,
             not_linked: Vec::new(),
-            warning: forever_install_warning(
+            warning: other_game_warning(
                 addon_dir,
                 &lemonup_core::domain::shown_source_name(&addon.ui_name),
             ),
@@ -1387,6 +1390,32 @@ mod tests {
         assert!(summary.dry_run);
         assert!(!addon_dir.join("ElvUI_WindTools").exists());
         assert!(database.list_addons().expect("list").is_empty());
+    }
+
+    #[test]
+    fn every_game_but_retail_gets_the_warning_with_its_own_name() {
+        let warning = |client: &str| {
+            let addon_dir = std::path::Path::new("/nowhere/World of Warcraft")
+                .join(client)
+                .join("Interface")
+                .join("AddOns");
+            super::other_game_warning(&addon_dir, "Bags")
+        };
+        assert_eq!(warning("_retail_"), None);
+        for (client, game) in [
+            ("_forever_", "WoW Forever"),
+            ("_classic_era_", "Classic Era"),
+            ("_anniversary_", "TBC Anniversary"),
+            ("_classic_", "MoP Classic"),
+        ] {
+            assert_eq!(
+                warning(client),
+                Some(format!(
+                    "WoWInterface does not tag {game} builds; the files for 'Bags' may target another game version"
+                )),
+                "{client}"
+            );
+        }
     }
 
     #[test]

@@ -4,6 +4,7 @@
 # `pick` makes an entry one of the Picks for its games: one line on why, shown in Install
 # before anything is typed, in this file's order. Wago.io (`wago` slug and `wago_id`),
 # WoWInterface (`wowinterface` id) and TukUI (`tukui` slug) entries are only Picks.
+# `games` takes `retail`, `forever`, `classic_era`, `tbc`, `wrath`, `cata` and `mists`.
 
 [[addon]]
 name = "OpenMap"

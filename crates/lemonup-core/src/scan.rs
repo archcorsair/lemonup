@@ -643,10 +643,24 @@ fn conservative_parent_folder(folder_name: &str) -> Option<&str> {
 fn flavor_suffixes(flavor: GameFlavor) -> &'static [&'static str] {
     match flavor {
         GameFlavor::Retail => &["-Retail", "_Mainline", "-Mainline"],
-        GameFlavor::Classic => &[
-            "-Classic", "_Classic", "-Vanilla", "_Vanilla", "-Era", "_Era",
+        // A Classic client loads its own game's TOC first, then the one for every Classic
+        // client (`_Classic`).
+        GameFlavor::ClassicEra => &[
+            "_Vanilla", "-Vanilla", "_Era", "-Era", "_Classic", "-Classic",
         ],
-        GameFlavor::Cata => &["-Cata", "_Cata", "-Cataclysm", "_Cataclysm"],
+        GameFlavor::Tbc => &["_TBC", "-TBC", "_BCC", "-BCC", "_Classic", "-Classic"],
+        GameFlavor::Wrath => &[
+            "_Wrath", "-Wrath", "_WOTLKC", "-WOTLKC", "_Classic", "-Classic",
+        ],
+        GameFlavor::Cata => &[
+            "_Cata",
+            "-Cata",
+            "_Cataclysm",
+            "-Cataclysm",
+            "_Classic",
+            "-Classic",
+        ],
+        GameFlavor::Mists => &["_Mists", "-Mists", "_Classic", "-Classic"],
         GameFlavor::Forever => &[
             "_Forever",
             "-Forever",
@@ -976,8 +990,14 @@ mod tests {
             Some("|cff1784d1ElvUI|r |cfd9b9b9bMidnight|r")
         );
 
-        let classic = scan_one(GameFlavor::Classic, "_classic_era_", ELVUI_TITLES);
+        let classic = scan_one(GameFlavor::ClassicEra, "_classic_era_", ELVUI_TITLES);
         assert_eq!(classic.name, "ElvUI Classic");
+        let tbc = scan_one(GameFlavor::Tbc, "_anniversary_", ELVUI_TITLES);
+        assert_eq!(tbc.name, "ElvUI TBC");
+        let wrath = scan_one(GameFlavor::Wrath, "_anniversary_", ELVUI_TITLES);
+        assert_eq!(wrath.name, "ElvUI Wrath");
+        let mists = scan_one(GameFlavor::Mists, "_classic_", ELVUI_TITLES);
+        assert_eq!(mists.name, "ElvUI Mists");
 
         // Without a known game version only lines without a game version condition count,
         // and ElvUI has none, so its folder name is the name.
@@ -1094,6 +1114,65 @@ mod tests {
 
         assert_eq!(selected.selected, "WeakAuras-Retail.toc");
         assert_eq!(selected.confidence, TocSelectionConfidence::Exact);
+    }
+
+    #[test]
+    fn a_classic_client_prefers_its_own_toc_then_the_classic_one_then_base() {
+        let all = [
+            "Addon.toc",
+            "Addon_Mainline.toc",
+            "Addon_Classic.toc",
+            "Addon_Vanilla.toc",
+            "Addon_TBC.toc",
+            "Addon_Wrath.toc",
+            "Addon_Cata.toc",
+            "Addon_Mists.toc",
+        ];
+        let select = |flavor, files: &[&str]| {
+            let selected = select_toc_file(
+                "Addon",
+                &files.iter().map(|f| f.to_string()).collect::<Vec<_>>(),
+                flavor,
+            )
+            .expect("select toc");
+            (selected.selected, selected.confidence)
+        };
+        for (flavor, own) in [
+            (GameFlavor::ClassicEra, "Addon_Vanilla.toc"),
+            (GameFlavor::Tbc, "Addon_TBC.toc"),
+            (GameFlavor::Wrath, "Addon_Wrath.toc"),
+            (GameFlavor::Cata, "Addon_Cata.toc"),
+            (GameFlavor::Mists, "Addon_Mists.toc"),
+        ] {
+            assert_eq!(
+                select(flavor, &all),
+                (own.to_string(), TocSelectionConfidence::Exact),
+                "{flavor:?}"
+            );
+            // Without its own TOC, the one every Classic client loads, never Retail's.
+            let without_own = all
+                .iter()
+                .copied()
+                .filter(|file| *file != own)
+                .collect::<Vec<_>>();
+            assert_eq!(
+                select(flavor, &without_own),
+                (
+                    "Addon_Classic.toc".to_string(),
+                    TocSelectionConfidence::Exact
+                ),
+                "{flavor:?}"
+            );
+            assert_eq!(
+                select(flavor, &["Addon.toc", "Addon_Mainline.toc"]),
+                ("Addon.toc".to_string(), TocSelectionConfidence::Fallback),
+                "{flavor:?}"
+            );
+        }
+        assert_eq!(
+            select(GameFlavor::Mists, &["Addon.toc", "Addon-Mists.toc"]).0,
+            "Addon-Mists.toc"
+        );
     }
 
     #[test]

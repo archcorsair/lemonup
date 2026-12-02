@@ -1322,13 +1322,7 @@ fn parse_ownership_source(value: &str) -> Option<OwnershipSource> {
 }
 
 fn parse_flavor(value: &str) -> Option<GameFlavor> {
-    match value {
-        "retail" => Some(GameFlavor::Retail),
-        "classic" => Some(GameFlavor::Classic),
-        "cata" => Some(GameFlavor::Cata),
-        "forever" => Some(GameFlavor::Forever),
-        _ => None,
-    }
+    GameFlavor::from_key(value)
 }
 
 fn parse_addon_kind(value: &str) -> Option<AddonKind> {
@@ -1381,12 +1375,7 @@ fn serialize_ownership_source(value: OwnershipSource) -> &'static str {
 }
 
 fn serialize_flavor(value: GameFlavor) -> &'static str {
-    match value {
-        GameFlavor::Retail => "retail",
-        GameFlavor::Classic => "classic",
-        GameFlavor::Cata => "cata",
-        GameFlavor::Forever => "forever",
-    }
+    value.key()
 }
 
 fn serialize_addon_kind(value: AddonKind) -> &'static str {
@@ -1528,6 +1517,25 @@ mod tests {
         let stored = database.list_addons().expect("list");
         assert_eq!(stored.len(), 1);
         assert_eq!(stored[0].flavor, GameFlavor::Forever);
+    }
+
+    #[test]
+    fn round_trips_every_game() {
+        let temp = tempdir().expect("tempdir");
+        let database = StateDatabase::open(temp.path().join("state.sqlite")).expect("open db");
+
+        for flavor in GameFlavor::ALL {
+            let mut addon = AddonRecord::new(flavor.key(), flavor.key(), SourceKind::Wago);
+            addon.flavor = flavor;
+            database.upsert_addon(&addon).expect("upsert");
+        }
+
+        let stored = database.list_addons().expect("list");
+        assert_eq!(stored.len(), GameFlavor::ALL.len());
+        for addon in stored {
+            assert_eq!(addon.flavor.key(), addon.folder);
+            assert!(addon.unrecognized.is_none(), "{}", addon.folder);
+        }
     }
 
     #[test]
@@ -2897,7 +2905,7 @@ mod tests {
         let mut plain = AddonRecord::new("Plain", "Plain", SourceKind::Wago);
         plain.source_url = Some("https://addons.wago.io/addons/plain".to_string());
         database.upsert_addon(&plain).expect("seed plain");
-        store_value(&database, "Flavored", "flavor", "mists");
+        store_value(&database, "Flavored", "flavor", "titan");
         store_value(&database, "Kinded", "kind", "plugin");
         store_value(&database, "Owned", "ownership_source", "exclusive");
 
@@ -2916,7 +2924,7 @@ mod tests {
         assert_eq!(flavored.source, SourceKind::Manual);
         let values = flavored.unrecognized.expect("flavor kept");
         assert_eq!(values.source, "github");
-        assert_eq!(values.flavor.as_deref(), Some("mists"));
+        assert_eq!(values.flavor.as_deref(), Some("titan"));
 
         let kinded = by_folder("Kinded");
         assert_eq!(kinded.kind, AddonKind::Addon);
@@ -2948,7 +2956,7 @@ mod tests {
             .expect("reconcile");
         assert_eq!(
             stored_values(&database, "Flavored"),
-            ["github", "mists", "addon", "none"].map(str::to_string)
+            ["github", "titan", "addon", "none"].map(str::to_string)
         );
         assert_eq!(stored_values(&database, "Kinded")[2], "plugin");
         assert_eq!(stored_values(&database, "Owned")[3], "exclusive");

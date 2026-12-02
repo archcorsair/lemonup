@@ -9,6 +9,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
+use crate::client::Client;
 use crate::config::{AppConfig, ConfigLoad, ConfigStore};
 use crate::domain::GameFlavor;
 use crate::error::LemonupError;
@@ -24,19 +25,20 @@ pub fn game_name(flavor: GameFlavor) -> &'static str {
     match flavor {
         GameFlavor::Retail => "Retail",
         GameFlavor::Forever => "WoW Forever",
-        GameFlavor::Classic => "Classic",
-        GameFlavor::Cata => "Cataclysm Classic",
+        GameFlavor::ClassicEra => "Classic Era",
+        GameFlavor::Tbc => "TBC Anniversary",
+        GameFlavor::Wrath => "Wrath Classic",
+        GameFlavor::Cata => "Cata Classic",
+        GameFlavor::Mists => "MoP Classic",
     }
 }
 
-/// The profile name a new game of this version gets unless the caller gives one.
-pub fn profile_name_for(flavor: GameFlavor) -> &'static str {
-    match flavor {
-        GameFlavor::Retail => "retail",
-        GameFlavor::Forever => "forever",
-        GameFlavor::Classic => "classic",
-        GameFlavor::Cata => "cata",
-    }
+/// The profile name a new game gets unless the caller gives one: its client folder without
+/// the underscores around it (`retail`, `forever`, `classic_era`, `anniversary`, `classic`).
+/// The name follows the folder, not the game, so it stays right when the folder moves to
+/// another expansion.
+pub fn profile_name_for(addon_dir: &Path) -> Option<&'static str> {
+    Client::of_addons_dir(addon_dir).map(|client| client.folder.trim_matches('_'))
 }
 
 /// One profile as the list of games shows it.
@@ -234,7 +236,7 @@ pub struct CreatedProfile {
 
 /// Sets up a new profile for the install whose AddOns folder is `addon_dir`.
 ///
-/// It is named `name`, or after its game version (`retail`, `forever`) when `name` is
+/// It is named `name`, or after its client folder (`retail`, `classic_era`) when `name` is
 /// `None`. It refuses a name already used, and a folder another profile is bound to or
 /// configured for (compared as [`same_addons_folder`] does, without case where the system
 /// ignores it). It writes the new profile's config, with the shared settings, and binds its
@@ -246,12 +248,16 @@ pub fn create_profile(
 ) -> Result<CreatedProfile, ProfileError> {
     validate_addons_path(addon_dir).map_err(|reason| ProfileError::NotAnAddonsFolder { reason })?;
     let addon_dir = std::path::absolute(addon_dir)?;
-    let flavor = GameFlavor::detect_from_path(&addon_dir).ok_or_else(|| {
-        ProfileError::NotAnAddonsFolder {
-            reason: "path must point to a retail or WoW Forever AddOns folder".to_string(),
-        }
-    })?;
-    let name = name.unwrap_or(profile_name_for(flavor)).to_string();
+    let not_a_game = || ProfileError::NotAnAddonsFolder {
+        reason: crate::wow::NOT_A_GAME_FOLDER.to_string(),
+    };
+    let flavor = GameFlavor::detect_from_path(&addon_dir).ok_or_else(not_a_game)?;
+    let name = match name {
+        Some(name) => name.to_string(),
+        None => profile_name_for(&addon_dir)
+            .ok_or_else(not_a_game)?
+            .to_string(),
+    };
     let paths = roots.paths(&name)?;
     if name == DEFAULT_PROFILE
         || paths.config_file.try_exists()?
@@ -429,8 +435,8 @@ mod tests {
     use tempfile::tempdir;
 
     use super::{
-        ProfileError, create_profile, list_profiles, remember_last_used, remove_profile,
-        tui_profile,
+        ProfileError, create_profile, list_profiles, profile_name_for, remember_last_used,
+        remove_profile, tui_profile,
     };
     use crate::config::{AppConfig, ConfigLoad, ConfigStore, ThemeMode};
     use crate::domain::{AddonKind, AddonRecord, GameFlavor, SourceKind};
@@ -504,6 +510,68 @@ mod tests {
         assert_eq!(list[0].addon_dir.as_deref(), Some(retail.as_path()));
         assert_eq!(list[1].addon_dir.as_deref(), Some(forever.as_path()));
         assert!(list.iter().all(|summary| summary.is_set_up()));
+    }
+
+    #[test]
+    fn the_classic_games_are_named_after_their_folders() {
+        let temp = tempdir().expect("tempdir");
+        let roots = test_roots(temp.path());
+        set_up_default(&roots, &install(temp.path(), "_retail_"), 0);
+        for (client, profile) in [
+            ("_classic_", "classic"),
+            ("_anniversary_", "anniversary"),
+            ("_classic_era_", "classic_era"),
+        ] {
+            let created =
+                create_profile(&roots, &install(temp.path(), client), None).expect("create");
+            assert_eq!(created.paths.profile, profile);
+        }
+
+        let rows = list_profiles(&roots)
+            .expect("list")
+            .into_iter()
+            .map(|summary| (summary.name, summary.display_name, summary.flavor))
+            .collect::<Vec<_>>();
+        let row = |name: &str, shown: &str, flavor| (name.to_string(), shown.to_string(), flavor);
+        assert_eq!(
+            rows,
+            [
+                row("default", "Retail", Some(GameFlavor::Retail)),
+                row("anniversary", "TBC Anniversary", Some(GameFlavor::Tbc)),
+                row("classic", "MoP Classic", Some(GameFlavor::Mists)),
+                row("classic_era", "Classic Era", Some(GameFlavor::ClassicEra)),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_classic_folder_is_named_after_the_expansion_it_runs() {
+        let temp = tempdir().expect("tempdir");
+        let roots = test_roots(temp.path());
+        let classic = install(temp.path(), "_classic_");
+        let client = classic.ancestors().nth(2).expect("client folder");
+        fs::write(
+            client.join(".flavor.info"),
+            "Product Flavor!STRING:0\nwow_classic\n",
+        )
+        .expect("flavor info");
+        let build_info = |version: &str| {
+            fs::write(
+                temp.path().join("wow").join(".build.info"),
+                format!(
+                    "Active!DEC:1|Version!STRING:0|Product!STRING:0\n1|{version}|wow_classic\n"
+                ),
+            )
+            .expect("build info");
+        };
+        build_info("4.4.2.60895");
+        set_up_default(&roots, &classic, 0);
+
+        let shown = || list_profiles(&roots).expect("list")[0].display_name.clone();
+        assert_eq!(shown(), "Cata Classic");
+        build_info("5.5.4.66000");
+        assert_eq!(shown(), "MoP Classic");
+        assert_eq!(profile_name_for(&classic), Some("classic"));
     }
 
     #[test]

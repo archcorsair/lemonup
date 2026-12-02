@@ -677,7 +677,48 @@ fn wowinterface_files_are_filtered_by_interface_number() {
     let retail = ids(GameFlavor::Retail);
     assert_eq!(retail.len(), RETAIL_MAJOR_MIN_FILES);
     assert!(retail.iter().all(|id| id.starts_with("retail")));
-    assert!(ids(GameFlavor::Classic).contains(&"classic".to_string()));
+    assert!(ids(GameFlavor::ClassicEra).contains(&"classic".to_string()));
+}
+
+#[test]
+fn wowinterface_files_for_a_classic_game_are_the_ones_that_list_its_interface() {
+    let file = |id: &str, api: &str| WowiFile {
+        id: id.to_string(),
+        title: id.to_string(),
+        version: "1".to_string(),
+        author: None,
+        folders: vec![WowiFolder {
+            folder: id.to_string(),
+            version: None,
+            api_version: Some(api.to_string()),
+        }],
+        downloads: None,
+        downloads_monthly: None,
+        library: false,
+    };
+    let files = vec![
+        file("era", "11509"),
+        file("tbc", "20506"),
+        file("wrath", "30405"),
+        file("titan", "38002"),
+        file("cata", "40402"),
+        file("mists", "50504"),
+        file("forever", "16001"),
+        file("retail", "120107"),
+        file("every-classic", "11509 20506 30405 40402 50504"),
+    ];
+    let ids = |flavor| {
+        wowi_files_for_flavor(files.clone(), flavor)
+            .into_iter()
+            .map(|file| file.id)
+            .collect::<Vec<_>>()
+    };
+
+    assert_eq!(ids(GameFlavor::ClassicEra), ["era", "every-classic"]);
+    assert_eq!(ids(GameFlavor::Tbc), ["tbc", "every-classic"]);
+    assert_eq!(ids(GameFlavor::Wrath), ["wrath", "every-classic"]);
+    assert_eq!(ids(GameFlavor::Cata), ["cata", "every-classic"]);
+    assert_eq!(ids(GameFlavor::Mists), ["mists", "every-classic"]);
 }
 
 fn exact_wago_pick(fixture: &Fixture) -> (FindInputs, Vec<AddonRecord>, FindReport) {

@@ -32,7 +32,7 @@ impl ProfilesReport {
                 .map(|profile| ProfileRow {
                     name: profile.name.clone(),
                     game: profile.display_name.clone(),
-                    game_version: profile.flavor.map(lemonup_core::profiles::profile_name_for),
+                    game_version: profile.flavor.map(lemonup_core::GameFlavor::key),
                     addon_dir: profile.addon_dir.clone(),
                     addons: profile.addon_count,
                     problem: profile.problem.clone(),
