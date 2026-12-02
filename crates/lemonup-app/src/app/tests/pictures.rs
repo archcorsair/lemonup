@@ -38,7 +38,7 @@ fn frame_text(app: &mut App, width: u16, height: u16) -> String {
 
 #[test]
 fn settings_has_an_addon_pictures_row_that_is_off_where_the_terminal_cant_show_them() {
-    assert_eq!(ConfigField::AddonPictures.label(), "Addon pictures");
+    assert_eq!(ConfigField::AddonPictures.label(), "Addon icons");
     assert_eq!(ConfigField::AddonPictures.kind(), ConfigRowKind::Toggle);
     let at = |field| {
         ConfigField::ALL
@@ -76,7 +76,7 @@ fn settings_has_an_addon_pictures_row_that_is_off_where_the_terminal_cant_show_t
     select_config_field(&mut plain, ConfigField::AddonPictures);
     let narrow = render_rows(&mut plain, 80, 24).join("\n");
     assert!(
-        narrow.contains("off, because this terminal can't show pictures"),
+        narrow.contains("off, because this terminal can't show icons"),
         "{narrow}"
     );
     plain

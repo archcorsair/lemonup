@@ -959,7 +959,7 @@ impl ConfigField {
             Self::SimpleSymbols => "Simple symbols",
             Self::ReduceMotion => "Reduce motion",
             Self::TerminalProgress => "Terminal progress bar",
-            Self::AddonPictures => "Addon pictures",
+            Self::AddonPictures => "Addon icons",
             Self::ShowLibs => "Start with folders shown",
             Self::ChangeGameFolder => "Change game folder…",
             Self::SaveAddonList => "Export addon list to a file…",
@@ -17450,12 +17450,12 @@ pick = "A Pick from TukUI."
 
         // A terminal that can't draw them: no row.
         let text = render_rows(&mut app, 80, 24).join("\n");
-        assert!(!text.contains("Addon pictures"), "{text}");
+        assert!(!text.contains("Addon icons"), "{text}");
 
         // One that can: the row comes after the theme, on.
         app.pictures.assume_kitty();
         let text = render_rows(&mut app, 80, 24).join("\n");
-        assert!(text.contains("Addon pictures"), "{text}");
+        assert!(text.contains("Addon icons"), "{text}");
         assert!(
             !text.contains("Your addon list will look like this"),
             "{text}"

@@ -55,8 +55,9 @@ pub struct AppConfig {
     /// Progress shows in the terminal's own progress bar, on terminals that draw one.
     /// Shared by all games. Configs written before it existed load as `true`.
     pub terminal_progress: bool,
-    /// Addons show their pictures, in terminals that draw them. Shared by all games. Configs
-    /// written before it existed load as `true`.
+    /// Addons show their icons, in terminals that draw them. Shared by all games. Configs
+    /// written before it existed load as `true`. Saved as `addon_icons`.
+    #[serde(rename = "addon_icons")]
     pub addon_pictures: bool,
     /// The sources the Find sheet looks at in this game: `wago`, `wowinterface`, `tukui`.
     /// Missing means all of them. Only this game's `config.toml` holds it. A value that isn't

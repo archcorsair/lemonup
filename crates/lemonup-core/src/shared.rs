@@ -128,7 +128,7 @@ pub struct SharedFields {
     pub show_addon_suggestions: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub terminal_progress: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none", rename = "addon_icons")]
     pub addon_pictures: Option<bool>,
 }
 
@@ -322,7 +322,8 @@ pub struct SharedSettings {
     pub show_addon_suggestions: bool,
     /// Progress shows in the terminal's own progress bar, on terminals that draw one.
     pub terminal_progress: bool,
-    /// Addons show their pictures, in terminals that draw them.
+    /// Addons show their icons, in terminals that draw them. Saved as `addon_icons`.
+    #[serde(rename = "addon_icons")]
     pub addon_pictures: bool,
     /// The profile the TUI opened last; plain `lemonup` opens it again.
     pub last_used_profile: Option<String>,
@@ -1397,7 +1398,7 @@ mod tests {
         assert!(!off.terminal_progress);
     }
 
-    /// Files written before 2.10 have no `addon_pictures`; it reads as on.
+    /// Files written before 2.10 have no `addon_icons`; it reads as on.
     #[test]
     fn files_from_before_addon_pictures_read_them_as_on() {
         let shared = toml::from_str::<SharedSettings>("schema_version = 1\ntheme = \"light\"\n")
@@ -1408,9 +1409,18 @@ mod tests {
         assert!(config.addon_pictures);
         let fields = toml::from_str::<SharedFields>("theme = \"light\"\n").expect("fields");
         assert_eq!(fields.addon_pictures, None);
-        let off = toml::from_str::<SharedSettings>("schema_version = 1\naddon_pictures = false\n")
+        let off = toml::from_str::<SharedSettings>("schema_version = 1\naddon_icons = false\n")
             .expect("shared.toml");
         assert!(!off.addon_pictures);
+        let config = toml::from_str::<AppConfig>("schema_version = 1\naddon_icons = false\n")
+            .expect("config");
+        assert!(!config.addon_pictures);
+        let fields = SharedFields::of(&off);
+        assert!(
+            toml::to_string(&fields)
+                .expect("fields")
+                .contains("addon_icons = false")
+        );
     }
 
     /// Files written before 2.10 have no `show_addon_suggestions`; it reads as on.

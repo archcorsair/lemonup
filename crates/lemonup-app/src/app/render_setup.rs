@@ -655,10 +655,10 @@ impl App {
         }
         lines.push(Line::from(""));
         let note = if on {
-            "Pictures come from Wago.io, WoWInterface, TukUI and GitHub. An addon without one \
+            "Icons come from Wago.io, WoWInterface, TukUI and GitHub. An addon without one \
              shows its initials."
         } else {
-            "No pictures: the list shows names only."
+            "No icons: the list shows names only."
         };
         lines.extend(self.setup_prose(note, roles.muted, width));
         lines

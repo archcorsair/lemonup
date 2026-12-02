@@ -72,7 +72,7 @@ impl PreferenceField {
     pub fn label(self) -> &'static str {
         match self {
             Self::Theme => "Theme",
-            Self::AddonPictures => "Addon pictures",
+            Self::AddonPictures => "Addon icons",
             Self::BackupWtf => "Back up my game settings before updates",
             Self::BackupRetention => "Backups to keep",
             Self::AlsoSetUp => "Also set up my other game",
