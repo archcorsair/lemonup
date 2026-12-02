@@ -79,7 +79,7 @@ Coming from LemonUp 1? Your settings and linked addons carry over on the first r
   same for one addon, and offers a Wago.io name search when nothing matches. Keys `1`, `2` and `3`
   turn a source on or off while you look at the results, and LemonUp remembers the choice for
   each game
-- **Edit .toc fields:** press `e` in Details to change the Title, Notes or Category the game shows
+- **TOC editor:** press `e` in Details to change the Title, Notes or Category the game shows
   for an addon. Updates keep your values, and clearing one puts the original back
 - **Safe updates:** new folders are staged and rolled back if anything fails, folders that belong
   to another addon are never replaced, and deletes can be undone with `z`
