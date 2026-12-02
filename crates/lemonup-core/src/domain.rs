@@ -257,7 +257,7 @@ pub fn source_name(raw: &str) -> Option<String> {
 
 /// Decodes the HTML entities addon sites put in names (`&amp;`, `&lt;`, `&gt;`, `&quot;`,
 /// `&#39;`, `&apos;` and numeric `&#NN;` or `&#xNN;`). Anything else is kept as it is.
-fn decode_html_entities(raw: &str) -> String {
+pub fn decode_html_entities(raw: &str) -> String {
     let mut decoded = String::with_capacity(raw.len());
     let mut rest = raw;
     while let Some(start) = rest.find('&') {

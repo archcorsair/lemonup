@@ -112,6 +112,16 @@ enum WowinterfaceResponse {
     Error(WowinterfaceError),
 }
 
+/// The first addon of a details answer, its name shown as a stored name is: WoWInterface
+/// names carry HTML entities (`&amp;`).
+fn first_addon(addons: Vec<WowinterfaceAddon>) -> Option<WowinterfaceAddon> {
+    let mut addon = addons.into_iter().next()?;
+    if let Some(name) = lemonup_core::domain::source_name(&addon.ui_name) {
+        addon.ui_name = name;
+    }
+    Some(addon)
+}
+
 pub(crate) fn parse_wowinterface_target(value: &str) -> Result<String, String> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
@@ -300,7 +310,7 @@ async fn fetch_wowinterface_addon(
         .await
         .map_err(SourceError::from_keyless_reqwest)?
     {
-        WowinterfaceResponse::Addons(addons) => addons.into_iter().next().ok_or_else(|| {
+        WowinterfaceResponse::Addons(addons) => first_addon(addons).ok_or_else(|| {
             format!("WoWInterface addon '{addon_id}' returned an empty details payload").into()
         }),
         WowinterfaceResponse::Error(error) => {
@@ -946,6 +956,21 @@ mod tests {
                 .expect("parent"),
             "ElvUI_WindTools"
         );
+    }
+
+    #[test]
+    fn a_wowinterface_name_is_shown_without_html_codes() {
+        let addon = super::WowinterfaceAddon {
+            uid: "25328".to_string(),
+            ui_name: "Carbonite (Retail &amp; Classic)".to_string(),
+            ui_version: "1".to_string(),
+            ui_download: "https://cdn.wowinterface.com/downloads/getfile.php?id=25328".to_string(),
+            ui_author_name: "ircdirk".to_string(),
+            ui_file_name: "Carbonite.zip".to_string(),
+        };
+        let first = super::first_addon(vec![addon]).expect("addon");
+        assert_eq!(first.ui_name, "Carbonite (Retail & Classic)");
+        assert!(super::first_addon(Vec::new()).is_none());
     }
 
     #[test]

@@ -154,7 +154,7 @@ pub fn parse_wago_match(bytes: &[u8]) -> Result<WagoAnswer, String> {
             });
             Some(WagoMatch {
                 id: raw.id.into_string(),
-                name: raw.name,
+                name: crate::domain::source_name(&raw.name).unwrap_or(raw.name),
                 website_url: raw.website_url,
                 author: raw.authors.and_then(|authors| authors.into_iter().next()),
                 modules,
@@ -278,6 +278,16 @@ mod tests {
         )
         .expect("file list");
         assert_eq!(files[0].title, "Carbonite All in One (Retail & Classic)");
+    }
+
+    #[test]
+    fn wago_match_names_show_without_html_codes() {
+        let answer = parse_wago_match(
+            br#"{"addons":[{"id":"BW1","name":"BigWigs (Boss Timers &amp; Tools)",
+                 "modules":{"BigWigs":{"hash":"00"}}}]}"#,
+        )
+        .expect("parse");
+        assert_eq!(answer.matches[0].name, "BigWigs (Boss Timers & Tools)");
     }
 
     #[test]

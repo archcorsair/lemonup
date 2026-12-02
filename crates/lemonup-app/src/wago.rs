@@ -197,10 +197,16 @@ impl WagoAddonSummary {
             WagoAddonDetailsResponse::Direct(data) => data,
         };
 
+        // Wago.io sends names and summaries with HTML entities (`&amp;`). Names are kept as a
+        // stored name is (decoded, no color codes); summaries are only decoded.
+        let display_name =
+            lemonup_core::domain::source_name(&raw.display_name).unwrap_or(raw.display_name);
         Self {
             id: raw.id,
-            display_name: raw.display_name,
-            summary: raw.summary,
+            display_name,
+            summary: raw
+                .summary
+                .map(|summary| lemonup_core::domain::decode_html_entities(&summary)),
             owner: raw.owner,
             authors: raw.authors.unwrap_or_default(),
             website_url: raw.website_url,
@@ -235,16 +241,10 @@ impl From<WagoAddonSummary> for WagoSearchResult {
         let version = value
             .release(WagoStability::Stable)
             .and_then(|release| release.label.clone());
-        // Wago.io sends names and summaries with HTML entities (`&amp;`); show them decoded,
-        // the same as a stored name.
-        let display_name =
-            lemonup_core::domain::source_name(&value.display_name).unwrap_or(value.display_name);
         Self {
             id: value.id,
-            display_name,
-            summary: value
-                .summary
-                .and_then(|summary| lemonup_core::domain::source_name(&summary)),
+            display_name: value.display_name,
+            summary: value.summary,
             owner: value.owner,
             authors: value.authors,
             website_url: value.website_url,
@@ -1546,14 +1546,21 @@ mod tests {
     fn wago_names_and_summaries_show_without_html_codes() {
         let popular = parse_popular(
             br#"[{"id":"BW1","display_name":"BigWigs (Boss Timers &amp; Tools)",
-                  "summary":"Boss warnings for 5-man dungeons &amp; scenarios."}]"#,
+                  "summary":"Bars for Health|Rage &amp; more"}]"#,
         )
         .expect("popular");
         assert_eq!(popular[0].display_name, "BigWigs (Boss Timers & Tools)");
+        // A summary is only decoded: text that looks like a color code stays.
         assert_eq!(
             popular[0].summary.as_deref(),
-            Some("Boss warnings for 5-man dungeons & scenarios.")
+            Some("Bars for Health|Rage & more")
         );
+        // An install takes its name from the same answer, so it says the decoded name too.
+        let details = WagoAddonSummary::from_response(
+            serde_json::from_str(r#"{"data":{"id":"BW1","display_name":"A &amp; B"}}"#)
+                .expect("details"),
+        );
+        assert_eq!(details.display_name, "A & B");
     }
 
     #[tokio::test]
