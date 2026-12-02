@@ -16,6 +16,11 @@ pub const MISSING_KEEP: Duration = Duration::from_secs(24 * 60 * 60);
 pub const WOWI_LIST_KEEP: Duration = Duration::from_secs(24 * 60 * 60);
 /// The name of the kept WoWInterface file list in the pictures folder.
 pub const WOWI_LIST_FILE: &str = "wowinterface-v3-filelist.json";
+/// A file of the pictures folder written this long ago goes at the next start: the picture
+/// of an addon not shown for a month. Shown pictures are written again every week.
+pub const PRUNE_AFTER: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+/// A half-written file this old was left by a LemonUp that stopped while writing it.
+const PARTIAL_KEEP: Duration = Duration::from_secs(60 * 60);
 
 /// The letters in the box drawn where an addon has no picture: the first
 /// letters of its first two words ("DB" for Deadly Boss Mods, "EW" for
@@ -64,7 +69,7 @@ pub fn initials(name: &str) -> String {
 
 /// The first picture of every addon in WoWInterface's v3 file list, by addon
 /// id: its first full-size picture, else its first small one. Addons without
-/// any are left out. An error when the list isn't a list of addons, or is empty:
+/// any are left out. An error when the list isn't a list of addons, or has none:
 /// that says nothing about any addon's picture.
 pub fn wowi_pictures(json: &[u8]) -> Result<HashMap<String, String>, String> {
     let unreadable = || "WoWInterface sent a file list LemonUp can't read".to_string();
@@ -75,12 +80,14 @@ pub fn wowi_pictures(json: &[u8]) -> Result<HashMap<String, String>, String> {
         return Err(unreadable());
     };
     let mut pictures = HashMap::new();
+    let mut addons = 0;
     for item in &items {
         let id = match item.get("UID") {
             Some(serde_json::Value::String(id)) => id.trim().to_string(),
             Some(serde_json::Value::Number(id)) => id.to_string(),
             _ => continue,
         };
+        addons += 1;
         let first = |field: &str| {
             item.get(field)
                 .and_then(serde_json::Value::as_array)
@@ -90,23 +97,32 @@ pub fn wowi_pictures(json: &[u8]) -> Result<HashMap<String, String>, String> {
             pictures.insert(id, url);
         }
     }
+    if addons == 0 {
+        return Err(unreadable());
+    }
     Ok(pictures)
 }
 
 /// The square logo of the TukUI addon `slug` in TukUI's addon list, `None` when it has
-/// none. An error when the list isn't a list of addons.
+/// none. An error when the list isn't a list of addons, or has none: that says nothing
+/// about any addon's logo.
 pub fn tukui_logo(json: &[u8], slug: &str) -> Result<Option<String>, String> {
+    let unreadable = || "TukUI sent an addon list LemonUp can't read".to_string();
     let Ok(serde_json::Value::Array(addons)) = serde_json::from_slice(json) else {
-        return Err("TukUI sent an addon list LemonUp can't read".to_string());
+        return Err(unreadable());
     };
+    let slug_of = |addon: &serde_json::Value| {
+        addon
+            .get("slug")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+    };
+    if !addons.iter().any(|addon| slug_of(addon).is_some()) {
+        return Err(unreadable());
+    }
     Ok(addons
         .iter()
-        .find(|addon| {
-            addon
-                .get("slug")
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|value| value.eq_ignore_ascii_case(slug))
-        })
+        .find(|addon| slug_of(addon).is_some_and(|value| value.eq_ignore_ascii_case(slug)))
         .and_then(|addon| addon.get("logo_square_url").and_then(web_address)))
 }
 
@@ -181,6 +197,29 @@ impl PictureStore {
         remove_if_there(&self.dir.join(format!("{key}.img")))
     }
 
+    /// Removes the files nobody wrote for `PRUNE_AFTER` before `now`, and half-written ones
+    /// left behind, so the folder doesn't grow forever. How many went.
+    pub fn prune(&self, now: SystemTime) -> usize {
+        let Ok(entries) = fs::read_dir(&self.dir) else {
+            return 0;
+        };
+        let mut removed = 0;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+                continue;
+            }
+            let partial = path
+                .extension()
+                .is_some_and(|extension| extension == "partial");
+            let keep = if partial { PARTIAL_KEEP } else { PRUNE_AFTER };
+            if !fresh(&path, keep, now) && fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
+        }
+        removed
+    }
+
     /// A file of the store that isn't an addon's picture, such as a kept list.
     pub fn file(&self, name: &str) -> PathBuf {
         self.dir.join(name)
@@ -217,11 +256,11 @@ const FUTURE_SLACK: Duration = Duration::from_secs(60);
 /// leaves half a picture.
 pub fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let partial = partial_path(path);
-    if let Err(error) = fs::write(&partial, bytes) {
+    let written = fs::write(&partial, bytes).and_then(|()| fs::rename(&partial, path));
+    if written.is_err() {
         let _ = fs::remove_file(&partial);
-        return Err(error);
     }
-    fs::rename(&partial, path)
+    written
 }
 
 /// A file of its own to write `path` into first: two LemonUps writing the same file never
@@ -321,6 +360,8 @@ mod tests {
         assert!(wowi_pictures(b"{\"ERROR\":\"x\"}").is_err());
         assert!(wowi_pictures(b"not json").is_err());
         assert!(wowi_pictures(b"[]").is_err());
+        // So does a list of something other than addons.
+        assert!(wowi_pictures(br#"[{"ERROR":"x"}]"#).is_err());
     }
 
     #[test]
@@ -339,6 +380,62 @@ mod tests {
         assert_eq!(tukui_logo(json, "tukui"), Ok(None));
         assert_eq!(tukui_logo(json, "other"), Ok(None));
         assert!(tukui_logo(b"{}", "elvui").is_err());
+        // An empty list, or one of something other than addons, says nothing about logos.
+        assert!(tukui_logo(b"[]", "elvui").is_err());
+        assert!(tukui_logo(br#"[{"error":"busy"}]"#, "elvui").is_err());
+    }
+
+    #[test]
+    fn files_not_written_for_a_month_go_and_so_do_half_written_ones() {
+        let temp = tempfile::tempdir().expect("temp");
+        let store = PictureStore::new(temp.path());
+        store.write_picture("wago-new", b"png").expect("write");
+        store.write_picture("wago-old", b"png").expect("write");
+        store.write_missing("tukui-gone").expect("write");
+        let left = store.dir().join("wago-new.123-0.partial");
+        fs::write(&left, b"half").expect("write");
+        let now = SystemTime::now();
+        let set_age = |name: &str, age: Duration| {
+            let file = fs::File::options()
+                .write(true)
+                .open(store.dir().join(name))
+                .expect("open");
+            file.set_modified(now - age).expect("set time");
+        };
+        set_age("wago-old.img", PRUNE_AFTER + Duration::from_secs(60));
+        set_age("tukui-gone.none", PRUNE_AFTER + Duration::from_secs(60));
+
+        // A partial being written right now stays.
+        assert_eq!(store.prune(now), 2);
+        assert!(left.exists());
+        assert!(store.dir().join("wago-new.img").exists());
+        assert!(!store.dir().join("wago-old.img").exists());
+        assert!(!store.dir().join("tukui-gone.none").exists());
+
+        set_age(
+            "wago-new.123-0.partial",
+            PARTIAL_KEEP + Duration::from_secs(60),
+        );
+        assert_eq!(store.prune(now), 1);
+        assert!(!left.exists());
+        // A folder that isn't there has nothing to remove.
+        assert_eq!(PictureStore::new(&temp.path().join("none")).prune(now), 0);
+    }
+
+    #[test]
+    fn a_write_that_fails_leaves_no_half_written_file() {
+        let temp = tempfile::tempdir().expect("temp");
+        // A folder where the file goes: the write succeeds, putting it in place fails.
+        let target = temp.path().join("taken");
+        fs::create_dir(&target).expect("dir");
+        fs::write(target.join("inside"), b"x").expect("write");
+        assert!(write_whole(&target, b"bytes").is_err());
+        let names: Vec<_> = fs::read_dir(temp.path())
+            .expect("list")
+            .flatten()
+            .map(|entry| entry.file_name())
+            .collect();
+        assert_eq!(names, ["taken"], "{names:?}");
     }
 
     #[test]

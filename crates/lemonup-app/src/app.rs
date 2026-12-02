@@ -3932,8 +3932,9 @@ impl App {
             return true;
         }
 
-        // A picture on its way lands on a tick.
-        if self.pictures_on() && self.pictures.loading() {
+        // A picture on its way lands on a tick, in the list or in setup's preview. Pictures
+        // load only while they show.
+        if self.pictures.loading() {
             return true;
         }
 
@@ -7949,11 +7950,21 @@ impl App {
     /// Asks the terminal whether it draws pictures. Once, after the terminal starts, and only
     /// when pictures are on: turned off, LemonUp sends the terminal nothing about them.
     pub fn detect_pictures(&mut self) {
+        self.detect_pictures_with(|name| std::env::var(name).ok());
+    }
+
+    fn detect_pictures_with(&mut self, env: impl Fn(&str) -> Option<String>) {
         if self.config_pane.draft.addon_pictures {
-            self.pictures.detect(|name| std::env::var(name).ok());
+            self.pictures.detect(env);
         } else {
-            self.pictures.skip_detect(|name| std::env::var(name).ok());
+            self.pictures.skip_detect(env);
         }
+    }
+
+    /// Clears pictures not shown for a month out of the cache, away from the screen.
+    pub fn prune_pictures(&self) {
+        let store = self.pictures.store().clone();
+        std::thread::spawn(move || store.prune(std::time::SystemTime::now()));
     }
 
     /// Whether the terminal draws addon pictures, so setup asks whether to show them.

@@ -283,6 +283,12 @@ impl Pictures {
         self.support = Support::Kitty;
     }
 
+    /// As if `key`'s picture were on its way.
+    #[cfg(test)]
+    pub(crate) fn assume_loading(&self, key: &str) {
+        self.state.borrow_mut().loading.insert(key.to_string());
+    }
+
     /// As if `id`'s picture had arrived: a small gray square.
     #[cfg(test)]
     pub(crate) fn assume_ready(&self, id: &PictureId) {
@@ -297,12 +303,25 @@ impl Pictures {
         (self.wago_key.as_deref(), self.flavor)
     }
 
+    pub(crate) fn store(&self) -> &PictureStore {
+        &self.store
+    }
+
     pub(crate) fn support(&self) -> Support {
         self.support
     }
 
     /// The Wago.io key and game the pictures are asked for.
+    /// Wago.io pictures that couldn't be had are asked again at once when either changes: a
+    /// key typed in just now is used right away.
     pub(crate) fn set_source(&mut self, wago_key: Option<String>, flavor: GameFlavor) {
+        if self.wago_key != wago_key || self.flavor != flavor {
+            // Wago.io keys start "wago-" (`picture_key`).
+            self.state
+                .borrow_mut()
+                .failed
+                .retain(|key, _| !key.starts_with("wago-"));
+        }
         self.wago_key = wago_key;
         self.flavor = flavor;
     }
@@ -499,6 +518,8 @@ impl Pictures {
         roles: &ColorRoles,
         size: PictureSize,
     ) -> Option<Placement> {
+        // Only what is on the buffer: a window narrower than the list's gutter has no room.
+        let area = area.intersection(buffer.area);
         if area.width == 0 || area.height == 0 || self.support != Support::Kitty {
             return None;
         }
@@ -788,11 +809,18 @@ async fn wowi_list(
     WOWI_PICTURES
         .get_or_try_init(|| async {
             let file = store.file(WOWI_LIST_FILE);
-            if fresh(&file, WOWI_LIST_KEEP, SystemTime::now())
-                && let Ok(bytes) = std::fs::read(&file)
-                && let Ok(pictures) = wowi_pictures(&bytes)
-            {
-                return Ok(Arc::new(pictures));
+            if fresh(&file, WOWI_LIST_KEEP, SystemTime::now()) {
+                // A big list: read it off the screen's thread, as when it is downloaded.
+                let kept = file.clone();
+                let read = tokio::task::spawn_blocking(move || {
+                    std::fs::read(&kept)
+                        .ok()
+                        .and_then(|bytes| wowi_pictures(&bytes).ok())
+                })
+                .await;
+                if let Ok(Some(pictures)) = read {
+                    return Ok(Arc::new(pictures));
+                }
             }
             if WOWI_FAILED
                 .lock()
@@ -845,9 +873,7 @@ async fn wowi_list(
 /// The body of a GET to a source, through its pause, refused past `max` bytes.
 async fn get_bytes(url: &str, source: SourceKind, max: usize) -> Result<Vec<u8>, SourceError> {
     crate::source_pause::guard(source)?;
-    let client = crate::http::client_builder()
-        .build()
-        .map_err(SourceError::from_reqwest)?;
+    let client = picture_client()?;
     let response = client
         .get(url)
         .send()
@@ -883,9 +909,7 @@ async fn download(
     }
     let _turn = turn(limits, source).await?;
     crate::source_pause::guard(source)?;
-    let client = crate::http::client_builder()
-        .build()
-        .map_err(SourceError::from_reqwest)?;
+    let client = picture_client()?;
     let response = client
         .get(address)
         .send()
@@ -905,18 +929,29 @@ async fn download(
             return Ok(None);
         }
     }
-    let Some(image) = decode(&bytes) else {
-        return Ok(None);
-    };
-    let image = smaller(image);
+    picture_from(&bytes, address).map(Some)
+}
+
+/// A client for pictures and their lists: https only, redirects included, so a redirect to
+/// plain http is an error and never followed.
+fn picture_client() -> Result<reqwest::Client, SourceError> {
+    crate::http::client_builder()
+        .https_only(true)
+        .build()
+        .map_err(SourceError::from_reqwest)
+}
+
+/// The downloaded picture, made smaller, and the PNG LemonUp keeps of it. Bytes that aren't a
+/// picture are an error, not "no picture": a captive portal's or a proxy's page says nothing
+/// about the addon, so the picture is asked again later.
+fn picture_from(bytes: &[u8], address: &str) -> Result<(DynamicImage, Vec<u8>), SourceError> {
+    let unreadable = || SourceError::from(format!("{address} answered with no picture"));
+    let image = smaller(decode(bytes).ok_or_else(unreadable)?);
     let mut png = Vec::new();
-    if image
+    image
         .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
-        .is_err()
-    {
-        return Ok(None);
-    }
-    Ok(Some((image, png)))
+        .map_err(|_| unreadable())?;
+    Ok((image, png))
 }
 
 /// A picture from PNG, JPEG, WebP or GIF bytes, within sane limits.
@@ -1045,6 +1080,92 @@ mod tests {
             PictureSize::Row,
         );
         assert_eq!(buffer, Buffer::empty(Rect::new(0, 0, 10, 3)));
+    }
+
+    #[test]
+    fn a_new_wago_key_asks_again_for_wago_pictures_that_couldnt_be_had() {
+        let mut pictures = Pictures::new(std::path::Path::new("/nonexistent"));
+        {
+            let mut state = pictures.state.borrow_mut();
+            state.failed.insert("wago-abc".to_string(), Instant::now());
+            state
+                .failed
+                .insert("tukui-elvui".to_string(), Instant::now());
+        }
+        // The same key and game: nothing changes.
+        pictures.set_source(None, GameFlavor::Retail);
+        assert_eq!(pictures.state.borrow().failed.len(), 2);
+        pictures.set_source(Some("typed".to_string()), GameFlavor::Retail);
+        let failed = pictures.state.borrow().failed.clone();
+        assert!(!failed.contains_key("wago-abc"));
+        assert!(failed.contains_key("tukui-elvui"));
+    }
+
+    #[test]
+    fn a_picture_past_the_screens_edge_draws_only_what_fits() {
+        let mut pictures = Pictures::new(std::path::Path::new("/nonexistent"));
+        pictures.assume_kitty();
+        pictures.begin_frame((4, 1));
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 4, 1));
+        // A window narrower than the list's gutter.
+        let id = PictureId::None;
+        pictures.place(
+            &id,
+            "ElvUI",
+            Rect::new(5, 0, 2, 1),
+            &mut buffer,
+            &roles(),
+            PictureSize::Row,
+        );
+        pictures.place(
+            &id,
+            "ElvUI",
+            Rect::new(3, 0, 2, 1),
+            &mut buffer,
+            &roles(),
+            PictureSize::Row,
+        );
+        assert_eq!(buffer[(3, 0)].symbol(), "E");
+        // A large box partly or wholly off the screen, as Details in a tiny window.
+        for area in [
+            Rect::new(3, 0, 8, 6),
+            Rect::new(9, 3, 8, 6),
+            Rect::new(2, 0, 3, 3),
+        ] {
+            pictures.place(
+                &id,
+                "ElvUI",
+                area,
+                &mut buffer,
+                &roles(),
+                PictureSize::Large,
+            );
+        }
+    }
+
+    #[test]
+    fn a_download_that_isnt_a_picture_is_an_error_not_no_picture() {
+        let page = b"<html>Sign in to the hotel Wi-Fi</html>";
+        assert!(picture_from(page, "https://example.com/a.png").is_err());
+        let mut png = Vec::new();
+        DynamicImage::new_rgba8(4, 4)
+            .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
+            .expect("png");
+        let (image, kept) = picture_from(&png, "https://example.com/a.png").expect("a picture");
+        assert_eq!((image.width(), image.height()), (4, 4));
+        assert!(!kept.is_empty());
+    }
+
+    #[tokio::test]
+    async fn pictures_are_never_asked_for_over_plain_http() {
+        let client = picture_client().expect("client");
+        // Refused before any connection, as a redirect to http is.
+        let error = client
+            .get("http://127.0.0.1:9/a.png")
+            .send()
+            .await
+            .expect_err("refused");
+        assert!(error.is_builder(), "{error:?}");
     }
 
     #[test]

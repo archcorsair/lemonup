@@ -963,6 +963,7 @@ async fn run_tui(
     }
     let mut tui = Tui::enter()?;
     app.detect_pictures();
+    app.prune_pictures();
     let events = EventHandler::new(Duration::from_millis(100));
     let result = app.run(tui.terminal_mut(), events).await;
     tui.exit()?;

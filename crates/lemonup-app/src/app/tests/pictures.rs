@@ -90,18 +90,9 @@ fn settings_has_an_addon_pictures_row_that_is_off_where_the_terminal_cant_show_t
 fn pictures_off_at_start_leave_the_terminal_unasked_and_turn_on_from_the_next_start() {
     let mut app = app_for_tests(ShellMode::Dashboard);
     app.config_pane.draft.addon_pictures = false;
-    // Off: the terminal isn't asked (which would write to it and read its answer here).
-    app.detect_pictures();
-    assert!(
-        matches!(
-            app.pictures.support(),
-            Support::NotAsked | Support::Multiplexer | Support::NoGraphics
-        ),
-        "{:?}",
-        app.pictures.support()
-    );
-    // In a terminal that may draw them (here whatever runs the tests may say otherwise).
-    app.pictures.skip_detect(|_| None);
+    // Off: the terminal isn't asked (which would write to it and read its answer here), in
+    // a terminal that may draw them.
+    app.detect_pictures_with(|_| None);
     assert_eq!(app.pictures.support(), Support::NotAsked);
     assert!(!app.look_setting_forced(ConfigField::AddonPictures));
     assert_eq!(
@@ -228,4 +219,32 @@ fn a_question_over_the_list_keeps_its_pictures_off() {
         "{}",
         rows.join("\n")
     );
+}
+
+#[test]
+fn setup_preview_pictures_on_their_way_keep_the_screen_drawing_with_pictures_off_in_settings() {
+    let temp = tempdir().expect("tempdir");
+    let (paths, retail, _forever) = two_client_profile(temp.path());
+    std::fs::remove_file(&paths.config_file).expect("start without a config");
+    let mut app = App::bootstrap(
+        paths,
+        AppRuntime::new(DEFAULT_PROFILE.to_string(), None, Vec::new()),
+    )
+    .expect("bootstrap");
+    app.onboarding = app.onboarding.choose_install(&retail);
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.onboarding.step, OnboardingStep::Preferences);
+    app.pictures.assume_kitty();
+    // Off in Settings, on in setup's preview, which loads its pictures.
+    app.config_pane.draft.addon_pictures = false;
+    app.onboarding.draft.addon_pictures = true;
+    // The game was found, so setup itself has nothing moving.
+    app.onboarding.phase =
+        crate::onboarding::OnboardingPhase::Found(crate::onboarding::FoundState {
+            installs: Vec::new(),
+            selected: 0,
+        });
+    assert!(!app.has_active_animation());
+    app.pictures.assume_loading("tukui-elvui");
+    assert!(app.has_active_animation());
 }

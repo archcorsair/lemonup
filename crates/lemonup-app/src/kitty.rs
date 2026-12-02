@@ -7,7 +7,8 @@
 //! <https://sw.kovidgoyal.net/kitty/graphics-protocol/#unicode-placeholders>.
 
 use std::fmt::Write as _;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, SystemTime};
 
 use image::{DynamicImage, RgbaImage, imageops};
@@ -77,7 +78,8 @@ fn ask(query: &str) -> Option<Vec<u8>> {
     use std::os::fd::AsRawFd;
 
     // The answers come on the terminal, which isn't stdin here: LemonUp would read them as keys.
-    if !std::io::stdin().is_terminal() {
+    // A query written anywhere but the terminal (stdout sent to a file) goes unanswered.
+    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         return None;
     }
     let mut stdout = std::io::stdout();
@@ -96,8 +98,11 @@ fn read_until_end(fd: std::os::fd::RawFd, timeout: Duration) -> Option<Vec<u8>> 
     let mut chunk = [0u8; 256];
     while !answers_end(&answers) {
         let left = deadline.checked_duration_since(std::time::Instant::now())?;
-        if !readable(fd, left)? {
-            return None;
+        match readable(fd, left) {
+            Ok(true) => {}
+            // A signal (a resize as LemonUp starts) cut the wait short: wait for the rest.
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Ok(false) | Err(_) => return None,
         }
         // SAFETY: `chunk` is a writable buffer of `chunk.len()` bytes for the whole call.
         let read = unsafe { libc::read(fd, chunk.as_mut_ptr().cast(), chunk.len()) };
@@ -114,12 +119,13 @@ fn read_until_end(fd: std::os::fd::RawFd, timeout: Duration) -> Option<Vec<u8>> 
     Some(answers)
 }
 
-/// Whether `fd` has something to read within `timeout`; `None` when it can't be asked.
-/// `select`, because macOS's `poll` doesn't work on terminals.
+/// Whether `fd` has something to read within `timeout`, or why it can't be asked (an
+/// `Interrupted` error when a signal came first). `select`, because macOS's `poll` doesn't
+/// work on terminals.
 #[cfg(unix)]
-fn readable(fd: std::os::fd::RawFd, timeout: Duration) -> Option<bool> {
+fn readable(fd: std::os::fd::RawFd, timeout: Duration) -> std::io::Result<bool> {
     if !(0..libc::FD_SETSIZE as i32).contains(&fd) {
-        return None;
+        return Err(std::io::ErrorKind::InvalidInput.into());
     }
     // `suseconds_t` is 64 bits on Linux but 32 on macOS, so the conversion can fail there.
     #[allow(clippy::unnecessary_fallible_conversions)]
@@ -129,7 +135,7 @@ fn readable(fd: std::os::fd::RawFd, timeout: Duration) -> Option<bool> {
     };
     // SAFETY: `fds` is a zeroed `fd_set` that FD_ZERO and FD_SET fill in, and `fd` is below
     // FD_SETSIZE, checked above. `select` reads and writes only `fds` and `wait`.
-    let ready = unsafe {
+    unsafe {
         let mut fds: libc::fd_set = std::mem::zeroed();
         libc::FD_ZERO(&mut fds);
         libc::FD_SET(fd, &mut fds);
@@ -140,9 +146,11 @@ fn readable(fd: std::os::fd::RawFd, timeout: Duration) -> Option<bool> {
             std::ptr::null_mut(),
             &mut wait,
         );
-        ready > 0 && libc::FD_ISSET(fd, &fds)
-    };
-    Some(ready)
+        if ready < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(ready > 0 && libc::FD_ISSET(fd, &fds))
+    }
 }
 
 /// Windows terminals don't draw kitty pictures.
@@ -196,8 +204,8 @@ pub(crate) struct Picture {
     /// The color of its placeholders, which names its id, and the id's highest byte.
     id_color: String,
     id_extra: u16,
-    send: String,
-    sent: AtomicBool,
+    /// The picture itself, until it is sent; then it goes, so memory keeps only placeholders.
+    send: Mutex<Option<String>>,
 }
 
 impl Picture {
@@ -210,8 +218,7 @@ impl Picture {
             cells,
             id_color: format!("\x1b[38;2;{red};{green};{blue}m"),
             id_extra: u16::from(id_extra),
-            send: send_text(&pixels, cells, id),
-            sent: AtomicBool::new(false),
+            send: Mutex::new(Some(send_text(&pixels, cells, id))),
         }
     }
 
@@ -227,27 +234,26 @@ impl Picture {
         if width == 0 || height == 0 {
             return;
         }
-        let mut send = (!self.sent.swap(true, Ordering::SeqCst)).then_some(self.send.as_str());
+        let mut send = self
+            .send
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
         let rest_of_row: String =
             std::iter::repeat_n(PLACEHOLDER, usize::from(width - 1)).collect();
-        // Back to where the row started, then to the area's last cell, as if the row's text
-        // took one cell each. Going back also puts back the colors from before the row (kitty
-        // and Ghostty save them with the cursor), so the id's color ends with the row.
-        let mut back = String::from("\x1b[u");
-        if area.width > 1 {
-            let _ = write!(back, "\x1b[{}C", area.width - 1);
-        }
-        if area.height > 1 {
-            let _ = write!(back, "\x1b[{}B", area.height - 1);
-        }
+        // Back to where the row started (`ESC 8`, which every terminal restores the colors
+        // with, so the id's color ends with the row), then just past the row, where the
+        // cursor would be had each placeholder taken one cell: a cell drawn next without a
+        // move lands in its place.
+        let back = format!("\x1b8\x1b[{width}C");
         for y in 0..height {
             let mut symbol = String::new();
             if let Some(send) = send.take() {
-                symbol.push_str(send);
+                symbol.push_str(&send);
             }
             let _ = write!(
                 symbol,
-                "\x1b[s{}{PLACEHOLDER}{}{}{}",
+                "\x1b7{}{PLACEHOLDER}{}{}{}",
                 self.id_color,
                 diacritic(y),
                 diacritic(0),
@@ -721,9 +727,52 @@ mod tests {
     fn terminals_that_draw_no_placeholders_are_not_asked() {
         let wezterm =
             |name: &str| (name == "WEZTERM_EXECUTABLE").then(|| "/usr/bin/wezterm".to_string());
+        assert!(!may_draw(&wezterm));
         assert_eq!(query(&wezterm), None);
         let konsole = |name: &str| (name == "KONSOLE_VERSION").then(|| "230804".to_string());
+        assert!(!may_draw(&konsole));
         assert_eq!(query(&konsole), None);
+        assert_eq!(may_draw(&|_: &str| None), cfg!(unix));
+    }
+
+    /// A signal while LemonUp waits for the answers (a resize as it starts) doesn't end the
+    /// wait: the answers that come after it are still read.
+    #[cfg(unix)]
+    #[test]
+    fn a_signal_during_the_wait_still_reads_the_answers() {
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+
+        extern "C" fn nothing(_: libc::c_int) {}
+        // SAFETY: a handler that does nothing, for a signal nothing else in the tests uses,
+        // installed without SA_RESTART so `select` returns early with EINTR.
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = nothing as extern "C" fn(libc::c_int) as libc::sighandler_t;
+            libc::sigemptyset(&mut action.sa_mask);
+            action.sa_flags = 0;
+            assert_eq!(
+                libc::sigaction(libc::SIGUSR2, &action, std::ptr::null_mut()),
+                0
+            );
+        }
+        let (reader, mut writer) = std::io::pipe().expect("pipe");
+        // SAFETY: pthread_self names this thread, which outlives the helper (joined below).
+        let waiting = unsafe { libc::pthread_self() };
+        let helper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            // SAFETY: `waiting` is the test's thread, still running until the join.
+            unsafe { libc::pthread_kill(waiting, libc::SIGUSR2) };
+            std::thread::sleep(Duration::from_millis(100));
+            writer
+                .write_all(b"\x1b_Gi=31;OK\x1b\\\x1b[6;20;10t\x1b[0n")
+                .expect("write");
+            writer
+        });
+        let answers = read_until_end(reader.as_raw_fd(), Duration::from_secs(2));
+        drop(helper.join().expect("helper"));
+        let answers = answers.expect("answers after the signal");
+        assert!(read_answers(&answers).0);
     }
 
     #[cfg(unix)]
@@ -775,11 +824,13 @@ mod tests {
         let square = DynamicImage::new_rgba8(64, 64);
         let picture = Picture::new(&square, (14, 6), cell);
         assert_eq!(picture.cells(), (12, 6));
-        assert!(
-            picture.send.contains("s=120,v=120,"),
-            "{}",
-            &picture.send[..80]
-        );
+        let send = picture
+            .send
+            .lock()
+            .expect("send")
+            .clone()
+            .expect("not sent yet");
+        assert!(send.contains("s=120,v=120,"), "{}", &send[..80]);
         // A tall one in a row's two cells still takes both, so nothing old shows beside it.
         let tall = DynamicImage::new_rgba8(20, 100);
         let picture = Picture::new(&tall, (2, 1), cell);
@@ -804,12 +855,38 @@ mod tests {
         let (first, skipped) = draw();
         assert!(first.starts_with("\x1b_Gq=2,i="), "{first:?}");
         assert!(first.contains(",a=T,U=1,f=32,t=d,s=16,v=16,c=2,r=1,m=0;"));
-        // One row: back to its start and over one cell, never down a row.
-        assert!(first.ends_with("\x1b[u\x1b[1C"), "{first:?}");
+        // One row: back to its start (colors too), then just past its two cells.
+        assert!(first.contains("\x1b7\x1b[38;2;"), "{first:?}");
+        assert!(first.ends_with("\x1b8\x1b[2C"), "{first:?}");
         assert!(first.contains(PLACEHOLDER));
         assert!(skipped);
         let (second, _) = draw();
         assert!(!second.contains("\x1b_G") && second.contains(PLACEHOLDER));
+        // Once sent, the picture itself is no longer kept.
+        assert!(picture.send.lock().expect("send").is_none());
+    }
+
+    #[test]
+    fn each_row_of_a_picture_ends_just_past_itself_on_its_own_row() {
+        let picture = Picture::new(
+            &DynamicImage::new_rgba8(16, 48),
+            (1, 3),
+            CellSize {
+                width: 16,
+                height: 16,
+            },
+        );
+        assert_eq!(picture.cells(), (1, 3));
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 4, 3));
+        picture.render(Rect::new(0, 0, 1, 3), &mut buffer);
+        for y in 0..3 {
+            let row = buffer[(0, y)].symbol();
+            // A cell drawn next without a move, the one after the picture, lands in place:
+            // never on a row below or over the picture.
+            assert!(row.ends_with("\x1b8\x1b[1C"), "{row:?}");
+            let after = row.rsplit(PLACEHOLDER).next().unwrap_or_default();
+            assert!(!after.contains('B'), "{after:?}");
+        }
     }
 
     #[test]
@@ -817,14 +894,18 @@ mod tests {
         use ratatui::Terminal;
         use ratatui::backend::TestBackend;
 
+        // A tall, narrow picture, which alone would take one column of the row's two.
         let picture = Picture::new(
-            &DynamicImage::new_rgba8(16, 16),
+            &DynamicImage::new_rgba8(2, 100),
             (2, 1),
             CellSize {
                 width: 8,
                 height: 16,
             },
         );
+        // Text right after the picture's cells: ratatui reads the first cell's text as wide
+        // and leaves the next cell out of its diff, so that cell must be the picture's own.
+        let after = picture.cells().0;
         let mut terminal = Terminal::new(TestBackend::new(20, 1)).expect("terminal");
         // The first frame sends the picture: its first cell's text is thousands of characters.
         for name in ["First name", "Other name", "Third"] {
@@ -832,10 +913,10 @@ mod tests {
                 .draw(|frame| {
                     let buffer = frame.buffer_mut();
                     picture.render(Rect::new(0, 0, 2, 1), buffer);
-                    buffer.set_string(3, 0, name, ratatui::style::Style::default());
+                    buffer.set_string(after, 0, name, ratatui::style::Style::default());
                 })
                 .expect("draw");
-            let shown: String = (3..20)
+            let shown: String = (after..20)
                 .map(|x| terminal.backend().buffer()[(x, 0)].symbol().to_string())
                 .collect();
             assert_eq!(shown.trim_end(), name);
