@@ -2198,21 +2198,60 @@ impl DashboardState {
         self.failed_folders.clear();
     }
 
-    /// Forgets the failures `addons` (as another LemonUp stored them) show are over: a check
-    /// that worked since, or an update. Other addons' failures stay.
-    fn forget_failures_superseded_by(&mut self, addons: &[AddonRecord]) {
+    /// Brings what the list remembers beside the stored rows in line with `addons`, as another
+    /// LemonUp stored them. A check or update failure is forgotten once a check of the addon
+    /// worked since, the addon changed (updated or linked anew), or it left the list or came
+    /// back to it. What the last scan read from an addon's .toc files is forgotten when its
+    /// stored row changed, so Details shows the stored values until the next scan instead of
+    /// calling them "not in the files". Other addons keep theirs.
+    fn forget_what_stored_rows_superseded(&mut self, addons: &[AddonRecord]) {
+        let items = self
+            .items
+            .iter()
+            .map(|item| (item.folder.as_str(), item))
+            .collect::<HashMap<_, _>>();
+        let mut stale_failure = HashSet::new();
+        let mut stale_update_failure = HashSet::new();
+        let mut stale_toc = HashSet::new();
         for addon in addons {
-            let Some(item) = self.items.iter().find(|item| item.folder == addon.folder) else {
+            let Some(item) = items.get(addon.folder.as_str()) else {
+                stale_failure.insert(addon.folder.clone());
+                stale_update_failure.insert(addon.folder.clone());
+                stale_toc.insert(addon.folder.clone());
                 continue;
             };
-            let updated = addon.version != item.version || addon.updated_at != item.updated_at;
-            let checked = addon.last_checked_at > item.last_checked_at;
-            if updated || checked {
-                self.check_failures.remove(&addon.folder);
+            // Not `updated_at`: a scan sets it on every row it reads.
+            let changed = addon.version != item.version
+                || addon.git_commit != item.git_commit
+                || addon.release_tag != item.release_tag
+                || addon.source != item.source
+                || addon.source_url != item.source_url;
+            let checked =
+                addon.last_checked_at.is_some() && addon.last_checked_at != item.last_checked_at;
+            if changed || checked {
+                stale_failure.insert(addon.folder.clone());
             }
-            if updated {
-                self.failed_folders.retain(|failed| *failed != addon.folder);
+            if changed {
+                stale_update_failure.insert(addon.folder.clone());
             }
+            if changed || addon.toc_overrides != item.toc_overrides {
+                stale_toc.insert(addon.folder.clone());
+            }
+        }
+        let stored = addons
+            .iter()
+            .map(|addon| addon.folder.as_str())
+            .collect::<HashSet<_>>();
+        self.check_failures.retain(|folder, _| {
+            stored.contains(folder.as_str()) && !stale_failure.contains(folder)
+        });
+        self.failed_folders.retain(|folder| {
+            stored.contains(folder.as_str()) && !stale_update_failure.contains(folder)
+        });
+        if let Some(report) = &mut self.drift_report {
+            report.toc_fields.retain(|folder, _| {
+                stored.contains(folder.as_str()) && !stale_toc.contains(folder)
+            });
         }
     }
 
@@ -4026,6 +4065,10 @@ impl App {
             && !self.delete_in_progress
             && !self.undo_delete_in_progress
             && !self.import_running
+            && !self.find.looking()
+            && self.find.replacements.is_empty()
+            && self.dashboard.detail_mode != DetailMode::TocEdit
+            && !self.dashboard.filter_editing
             && self.active_question().is_none()
     }
 
@@ -4036,12 +4079,18 @@ impl App {
         let Some(stamp) = self.state_changes.changed() else {
             return;
         };
-        match StateDatabase::read_addons(&self.state_db_file) {
-            Ok(addons) => {
-                self.dashboard.forget_failures_superseded_by(&addons);
+        // On the UI thread: never wait long for another writer; the next look tries again.
+        match StateDatabase::read_addons_for_refresh(
+            &self.state_db_file,
+            StdDuration::from_millis(100),
+        ) {
+            Ok(Some(addons)) => {
+                self.dashboard.forget_what_stored_rows_superseded(&addons);
                 self.apply(AppAction::ReplaceDashboardAddons(addons));
                 self.state_changes.saw(stamp);
             }
+            // Being created or replaced: the list stays until there is something to read.
+            Ok(None) => {}
             Err(error) => {
                 tracing::warn!(%error, "could not read the addons another LemonUp changed");
             }
@@ -18111,7 +18160,7 @@ pick = "A Pick from TukUI."
     }
 
     #[test]
-    fn list_forgets_failures_another_lemonup_has_since_fixed() {
+    fn list_forgets_only_what_another_lemonup_has_since_changed() {
         let temp = tempdir().expect("tempdir");
         let mut app = app_watching_a_state_database(temp.path());
         let failure = || super::CheckFailure {
@@ -18123,26 +18172,29 @@ pick = "A Pick from TukUI."
         };
         let cli = StateDatabase::open(&app.state_db_file).expect("open as the CLI");
         let base = OffsetDateTime::from_unix_timestamp(1_700_000_000).expect("base");
-        let mut checked = AddonRecord::new("Checked", "Checked", SourceKind::Wago);
-        checked.version = Some("1.0".to_string());
-        checked.installed_at = base;
-        checked.updated_at = base;
-        let mut updated = AddonRecord::new("Updated", "Updated", SourceKind::Wago);
-        updated.version = Some("1.0".to_string());
-        updated.installed_at = base;
-        updated.updated_at = base;
-        let mut untouched = AddonRecord::new("Untouched", "Untouched", SourceKind::Wago);
-        untouched.version = Some("1.0".to_string());
-        untouched.installed_at = base;
-        untouched.updated_at = base;
-        for addon in [&checked, &updated, &untouched] {
+        let record = |folder: &str| {
+            let mut addon = AddonRecord::new(folder, folder, SourceKind::Wago);
+            addon.version = Some("1.0".to_string());
+            addon.installed_at = base;
+            addon.updated_at = base;
+            addon
+        };
+        let (checked, mut updated, mut rescanned, renamed, untouched) = (
+            record("Checked"),
+            record("Updated"),
+            record("Rescanned"),
+            record("Renamed"),
+            record("Untouched"),
+        );
+        for addon in [&checked, &updated, &rescanned, &renamed, &untouched] {
             cli.upsert_addon(addon).expect("seed");
         }
         app.apply(AppAction::ReplaceDashboardAddons(
             StateDatabase::read_addons(&app.state_db_file).expect("read"),
         ));
         app.state_changes = StateChanges::watch(&app.state_db_file);
-        for folder in ["Checked", "Updated", "Untouched"] {
+        // "Returned" was deleted here earlier, while its check had failed.
+        for folder in ["Checked", "Updated", "Rescanned", "Untouched", "Returned"] {
             app.dashboard
                 .check_failures
                 .insert(folder.to_string(), failure());
@@ -18151,28 +18203,51 @@ pick = "A Pick from TukUI."
             Vec::new(),
             vec!["Updated".to_string(), "Untouched".to_string()],
         );
+        let toc = |title: &str| lemonup_core::TocFieldValues {
+            title: Some(title.to_string()),
+            ..Default::default()
+        };
+        app.dashboard.set_drift_report(Some(DriftReport {
+            toc_fields: [
+                ("Renamed".to_string(), toc("Renamed")),
+                ("Untouched".to_string(), toc("Untouched")),
+            ]
+            .into(),
+            ..DriftReport::empty()
+        }));
 
-        // The CLI checks one addon and updates another.
+        // The CLI checks one addon, updates another, gives a third a Title, puts "Returned"
+        // back, and a scan reads "Rescanned" again (which only moves its `updated_at`).
         cli.record_check_result(&checked, Some("1.0"), None, None, base + Duration::hours(1))
             .expect("check")
             .expect("row");
         updated.version = Some("2.0".to_string());
         updated.updated_at = base + Duration::hours(1);
         cli.upsert_addon(&updated).expect("update");
+        rescanned.updated_at = base + Duration::hours(1);
+        cli.upsert_addon(&rescanned).expect("rescan");
+        cli.set_toc_override("Renamed", lemonup_core::TocField::Title, Some("Mine"))
+            .expect("set a Title");
+        cli.upsert_addon(&record("Returned")).expect("reinstall");
 
         app.next_state_check = Instant::now();
         for action in app.update(AppMessage::Tick) {
             app.apply(action);
         }
 
-        assert!(app.dashboard.check_failure("Checked").is_none());
-        assert!(app.dashboard.check_failure("Updated").is_none());
+        for folder in ["Checked", "Updated", "Returned"] {
+            assert!(app.dashboard.check_failure(folder).is_none(), "{folder}");
+        }
         assert!(app.dashboard.update_result("Updated").is_none());
+        assert!(app.dashboard.check_failure("Rescanned").is_some());
         assert!(app.dashboard.check_failure("Untouched").is_some());
         assert_eq!(
             app.dashboard.update_result("Untouched"),
             Some(UpdateJobRowState::Failed)
         );
+        let report = app.dashboard.drift_report().expect("report");
+        assert!(!report.toc_fields.contains_key("Renamed"));
+        assert!(report.toc_fields.contains_key("Untouched"));
     }
 
     #[test]
@@ -18201,6 +18276,20 @@ pick = "A Pick from TukUI."
                 .contains(&AppAction::ReloadIfStateChanged)
         );
         app.scan_state = ScanState::Idle;
+
+        app.dashboard.detail_mode = DetailMode::TocEdit;
+        assert!(
+            !app.update(AppMessage::Tick)
+                .contains(&AppAction::ReloadIfStateChanged)
+        );
+        app.dashboard.detail_mode = DetailMode::Overview;
+
+        app.dashboard.filter_editing = true;
+        assert!(
+            !app.update(AppMessage::Tick)
+                .contains(&AppAction::ReloadIfStateChanged)
+        );
+        app.dashboard.filter_editing = false;
 
         assert!(
             app.update(AppMessage::Tick)

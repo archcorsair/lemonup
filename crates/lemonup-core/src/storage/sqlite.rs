@@ -98,11 +98,25 @@ impl StateDatabase {
     /// migrated, so one from before schema version 4 lists its addons without source names, and
     /// one from before version 5 without release tags.
     pub fn read_addons(path: &Path) -> Result<Vec<AddonRecord>> {
+        Ok(Self::read_addons_waiting(path, BUSY_TIMEOUT)?.unwrap_or_default())
+    }
+
+    /// Reads the addons as [`Self::read_addons`] does, for a list that is already showing
+    /// them: `None` while the file is missing or has no addons yet (being created or replaced),
+    /// never an empty list it didn't read, and it waits at most `wait` for another writer.
+    pub fn read_addons_for_refresh(
+        path: &Path,
+        wait: Duration,
+    ) -> Result<Option<Vec<AddonRecord>>> {
+        Self::read_addons_waiting(path, wait)
+    }
+
+    fn read_addons_waiting(path: &Path, wait: Duration) -> Result<Option<Vec<AddonRecord>>> {
         if !path.is_file() {
-            return Ok(Vec::new());
+            return Ok(None);
         }
         let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        connection.busy_timeout(BUSY_TIMEOUT)?;
+        connection.busy_timeout(wait)?;
         let column_or_null = |name: &'static str| -> Result<&'static str> {
             let present = connection.query_row(
                 "SELECT COUNT(*) FROM pragma_table_info('addons') WHERE name = ?1",
@@ -114,11 +128,11 @@ impl StateDatabase {
         let source_name = column_or_null("source_name")?;
         let release_tag = column_or_null("release_tag")?;
         match Self::select_addons(&connection, source_name, release_tag) {
-            Ok(addons) => Ok(addons),
+            Ok(addons) => Ok(Some(addons)),
             Err(LemonupError::Sqlite(rusqlite::Error::SqliteFailure(_, Some(message))))
                 if message.contains("no such table") =>
             {
-                Ok(Vec::new())
+                Ok(None)
             }
             Err(error) => Err(error),
         }
@@ -1537,6 +1551,37 @@ mod tests {
         drop(other);
         fs::remove_file(&path).expect("remove");
         assert_eq!(changes.changed(), None);
+    }
+
+    #[test]
+    fn read_addons_for_refresh_never_reads_a_database_being_made_as_empty() {
+        let temp = tempdir().expect("tempdir");
+        let path = temp.path().join("state.sqlite");
+        let wait = std::time::Duration::from_millis(100);
+        assert!(
+            StateDatabase::read_addons_for_refresh(&path, wait)
+                .expect("read")
+                .is_none()
+        );
+
+        // A file whose tables aren't made yet.
+        rusqlite::Connection::open(&path)
+            .expect("create")
+            .execute_batch("CREATE TABLE lemonup_meta (key TEXT, value TEXT);")
+            .expect("half made");
+        assert!(
+            StateDatabase::read_addons_for_refresh(&path, wait)
+                .expect("read")
+                .is_none()
+        );
+        assert!(StateDatabase::read_addons(&path).expect("read").is_empty());
+
+        fs::remove_file(&path).expect("remove");
+        StateDatabase::open(&path).expect("open db");
+        assert_eq!(
+            StateDatabase::read_addons_for_refresh(&path, wait).expect("read"),
+            Some(Vec::new())
+        );
     }
 
     #[test]
