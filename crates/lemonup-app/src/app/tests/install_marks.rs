@@ -2438,3 +2438,51 @@ fn the_box_looks_quiet_for_the_whole_run_and_wakes_after_it() {
     let (border, _) = draw(&app);
     assert_eq!(border, roles.lemon);
 }
+
+/// What a left click on every cell above the key line would do, at `width` by `height`.
+fn clicks_anywhere(app: &mut App, width: u16, height: u16) -> Vec<(u16, u16, Vec<AppMessage>)> {
+    let _ = render_rows(app, width, height);
+    let mut clicks = Vec::new();
+    // The last row is the key line, where a click runs the key.
+    for row in 0..height - 1 {
+        for column in 0..width {
+            let messages = app.messages_for_mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column,
+                row,
+                modifiers: KeyModifiers::NONE,
+            });
+            if !messages.is_empty() {
+                clicks.push((column, row, messages));
+            }
+        }
+    }
+    clicks
+}
+
+#[test]
+fn a_click_does_nothing_while_a_run_downloads_stops_or_asks() {
+    for (width, height) in [(80, 24), (140, 40)] {
+        let mut app = install_app();
+        let names = ["Bagnon", "AdiBags", "Details"].map(str::to_string);
+        start_run_of(&mut app, &names);
+        started(&mut app, "bagnon");
+        started(&mut app, "adibags");
+        assert_eq!(clicks_anywhere(&mut app, width, height), vec![]);
+
+        // While it stops.
+        let mut stopping = install_app();
+        start_run_of(&mut stopping, &names);
+        started(&mut stopping, "bagnon");
+        press(&mut stopping, KeyCode::Esc);
+        assert_eq!(clicks_anywhere(&mut stopping, width, height), vec![]);
+
+        // With the run's question open, which only the keyboard answers.
+        held(&mut app, "bagnon", "Bagnon");
+        installed(&mut app, "adibags", "AdiBags");
+        installed(&mut app, "details", "Details");
+        downloads_done(&mut app);
+        assert!(app.active_question().is_some());
+        assert_eq!(clicks_anywhere(&mut app, width, height), vec![]);
+    }
+}
