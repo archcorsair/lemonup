@@ -8,6 +8,7 @@
 
 use std::ops::Range;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use lemonup_core::GameFlavor;
 use lemonup_core::discovery::same_name;
@@ -32,7 +33,12 @@ pub(crate) struct Suggestions {
     pub(super) selected: Option<usize>,
     /// The sources were asked with a Wago.io key.
     pub(super) asked_with_key: bool,
+    /// Which asking these are, so only its own answer is taken.
+    pub(super) request: u64,
 }
+
+/// Each asking of the sources gets its own number.
+static NEXT_SUGGESTIONS_REQUEST: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SuggestionsLoad {
@@ -44,6 +50,8 @@ pub(crate) enum SuggestionsLoad {
 /// What the sources answered for one game.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SuggestionsAnswer {
+    /// The asking this answers.
+    pub(crate) request: u64,
     pub(crate) flavor: GameFlavor,
     pub(crate) wago: WagoPopular,
     pub(crate) wowi: Result<WowiSuggestions, SourceErrorKind>,
@@ -117,7 +125,7 @@ fn section_note(kind: SourceErrorKind, provider: &str) -> String {
     }
 }
 
-const NO_KEY_NOTE: &str = "Add your Wago.io key in Settings to see Wago.io's popular addons.";
+const NO_KEY_NOTE: &str = "Add your Wago.io key in Settings to see this list.";
 
 /// A Wago.io Pick as a Wago.io row, so it installs and marks like a search result. Its
 /// popular-list row gives its version, author and downloads when Wago.io lists it.
@@ -161,6 +169,7 @@ impl Suggestions {
             load: SuggestionsLoad::Loading,
             selected: None,
             asked_with_key: false,
+            request: NEXT_SUGGESTIONS_REQUEST.fetch_add(1, Ordering::Relaxed),
         }
     }
 
@@ -176,10 +185,10 @@ impl Suggestions {
     }
 
     /// Whether opening Install asks the sources again: for another game, after a source
-    /// failed, or once a key lets Wago.io be asked.
+    /// failed, or once the key was saved or removed.
     pub(super) fn needs_asking(&self, flavor: GameFlavor, has_key: bool) -> bool {
-        // Asked without a key, and one is saved now: even while loading.
-        if self.flavor != flavor || (has_key && !self.asked_with_key) {
+        // A key saved or removed since they were asked: even while loading.
+        if self.flavor != flavor || has_key != self.asked_with_key {
             return true;
         }
         match self.answer() {
@@ -232,10 +241,17 @@ impl Suggestions {
         };
         let wowi = answer.and_then(|answer| answer.wowi.as_ref().ok());
 
+        // The names the Picks shown go by, so the lists don't show them again: a Wago.io
+        // Pick's own name and Wago.io's name for it.
+        let mut picked_names: Vec<String> = Vec::new();
         for addon in &self.picks {
+            let shown = results.len();
             match &addon.source {
                 KnownSource::Wago { slug, id } => {
                     let popular = wago_popular.iter().find(|result| result.id == *id);
+                    if let Some(popular) = popular {
+                        picked_names.push(popular.display_name.clone());
+                    }
                     results.push(wago_pick_row(addon, slug, id, popular));
                 }
                 KnownSource::WowInterface { id } => {
@@ -268,6 +284,9 @@ impl Suggestions {
                 // A Pick always has something to install.
                 KnownSource::CurseForgeOnly => {}
             }
+            if results.len() > shown {
+                picked_names.push(addon.name.clone());
+            }
         }
         if !results.is_empty() {
             sections.push((Section::Picks, 0..results.len()));
@@ -280,14 +299,19 @@ impl Suggestions {
             };
         };
 
-        let picked = |name: &str| self.picks.iter().any(|addon| same_name(&addon.name, name));
+        let picked = |name: &str| picked_names.iter().any(|picked| same_name(picked, name));
         let start = results.len();
-        let wago_rows: Vec<WagoSearchResult> = wago_popular
-            .iter()
-            .filter(|result| !results.iter().any(|row| row.id == result.id))
-            .filter(|result| !picked(&result.display_name))
-            .cloned()
-            .collect();
+        let mut wago_rows: Vec<WagoSearchResult> = Vec::new();
+        for result in wago_popular {
+            // Once each: a Pick, or the same addon twice in Wago.io's list.
+            if results.iter().any(|row| row.id == result.id)
+                || wago_rows.iter().any(|row| row.id == result.id)
+                || picked(&result.display_name)
+            {
+                continue;
+            }
+            wago_rows.push(result.clone());
+        }
         results.extend(wago_rows.iter().cloned());
         sections.push((Section::Wago, start..results.len()));
 
@@ -345,16 +369,18 @@ impl SearchPaneState {
         let Some(suggestions) = next.suggestions.as_mut() else {
             return next;
         };
-        // An answer for another game, or from before a key was saved, is
-        // dropped: a newer one is on its way.
-        if suggestions.flavor != answer.flavor
-            || (suggestions.asked_with_key && answer.wago == WagoPopular::NoKey)
-        {
+        // An answer to an earlier asking (another game, another key, or
+        // one that took longer) is dropped: the newer one is on its way.
+        if suggestions.request != answer.request || suggestions.flavor != answer.flavor {
             return next;
         }
         suggestions.load = SuggestionsLoad::Loaded(Box::new(answer));
-        if next.showing_suggestions {
+        if next.showing_suggestions && next.idle_and_empty() {
             next.show_suggestions();
+        } else {
+            // A question or the key box has the sheet: the rows under it stay
+            // as they are, and the new ones show once it is idle again.
+            next.remember_suggestions_row();
         }
         next
     }
@@ -453,22 +479,32 @@ impl App {
         &self,
         pane: SearchPaneState,
     ) -> (SearchPaneState, Option<AppAction>) {
-        self.with_suggestions_for_key(pane, self.wago_api_key.clone())
+        self.suggestions_for_key(pane, self.wago_api_key.clone(), false)
     }
 
-    /// [`App::with_suggestions`] with `api_key` as the Wago.io key, for a key
-    /// just saved.
-    pub(super) fn with_suggestions_for_key(
+    /// [`App::with_suggestions`] for a key just saved: asked again with it,
+    /// even while an asking with another key is under way.
+    pub(super) fn with_suggestions_for_new_key(
+        &self,
+        pane: SearchPaneState,
+        api_key: String,
+    ) -> (SearchPaneState, Option<AppAction>) {
+        self.suggestions_for_key(pane, Some(api_key), true)
+    }
+
+    fn suggestions_for_key(
         &self,
         pane: SearchPaneState,
         api_key: Option<String>,
+        new_key: bool,
     ) -> (SearchPaneState, Option<AppAction>) {
         if !self.config_pane.draft.show_addon_suggestions {
             return (pane.with_suggestions(None), None);
         }
         let flavor = self.search_flavor();
         let has_key = api_key.is_some();
-        if let Some(current) = pane.suggestions.as_deref()
+        if !new_key
+            && let Some(current) = pane.suggestions.as_deref()
             && !current.needs_asking(flavor, has_key)
         {
             return (pane, None);
@@ -492,6 +528,7 @@ impl App {
         };
         let pick_ids = suggestions.wowi_pick_ids();
         let ask_tukui = suggestions.has_tukui_pick();
+        let request = suggestions.request;
         let sender = self.task_events_tx.clone();
         let cache_dir = self.suggestions_cache_dir();
         tokio::spawn(async move {
@@ -522,6 +559,7 @@ impl App {
             let (wago, wowi, tukui) = tokio::join!(wago, wowi, tukui);
             let _ = sender.send(AppTaskEvent::SuggestionsLoaded(Box::new(
                 SuggestionsAnswer {
+                    request,
                     flavor,
                     wago,
                     wowi,
@@ -544,6 +582,7 @@ impl App {
         !self.ui_theme.reduce_motion
             && self.dashboard.detail_mode == DetailMode::Search
             && pane.showing_suggestions
+            && pane.idle_and_empty()
             && pane
                 .suggestions
                 .as_deref()
@@ -627,6 +666,9 @@ impl App {
             area.width,
             area.height.saturating_sub(2),
         );
+        if body.height == 0 {
+            return;
+        }
         // The spinner takes the room under the Picks while the sources are
         // asked: the whole list when the game has no Picks.
         let spinner_rows = if loading {
@@ -643,11 +685,14 @@ impl App {
             .filter(|_| focused)
             .and_then(|index| lines.iter().position(|line| *line == ListLine::Row(index)));
         let (start, end) = window(&lines, selected_line, list_rows);
+        // Only headings and notes out of sight: no count of rows.
         let more = |count: usize, arrow: &str, place: &str| {
-            Line::from(Span::styled(
-                format!("{arrow} {count} more {place}"),
-                self.ui_theme.roles.muted,
-            ))
+            let text = if count == 0 {
+                format!("{arrow} more {place}")
+            } else {
+                format!("{arrow} {count} more {place}")
+            };
+            Line::from(Span::styled(text, self.ui_theme.roles.muted))
         };
         let rows_in = |range: &[ListLine]| {
             range
@@ -705,13 +750,13 @@ impl App {
                 ListLine::Gap => {}
             }
         }
-        if spinner_rows > 0 {
-            let room = Rect::new(
-                body.x,
-                y,
-                body.width,
-                body.height.saturating_sub(y - body.y),
-            );
+        let room = Rect::new(
+            body.x,
+            y,
+            body.width,
+            body.height.saturating_sub(y - body.y),
+        );
+        if spinner_rows > 0 && room.height > 0 {
             let mut spans = vec![Span::styled(
                 format!("{} ", self.spinner_frame()),
                 Style::default().fg(self.ui_theme.roles.lemon),
@@ -738,7 +783,20 @@ fn window(lines: &[ListLine], selected: Option<usize>, rows: usize) -> (usize, u
     if count <= rows {
         return (0, count);
     }
-    let rows = rows.max(1);
+    if rows == 0 {
+        return (0, 0);
+    }
+    // On the last row, the notes under it come into sight too, as far as
+    // the row stays clear of the "more above" line.
+    if let Some(line) = selected.filter(|line| *line >= 1 && *line < count)
+        && rows >= 3
+        && !lines[line + 1..]
+            .iter()
+            .any(|later| matches!(later, ListLine::Row(_)))
+    {
+        let start = (count - rows).min(line - 1);
+        return (start, start + rows);
+    }
     let selected = selected.unwrap_or(0).min(count - 1);
     // From the top while the selected line sits above the "more below" line.
     if selected + 1 < rows {
@@ -764,5 +822,24 @@ mod tests {
         // Then just above "more below", or last.
         assert_eq!(window(&lines, Some(3), 4), (1, 5));
         assert_eq!(window(&lines, Some(9), 4), (6, 10));
+        // No room: nothing.
+        assert_eq!(window(&lines, Some(3), 0), (0, 0));
+    }
+
+    #[test]
+    fn on_the_last_row_the_window_reaches_the_notes_under_it() {
+        let lines = vec![
+            ListLine::Heading("Picks"),
+            ListLine::Row(0),
+            ListLine::Row(1),
+            ListLine::Gap,
+            ListLine::Heading("Wago"),
+            ListLine::Note("why".into()),
+        ];
+        // The last row stays clear of the "more above" line.
+        assert_eq!(window(&lines, Some(2), 5), (1, 6));
+        assert_eq!(window(&lines, Some(2), 3), (1, 4));
+        // Not on the last row: as before.
+        assert_eq!(window(&lines, Some(1), 3), (0, 3));
     }
 }

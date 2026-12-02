@@ -1393,7 +1393,7 @@ impl App {
         }
         if pane.key_box.is_some() {
             // With nothing typed, saving the key searches nothing.
-            let save = if pane.query.is_empty() {
+            let save = if pane.query.value().trim().is_empty() {
                 KeyHint::key(Id::Save, "enter", "save the key", ENTER).short("save")
             } else {
                 KeyHint::key(Id::Save, "enter", "save the key and search", ENTER)

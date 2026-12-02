@@ -525,7 +525,7 @@ impl App {
         ];
         let pane = self.search_pane.close_key_box().clear_install_state();
         // The key lets the suggestions ask Wago.io for its list.
-        let (pane, start) = self.with_suggestions_for_key(pane, Some(key.clone()));
+        let (pane, start) = self.with_suggestions_for_new_key(pane, key.clone());
         actions.extend(self.search_submit_actions(pane, Some(key)));
         actions.extend(start);
         actions

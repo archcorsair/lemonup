@@ -274,7 +274,7 @@ impl App {
                 .text(vec![self.body_keys_line(&[
                     (
                         "enter",
-                        if pane.query.is_empty() {
+                        if pane.query.value().trim().is_empty() {
                             "save the key"
                         } else {
                             "save the key and search"
@@ -637,7 +637,7 @@ impl App {
         );
         let headline = if rejected {
             "Wago.io didn't accept that key. Check it and paste it again."
-        } else if self.search_pane.query.is_empty() {
+        } else if self.search_pane.query.value().trim().is_empty() {
             // Enter on a suggested Wago.io addon, with nothing to search.
             "Installing from Wago.io needs your Wago.io key."
         } else {
@@ -1569,8 +1569,9 @@ impl App {
                 Some(KnownSource::GitHub { .. }) => "GitHub",
                 _ => "Wago.io",
             };
+            let noun = if count == 1 { "download" } else { "downloads" };
             lines.push(Line::from(Span::styled(
-                format!("{} downloads on {source}", format_download_count(count)),
+                format!("{} {noun} on {source}", format_download_count(count)),
                 muted,
             )));
         }

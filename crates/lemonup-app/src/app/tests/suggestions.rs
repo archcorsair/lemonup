@@ -116,6 +116,8 @@ fn suggestions_app() -> App {
 /// Wago.io's and WoWInterface's answer for Retail.
 fn answer(wago: WagoPopular, wowi: Result<WowiSuggestions, SourceErrorKind>) -> SuggestionsAnswer {
     SuggestionsAnswer {
+        // Set by `loaded` to the asking under way.
+        request: 0,
         flavor: GameFlavor::Retail,
         wago,
         wowi,
@@ -123,11 +125,26 @@ fn answer(wago: WagoPopular, wowi: Result<WowiSuggestions, SourceErrorKind>) -> 
     }
 }
 
-fn loaded(app: &mut App, answer: SuggestionsAnswer) {
+/// The sources answer the asking under way.
+fn loaded(app: &mut App, mut answer: SuggestionsAnswer) {
+    answer.request = request(app);
+    arrives(app, answer);
+}
+
+/// An answer arrives as it is, for whichever asking it says.
+fn arrives(app: &mut App, answer: SuggestionsAnswer) {
     apply_all(
         app,
         AppMessage::BackgroundTask(AppTaskEvent::SuggestionsLoaded(Box::new(answer))),
     );
+}
+
+/// The asking under way.
+fn request(app: &App) -> u64 {
+    app.search_pane
+        .suggestions
+        .as_deref()
+        .map_or(0, |suggestions| suggestions.request)
 }
 
 fn usual_answer() -> SuggestionsAnswer {
@@ -211,7 +228,7 @@ fn install_shows_the_picks_at_once_and_a_spinner_while_the_sources_answer() {
         ]
     );
     let text = screen(&mut app, 80, 24);
-    assert!(text.contains("Picks"), "{text}");
+    assert!(text.contains("LemonUp's Top Picks"), "{text}");
     assert!(text.contains("Loading popular addons"), "{text}");
     assert!(
         text.contains("Type a name or paste a GitHub, WoWInterface or Wago.io link."),
@@ -323,9 +340,10 @@ fn without_a_key_the_wago_heading_says_how_to_add_one() {
             }),
         ),
     );
-    let text = screen(&mut app, 100, 30);
+    // The whole line fits at 80x24.
+    let text = screen(&mut app, 80, 24);
     assert!(
-        text.contains("Add your Wago.io key in Settings to see Wago.io's popular addons."),
+        text.contains("Add your Wago.io key in Settings to see this list."),
         "{text}"
     );
     assert!(text.contains("Pawn"), "{text}");
@@ -679,7 +697,7 @@ fn a_key_saved_while_the_lists_load_asks_again_and_drops_the_keyless_answer() {
             }
         }
         // The answer to the keyless ask arrives late, and is dropped.
-        loaded(
+        arrives(
             &mut app,
             answer(
                 WagoPopular::NoKey,
@@ -734,4 +752,166 @@ fn the_lists_have_no_downloads_column_and_the_preview_gives_the_count() {
     let text = screen(&mut app, 80, 24);
     assert!(text.contains("Downloads"), "{text}");
     assert!(!text.contains("downloads on"), "{text}");
+}
+
+#[test]
+fn an_answer_to_an_earlier_asking_is_dropped_and_removing_the_key_asks_again() {
+    let mut app = suggestions_app();
+    open_install(&mut app);
+    let first = request(&app);
+    // The key is removed in Settings while the lists load: opening Install
+    // again asks again, without a key.
+    app.wago_api_key = None;
+    assert_eq!(
+        open_install(&mut app),
+        [AppAction::StartSuggestions {
+            flavor: GameFlavor::Retail,
+            api_key: None,
+        }]
+    );
+    assert_ne!(request(&app), first);
+    // The first asking's answer arrives late: it says nothing about now.
+    let mut late = usual_answer();
+    late.request = first;
+    late.wago = WagoPopular::Failed(SourceErrorKind::KeyRejected);
+    arrives(&mut app, late);
+    assert!(
+        app.search_pane
+            .suggestions
+            .as_deref()
+            .is_some_and(|suggestions| suggestions.loading())
+    );
+    let text = screen(&mut app, 80, 24);
+    assert!(!text.contains("didn't accept"), "{text}");
+}
+
+#[test]
+fn a_key_saved_while_another_key_is_asked_asks_again() {
+    let mut app = suggestions_app();
+    app.wago_api_key = Some("old-key".to_string());
+    open_install(&mut app);
+    let first = request(&app);
+    let (pane, start) = app.with_suggestions_for_new_key(app.search_pane.clone(), "new".into());
+    assert_eq!(
+        start,
+        Some(AppAction::StartSuggestions {
+            flavor: GameFlavor::Retail,
+            api_key: Some("new".to_string()),
+        })
+    );
+    assert_ne!(
+        pane.suggestions
+            .as_deref()
+            .map(|suggestions| suggestions.request),
+        Some(first)
+    );
+}
+
+#[test]
+fn each_addon_shows_once_even_when_its_names_differ() {
+    let mut app = suggestions_app();
+    open_install(&mut app);
+    let mut answer = usual_answer();
+    answer.wago = WagoPopular::Addons(vec![
+        // Wago.io's own name for the Bag Pick, which WoWInterface uses too.
+        wago("BagPick1", "Bag Pick Deluxe", 5_000_000),
+        wago("details", "Details", 9_000_000),
+        // The same addon twice in Wago.io's list.
+        wago("details", "Details", 9_000_000),
+        // ElvUI, whose Pick TukUI doesn't list for this game.
+        wago("elvui-wago", "ElvUI", 100),
+    ]);
+    answer.wowi = Ok(WowiSuggestions {
+        popular: vec![wowi("7", "Bag Pick Deluxe", 900), wowi("2", "Pawn", 800)],
+        picks: vec![wowi("25031", "Trainer Pick", 700)],
+    });
+    answer.tukui = Ok(Vec::new());
+    loaded(&mut app, answer);
+    assert_eq!(
+        ids(&app),
+        [
+            "known/Map Pick",
+            "BagPick1",
+            "known/wowinterface/25031",
+            "details",
+            "elvui-wago",
+            "known/wowinterface/2",
+        ]
+    );
+}
+
+#[test]
+fn the_notes_under_the_last_row_come_into_sight_on_it() {
+    let mut app = suggestions_app();
+    app.wago_api_key = None;
+    open_install(&mut app);
+    loaded(
+        &mut app,
+        answer(WagoPopular::NoKey, Err(SourceErrorKind::NoConnection)),
+    );
+    app.search_pane.focus = SearchFocus::Results;
+    app.search_pane.selected_result = Some(3);
+    let text = screen(&mut app, 80, 30);
+    assert!(text.contains("Add your Wago.io key in Settings"), "{text}");
+    assert!(
+        text.contains("LemonUp couldn't reach WoWInterface."),
+        "{text}"
+    );
+    assert!(!text.contains(" 0 more"), "{text}");
+    // Where they don't all fit, the line says more is below without a count.
+    let text = screen(&mut app, 80, 24);
+    assert!(text.contains("ElvUI"), "{text}");
+    assert!(!text.contains(" 0 more"), "{text}");
+}
+
+#[test]
+fn an_answer_while_the_key_box_is_open_waits_for_it_to_close() {
+    let mut app = suggestions_app();
+    app.wago_api_key = None;
+    open_install(&mut app);
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Enter);
+    assert!(app.search_pane.key_box.is_some());
+    // No spinner is on screen, so none turns.
+    assert!(!app.suggestions_spinning());
+    loaded(&mut app, usual_answer());
+    // The rows under the key box stay as they are.
+    assert_eq!(app.search_pane.results.len(), 4);
+    press(&mut app, KeyCode::Esc);
+    assert!(app.search_pane.showing_suggestions);
+    assert_eq!(app.search_pane.results.len(), 6);
+    assert_eq!(app.search_pane.selected_result, Some(1));
+}
+
+#[test]
+fn spaces_in_the_box_are_nothing_to_search_for_the_key_box() {
+    let mut app = suggestions_app();
+    app.wago_api_key = None;
+    open_install(&mut app);
+    press(&mut app, KeyCode::Char(' '));
+    assert!(app.search_pane.showing_suggestions);
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Enter);
+    assert!(app.search_pane.key_box.is_some());
+    let text = screen(&mut app, 80, 24);
+    assert!(
+        text.contains("Installing from Wago.io needs your Wago.io key."),
+        "{text}"
+    );
+    assert!(!text.contains("and search"), "{text}");
+}
+
+#[test]
+fn one_download_is_one_download() {
+    let mut app = suggestions_app();
+    open_install(&mut app);
+    let mut answer = usual_answer();
+    answer.wago = WagoPopular::Addons(vec![wago("BagPick1", "Bag Pick", 1)]);
+    loaded(&mut app, answer);
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Down);
+    let text = screen(&mut app, 80, 24);
+    assert!(text.contains("1 download on Wago.io"), "{text}");
 }
