@@ -6437,10 +6437,12 @@ impl App {
                 )],
             },
             AppMessage::OnboardingPreferenceNext => vec![AppAction::SetOnboardingState(
-                self.onboarding.move_preference(true),
+                self.onboarding
+                    .move_preference(true, self.pictures_offered()),
             )],
             AppMessage::OnboardingPreferencePrevious => vec![AppAction::SetOnboardingState(
-                self.onboarding.move_preference(false),
+                self.onboarding
+                    .move_preference(false, self.pictures_offered()),
             )],
             AppMessage::OnboardingPreferenceChange(delta) => {
                 let mut onboarding = self.onboarding.clone();
@@ -7944,6 +7946,11 @@ impl App {
         } else {
             self.pictures.skip_detect(|name| std::env::var(name).ok());
         }
+    }
+
+    /// Whether the terminal draws addon pictures, so setup asks whether to show them.
+    pub(super) fn pictures_offered(&self) -> bool {
+        self.pictures.support() == pictures::Support::Kitty
     }
 
     /// Whether addons show pictures: the terminal draws them and the setting is on.
@@ -17419,6 +17426,69 @@ pick = "A Pick from TukUI."
     }
 
     #[test]
+    fn setup_asks_about_pictures_only_where_they_show_with_a_preview_and_saves_the_answer() {
+        let temp = tempdir().expect("tempdir");
+        let (paths, retail, _forever) = two_client_profile(temp.path());
+        let config_file = paths.config_file.clone();
+        std::fs::remove_file(&config_file).expect("start without a config");
+        let mut app = App::bootstrap(
+            paths,
+            AppRuntime::new(DEFAULT_PROFILE.to_string(), None, Vec::new()),
+        )
+        .expect("bootstrap");
+        app.onboarding = app.onboarding.choose_install(&retail);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.onboarding.step, OnboardingStep::Preferences);
+
+        // A terminal that can't draw them: no row.
+        let text = render_rows(&mut app, 80, 24).join("\n");
+        assert!(!text.contains("Addon pictures"), "{text}");
+
+        // One that can: the row comes after the theme, on.
+        app.pictures.assume_kitty();
+        let text = render_rows(&mut app, 80, 24).join("\n");
+        assert!(text.contains("Addon pictures"), "{text}");
+        assert!(
+            !text.contains("Your addon list will look like this"),
+            "{text}"
+        );
+        press(&mut app, KeyCode::Down);
+        assert_eq!(
+            app.onboarding.preference,
+            crate::onboarding::PreferenceField::AddonPictures
+        );
+
+        // Chosen, it shows the addon list as it will look: LemonUp's own picture (its box
+        // while it loads), and addons without one by their initials.
+        let text = render_rows(&mut app, 80, 24).join("\n");
+        assert!(text.contains("‹ On ›"), "{text}");
+        assert!(
+            text.contains("Your addon list will look like this"),
+            "{text}"
+        );
+        assert!(text.contains("LU LemonUp"), "{text}");
+        assert!(text.contains("DB Deadly Boss Mods"), "{text}");
+        assert!(text.contains("WA WeakAuras"), "{text}");
+        assert!(text.contains("shows its initials."), "{text}");
+
+        // Off: names only, and the answer is saved.
+        press(&mut app, KeyCode::Right);
+        assert!(!app.onboarding.draft.addon_pictures);
+        let text = render_rows(&mut app, 80, 24).join("\n");
+        assert!(text.contains("‹ Off ›"), "{text}");
+        assert!(text.contains("  Deadly Boss Mods"), "{text}");
+        assert!(!text.contains("DB Deadly Boss Mods"), "{text}");
+        assert!(text.contains("the list shows names only"), "{text}");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.shell_mode, ShellMode::Dashboard);
+        let ConfigLoad::Loaded(saved) = ConfigStore::new(config_file).load().expect("load") else {
+            panic!("config saved");
+        };
+        assert!(!saved.addon_pictures);
+        assert!(!app.pictures_on());
+    }
+
+    #[test]
     fn every_setup_step_fits_80_by_24() {
         let mut app = quick_checking_app();
         let long = PathBuf::from(
@@ -26117,7 +26187,7 @@ pick = "A Pick from TukUI."
             to_last_step(&mut app);
 
             assert_eq!(
-                app.onboarding.preference_fields().last(),
+                app.onboarding.preference_fields(false).last(),
                 Some(&PreferenceField::AlsoSetUp)
             );
             assert!(!app.onboarding.set_up_other_game, "off until chosen");
@@ -26157,7 +26227,7 @@ pick = "A Pick from TukUI."
             to_last_step(&mut app);
 
             assert_eq!(app.onboarding.other_game, None);
-            assert_eq!(app.onboarding.preference_fields().len(), 3);
+            assert_eq!(app.onboarding.preference_fields(false).len(), 3);
             let shown = screen(&mut app, 120, 30);
             assert!(!shown.contains("Also set up"), "{shown}");
             // The cursor stops at the last settings row.

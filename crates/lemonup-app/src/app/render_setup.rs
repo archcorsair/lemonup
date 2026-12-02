@@ -3,6 +3,7 @@
 //! is true right now: no status text in the footer, no key that does
 //! nothing.
 
+use super::pictures::{PictureId, PictureSize};
 use super::render_dashboard::{WIDE_FRAME_MIN_WIDTH, shorten_path_middle};
 use super::sheet::wrap_lines;
 use super::*;
@@ -17,6 +18,15 @@ const ABOVE_PAGE_ROWS: u16 = 5;
 const BOTTOM_ROWS: u16 = 3;
 /// The widest a text box gets.
 const BOX_WIDTH: usize = 96;
+/// Rows above the page's body: those above the page, then a blank, the title and a blank.
+const ABOVE_BODY_ROWS: u16 = ABOVE_PAGE_ROWS + 3;
+/// The addons in the pictures preview: LemonUp's own picture, then two shown by their
+/// initials, as addons without a picture are.
+const PREVIEW_ADDONS: [(&str, PictureId); 3] = [
+    ("LemonUp", PictureId::Sample),
+    ("Deadly Boss Mods", PictureId::None),
+    ("WeakAuras", PictureId::None),
+];
 
 impl App {
     pub(super) fn draw_setup_frame(&mut self, frame: &mut Frame<'_>) {
@@ -30,6 +40,7 @@ impl App {
             Paragraph::new(self.setup_lines(area.width, area.height)),
             area,
         );
+        self.place_preview_pictures(frame);
         // The key line is the last row, as on the addon list.
         if area.height > 0 {
             let keys = Rect::new(area.x, area.bottom() - 1, area.width, 1);
@@ -44,6 +55,46 @@ impl App {
             area.height.saturating_sub(top + BOTTOM_ROWS),
         );
         self.render_question(frame, region);
+    }
+
+    /// The preview's pictures, while the pictures row is chosen and pictures are on. Before
+    /// the question, which covers them.
+    fn place_preview_pictures(&self, frame: &mut Frame<'_>) {
+        let Some(first) = self.preview_first_row() else {
+            return;
+        };
+        if !self.onboarding.draft.addon_pictures {
+            return;
+        }
+        let area = frame.area();
+        let x = area.x + u16::try_from(INDENT.len() + 2).unwrap_or(5);
+        for (offset, (name, id)) in PREVIEW_ADDONS.iter().enumerate() {
+            let y = area.y + ABOVE_BODY_ROWS + first + offset as u16;
+            if y + BOTTOM_ROWS >= area.bottom() || x + 2 > area.right() {
+                return;
+            }
+            self.pictures.place(
+                id,
+                name,
+                Rect::new(x, y, 2, 1),
+                frame.buffer_mut(),
+                &self.ui_theme.roles,
+                PictureSize::Row,
+            );
+        }
+    }
+
+    /// The page row of the preview's first addon, while the pictures row is chosen.
+    fn preview_first_row(&self) -> Option<u16> {
+        let offered = self.pictures_offered();
+        if self.onboarding.step != OnboardingStep::Preferences
+            || self.onboarding.preference != PreferenceField::AddonPictures
+            || !offered
+        {
+            return None;
+        }
+        // The rows, a blank and the line that opens the preview.
+        u16::try_from(self.onboarding.preference_fields(offered).len() + 2).ok()
     }
 
     /// Every row of the setup screen at `width` x `height`.
@@ -511,7 +562,7 @@ impl App {
             42
         };
         let mut lines = Vec::new();
-        for field in self.onboarding.preference_fields() {
+        for field in self.onboarding.preference_fields(self.pictures_offered()) {
             let selected = field == self.onboarding.preference;
             let mut spans = self.setup_choice_marker(selected);
             spans.push(Span::styled(
@@ -532,17 +583,21 @@ impl App {
             lines.push(Line::from(spans));
         }
         lines.push(Line::from(""));
-        lines.extend(self.setup_prose(
-            "Game settings are your keybinds, macros and addon setups (the game's WTF folder).",
-            roles.muted,
-            width,
-        ));
-        lines.extend(self.setup_prose(
-            "A backup lets you put them back if an update breaks something.",
-            roles.muted,
-            width,
-        ));
-        if self.onboarding.other_game.is_some() {
+        if self.preview_first_row().is_some() {
+            lines.extend(self.pictures_preview_lines(width));
+        } else {
+            lines.extend(self.setup_prose(
+                "Game settings are your keybinds, macros and addon setups (the game's WTF folder).",
+                roles.muted,
+                width,
+            ));
+            lines.extend(self.setup_prose(
+                "A backup lets you put them back if an update breaks something.",
+                roles.muted,
+                width,
+            ));
+        }
+        if self.onboarding.other_game.is_some() && self.preview_first_row().is_none() {
             lines.extend(self.setup_prose(
                 "Each game has its own addon list and backups. Switch games any time with p.",
                 roles.muted,
@@ -566,6 +621,34 @@ impl App {
             "Last step. These are good defaults; change them any time in Settings.".to_string(),
             lines,
         )
+    }
+
+    /// What the addon list looks like with pictures on or off, as ←/→ changes it: a line,
+    /// three addons (their pictures are placed over the blanks before each name when the
+    /// frame is drawn) and where pictures come from.
+    fn pictures_preview_lines(&self, width: u16) -> Vec<Line<'static>> {
+        let roles = self.ui_theme.roles;
+        let on = self.onboarding.draft.addon_pictures;
+        let mut lines = vec![Line::from(Span::styled(
+            "Your addon list will look like this:",
+            roles.muted,
+        ))];
+        for (name, _) in PREVIEW_ADDONS {
+            // Two cells for the picture and a blank, as in the addon list.
+            lines.push(Line::from(vec![
+                Span::raw(if on { "     " } else { "  " }),
+                Span::styled(name, Style::default().fg(roles.text)),
+            ]));
+        }
+        lines.push(Line::from(""));
+        let note = if on {
+            "Pictures come from Wago.io, WoWInterface, TukUI and GitHub. An addon without one \
+             shows its initials."
+        } else {
+            "No pictures: the list shows names only."
+        };
+        lines.extend(self.setup_prose(note, roles.muted, width));
+        lines
     }
 
     /// A row's label: "Also set up" names the game it would set up.
@@ -593,6 +676,7 @@ impl App {
                 .to_string();
             }
             PreferenceField::Theme => ConfigField::Theme,
+            PreferenceField::AddonPictures => ConfigField::AddonPictures,
             PreferenceField::BackupWtf => ConfigField::BackupWtf,
             PreferenceField::BackupRetention => ConfigField::BackupRetention,
         };

@@ -75,9 +75,14 @@ pub(crate) enum PictureId {
     Tukui(String),
     /// A GitHub repository's owner, whose own picture stands for the addon.
     GitHub(String),
+    /// LemonUp's own picture, shipped with it: the preview in setup.
+    Sample,
     /// A source without pictures (CurseForge), or an addon that isn't linked.
     None,
 }
+
+/// LemonUp's own picture, a lemon, for setup's preview.
+const SAMPLE_PNG: &[u8] = include_bytes!("../../assets/lemon.png");
 
 impl PictureId {
     fn key(&self) -> Option<String> {
@@ -86,6 +91,7 @@ impl PictureId {
             Self::WowInterface(id) => picture_key("wowinterface", id),
             Self::Tukui(slug) => picture_key("tukui", slug),
             Self::GitHub(owner) => picture_key("github", owner),
+            Self::Sample => picture_key("lemonup", "sample"),
             Self::None => None,
         }
     }
@@ -96,7 +102,7 @@ impl PictureId {
             Self::WowInterface(_) => SourceKind::WowInterface,
             Self::Tukui(_) => SourceKind::Tukui,
             Self::GitHub(_) => SourceKind::GitHub,
-            Self::None => SourceKind::Manual,
+            Self::Sample | Self::None => SourceKind::Manual,
         }
     }
 
@@ -642,6 +648,9 @@ async fn load(
     wago_key: Option<&str>,
     flavor: GameFlavor,
 ) -> Outcome {
+    if *id == PictureId::Sample {
+        return decode(SAMPLE_PNG).map_or(Outcome::None, Outcome::Picture);
+    }
     let kept = store.read(key, SystemTime::now());
     let old = match kept {
         Kept::Picture { bytes, stale } => {
@@ -724,7 +733,7 @@ async fn find_address(
         return Err(error);
     }
     match id {
-        PictureId::None => Ok(None),
+        PictureId::Sample | PictureId::None => Ok(None),
         PictureId::GitHub(owner) => Ok(Some(format!("https://github.com/{owner}.png?size=256"))),
         PictureId::Wago(id) => {
             if let Some(known) = crate::wago::known_picture(id) {
@@ -978,6 +987,16 @@ mod tests {
         assert!(turn(&limits, SourceKind::Wago).await.is_err());
         // Other sources go on.
         assert!(turn(&limits, SourceKind::Tukui).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn the_sample_picture_comes_with_lemonup() {
+        let store = PictureStore::new(std::path::Path::new("/nonexistent"));
+        let limits = SourceLimits::new(2, 1, 1, 1, 1);
+        let id = PictureId::Sample;
+        let key = id.key().expect("key");
+        let outcome = load(&key, &id, &store, &limits, None, GameFlavor::Retail).await;
+        assert!(matches!(outcome, Outcome::Picture(image) if image.width() > 0));
     }
 
     #[test]
