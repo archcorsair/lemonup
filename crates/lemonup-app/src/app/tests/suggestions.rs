@@ -654,7 +654,7 @@ fn a_selected_wowinterface_pick_installs_from_wowinterface() {
 
 /// Install with no key, the lists still loading, and a key saved from the
 /// key box after typing `typed` (nothing, or a search).
-fn save_a_key_while_loading(typed: &str) -> (App, Vec<AppAction>) {
+fn save_a_key_while_loading(typed: &str) -> (App, Vec<AppAction>, u64) {
     let mut app = suggestions_app();
     app.wago_api_key = None;
     let config = tempfile::tempdir().expect("tempdir");
@@ -673,14 +673,15 @@ fn save_a_key_while_loading(typed: &str) -> (App, Vec<AppAction>) {
     for character in "abc".chars() {
         press(&mut app, KeyCode::Char(character));
     }
+    let keyless = request(&app);
     let actions = app.update(AppMessage::SearchSaveKey);
-    (app, actions)
+    (app, actions, keyless)
 }
 
 #[test]
 fn a_key_saved_while_the_lists_load_asks_again_and_drops_the_keyless_answer() {
     for typed in ["", "zzz"] {
-        let (mut app, actions) = save_a_key_while_loading(typed);
+        let (mut app, actions, keyless) = save_a_key_while_loading(typed);
         assert!(
             actions.contains(&AppAction::StartSuggestions {
                 flavor: GameFlavor::Retail,
@@ -697,16 +698,15 @@ fn a_key_saved_while_the_lists_load_asks_again_and_drops_the_keyless_answer() {
             }
         }
         // The answer to the keyless ask arrives late, and is dropped.
-        arrives(
-            &mut app,
-            answer(
-                WagoPopular::NoKey,
-                Ok(WowiSuggestions {
-                    popular: Vec::new(),
-                    picks: Vec::new(),
-                }),
-            ),
+        let mut late = answer(
+            WagoPopular::NoKey,
+            Ok(WowiSuggestions {
+                popular: Vec::new(),
+                picks: Vec::new(),
+            }),
         );
+        late.request = keyless;
+        arrives(&mut app, late);
         assert!(
             app.search_pane
                 .suggestions
@@ -914,4 +914,86 @@ fn one_download_is_one_download() {
     press(&mut app, KeyCode::Down);
     let text = screen(&mut app, 80, 24);
     assert!(text.contains("1 download on Wago.io"), "{text}");
+}
+
+#[test]
+fn a_key_changed_in_settings_while_the_lists_load_asks_again() {
+    let mut app = suggestions_app();
+    app.wago_api_key = Some("bad-key".to_string());
+    open_install(&mut app);
+    let first = request(&app);
+    app.wago_api_key = Some("good-key".to_string());
+    assert_eq!(
+        open_install(&mut app),
+        [AppAction::StartSuggestions {
+            flavor: GameFlavor::Retail,
+            api_key: Some("good-key".to_string()),
+        }]
+    );
+    assert_ne!(request(&app), first);
+    // The same key again asks nothing more.
+    assert!(open_install(&mut app).is_empty());
+}
+
+#[test]
+fn a_pick_hides_the_lists_rows_under_its_sources_own_name() {
+    let mut app = suggestions_app();
+    open_install(&mut app);
+    let mut answer = usual_answer();
+    answer.wago = WagoPopular::Addons(vec![
+        // WoWInterface's and TukUI's names for two Picks.
+        wago("trainer-wago", "What Trainer Has", 100),
+        wago("elvui-wago", "ElvUI Interface", 100),
+        wago("details", "Details", 9_000_000),
+    ]);
+    answer.wowi = Ok(WowiSuggestions {
+        popular: Vec::new(),
+        picks: vec![wowi("25031", "What Trainer Has", 700)],
+    });
+    let mut elv = elvui();
+    elv.name = "ElvUI Interface".to_string();
+    answer.tukui = Ok(vec![elv]);
+    loaded(&mut app, answer);
+    assert_eq!(
+        ids(&app),
+        [
+            "known/Map Pick",
+            "BagPick1",
+            "known/wowinterface/25031",
+            "known/tukui/elvui",
+            "details",
+        ]
+    );
+}
+
+#[test]
+fn back_from_a_search_the_cursor_finds_its_addon_where_it_moved() {
+    let mut app = suggestions_app();
+    open_install(&mut app);
+    loaded(&mut app, usual_answer());
+    for _ in 0..5 {
+        press(&mut app, KeyCode::Down);
+    }
+    assert_eq!(
+        app.search_pane
+            .selected_result()
+            .map(|result| result.id.as_str()),
+        Some("details")
+    );
+    press(&mut app, KeyCode::Char('p'));
+    // A newer answer arrives during the search, with a row before Details.
+    let mut newer = usual_answer();
+    newer.wago = WagoPopular::Addons(vec![
+        wago("BagPick1", "Bag Pick", 5_000_000),
+        wago("new", "New Addon", 10),
+        wago("details", "Details", 9_000_000),
+    ]);
+    loaded(&mut app, newer);
+    press(&mut app, KeyCode::Backspace);
+    assert_eq!(
+        app.search_pane
+            .selected_result()
+            .map(|result| result.id.as_str()),
+        Some("details")
+    );
 }

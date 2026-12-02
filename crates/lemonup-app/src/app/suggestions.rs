@@ -6,6 +6,7 @@
 //! both sections appear once both answered or failed. Wago.io's list is kept on disk for a
 //! day; WoWInterface's file list is the one Find keeps, taken up to a day old.
 
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -33,8 +34,19 @@ pub(crate) struct Suggestions {
     pub(super) selected: Option<usize>,
     /// The sources were asked with a Wago.io key.
     pub(super) asked_with_key: bool,
+    /// A fingerprint of that key (never the key), to tell when it changed.
+    asked_key: Option<u64>,
+    /// The id of the row the cursor was on, kept with `selected`.
+    selected_id: Option<String>,
     /// Which asking these are, so only its own answer is taken.
     pub(super) request: u64,
+}
+
+/// A fingerprint of a Wago.io key, to tell one key from another without keeping it.
+fn key_fingerprint(key: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    key.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// Each asking of the sources gets its own number.
@@ -169,6 +181,8 @@ impl Suggestions {
             load: SuggestionsLoad::Loading,
             selected: None,
             asked_with_key: false,
+            asked_key: None,
+            selected_id: None,
             request: NEXT_SUGGESTIONS_REQUEST.fetch_add(1, Ordering::Relaxed),
         }
     }
@@ -185,12 +199,13 @@ impl Suggestions {
     }
 
     /// Whether opening Install asks the sources again: for another game, after a source
-    /// failed, or once the key was saved or removed.
-    pub(super) fn needs_asking(&self, flavor: GameFlavor, has_key: bool) -> bool {
-        // A key saved or removed since they were asked: even while loading.
-        if self.flavor != flavor || has_key != self.asked_with_key {
+    /// failed, or once the key was saved, changed or removed.
+    pub(super) fn needs_asking(&self, flavor: GameFlavor, key: Option<&str>) -> bool {
+        // Another key than the one they were asked with: even while loading.
+        if self.flavor != flavor || key.map(key_fingerprint) != self.asked_key {
             return true;
         }
+        let has_key = key.is_some();
         match self.answer() {
             None => false,
             Some(answer) => {
@@ -257,6 +272,9 @@ impl Suggestions {
                 KnownSource::WowInterface { id } => {
                     let file = wowi
                         .and_then(|wowi| wowi.picks.iter().find(|file| file.id == id.to_string()));
+                    if let Some(file) = file {
+                        picked_names.push(file.title.clone());
+                    }
                     results.push(wowi_row(addon, file));
                     known.push(addon.clone());
                 }
@@ -273,6 +291,7 @@ impl Suggestions {
                         };
                         row.owner = package.author.clone();
                         row.version = Some(package.version.clone());
+                        picked_names.push(package.name.clone());
                     }
                     results.push(row);
                     known.push(addon.clone());
@@ -377,7 +396,7 @@ impl SearchPaneState {
         suggestions.load = SuggestionsLoad::Loaded(Box::new(answer));
         if next.showing_suggestions && next.idle_and_empty() {
             next.show_suggestions();
-        } else {
+        } else if next.showing_suggestions {
             // A question or the key box has the sheet: the rows under it stay
             // as they are, and the new ones show once it is idle again.
             next.remember_suggestions_row();
@@ -417,6 +436,7 @@ impl SearchPaneState {
             .showing_suggestions
             .then(|| self.selected_result().map(|result| result.id.clone()))
             .flatten();
+        let remembered_id = suggestions.selected_id.clone();
         let remembered = suggestions.selected;
         let previous = self
             .showing_suggestions
@@ -429,10 +449,13 @@ impl SearchPaneState {
         self.known_only = false;
         self.showing_suggestions = true;
         let last = self.results.len().checked_sub(1);
+        let position = |id: String| self.results.iter().position(|result| result.id == id);
         self.selected_result = current
-            .and_then(|id| self.results.iter().position(|result| result.id == id))
+            .and_then(position)
             // The row the cursor was on is gone: the one now in its place.
             .or(previous)
+            // Back from a search or a question: the same addon, else its place.
+            .or_else(|| remembered_id.and_then(position))
             .or(remembered)
             .and_then(|index| last.map(|last| index.min(last)));
         if self.selected_result.is_none() {
@@ -447,8 +470,10 @@ impl SearchPaneState {
             return;
         }
         let selected = self.selected_result;
+        let selected_id = self.selected_result().map(|result| result.id.clone());
         if let Some(suggestions) = self.suggestions.as_mut() {
             suggestions.selected = selected;
+            suggestions.selected_id = selected_id;
         }
         self.showing_suggestions = false;
     }
@@ -502,20 +527,21 @@ impl App {
             return (pane.with_suggestions(None), None);
         }
         let flavor = self.search_flavor();
-        let has_key = api_key.is_some();
         if !new_key
             && let Some(current) = pane.suggestions.as_deref()
-            && !current.needs_asking(flavor, has_key)
+            && !current.needs_asking(flavor, api_key.as_deref())
         {
             return (pane, None);
         }
         let mut suggestions = Suggestions::new(flavor, &self.known_addons);
-        suggestions.asked_with_key = has_key;
+        suggestions.asked_with_key = api_key.is_some();
+        suggestions.asked_key = api_key.as_deref().map(key_fingerprint);
         // The cursor stays where it was when the same game's lists are asked again.
         if let Some(current) = pane.suggestions.as_deref()
             && current.flavor == flavor
         {
             suggestions.selected = current.selected;
+            suggestions.selected_id = current.selected_id.clone();
         }
         let action = AppAction::StartSuggestions { flavor, api_key };
         (pane.with_suggestions(Some(suggestions)), Some(action))
@@ -679,6 +705,15 @@ impl App {
             0
         };
         let list_rows = usize::from(body.height.saturating_sub(spinner_rows));
+        // Short of room, the gaps between sections go first.
+        let lines = if lines.len() > list_rows {
+            lines
+                .into_iter()
+                .filter(|line| *line != ListLine::Gap)
+                .collect()
+        } else {
+            lines
+        };
         let focused = pane.results_focused();
         let selected_line = pane
             .selected_result
@@ -795,7 +830,16 @@ fn window(lines: &[ListLine], selected: Option<usize>, rows: usize) -> (usize, u
             .any(|later| matches!(later, ListLine::Row(_)))
     {
         let start = (count - rows).min(line - 1);
-        return (start, start + rows);
+        let end = start + rows;
+        // Only worth it when a heading or note comes into sight, under the
+        // row and above the "more below" line.
+        let shown_below = if end < count { end - 1 } else { end };
+        if lines[line + 1..shown_below]
+            .iter()
+            .any(|later| matches!(later, ListLine::Heading(_) | ListLine::Note(_)))
+        {
+            return (start, end);
+        }
     }
     let selected = selected.unwrap_or(0).min(count - 1);
     // From the top while the selected line sits above the "more below" line.
