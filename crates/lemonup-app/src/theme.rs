@@ -80,11 +80,16 @@ impl DisplayEnv {
 }
 
 /// Whether the terminal is Ghostty or built on it. Ghostty sets
-/// `TERM_PROGRAM=ghostty` and `TERM=xterm-ghostty`; terminals built on it
-/// keep its terminfo.
+/// `TERM_PROGRAM=ghostty` and `TERM=xterm-ghostty`; some terminals built on
+/// it keep its terminfo, and the ones that don't say who they are in
+/// `TERM_PROGRAM` (Rex sets `rex` and `TERM=xterm-256color`).
 fn built_on_ghostty(set: impl Fn(&str) -> Option<String>) -> bool {
-    set("TERM_PROGRAM").is_some_and(|value| value.eq_ignore_ascii_case("ghostty"))
-        || set("TERM").is_some_and(|value| value.eq_ignore_ascii_case("xterm-ghostty"))
+    const BUILT_ON_GHOSTTY: [&str; 2] = ["ghostty", "rex"];
+    set("TERM_PROGRAM").is_some_and(|value| {
+        BUILT_ON_GHOSTTY
+            .iter()
+            .any(|name| value.eq_ignore_ascii_case(name))
+    }) || set("TERM").is_some_and(|value| value.eq_ignore_ascii_case("xterm-ghostty"))
 }
 
 /// Whether the terminal turns OSC 8 links into something to click. No terminal can be asked,
@@ -609,6 +614,7 @@ mod tests {
             vec![("TERM_PROGRAM", "ghostty")],
             vec![("TERM", "xterm-ghostty")],
             vec![("TERM_PROGRAM", "SomethingElse"), ("TERM", "xterm-ghostty")],
+            vec![("TERM_PROGRAM", "rex"), ("TERM", "xterm-256color")],
         ] {
             assert!(
                 DisplayEnv::from_vars(vars(&pairs), false).ghostty_padding,
