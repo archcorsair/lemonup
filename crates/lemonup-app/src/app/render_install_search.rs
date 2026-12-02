@@ -301,18 +301,22 @@ impl App {
             return body;
         }
         if let Some(request) = pane.pending_direct_install() {
-            let card = self.direct_install_card_lines(request);
+            // As tall as its lines once wrapped inside the border, so a long
+            // name never pushes the keys out of the card.
+            let card_width = width.min(68);
+            let card = wrap_lines(
+                &self.direct_install_card_lines(request),
+                card_width.saturating_sub(2).max(1),
+            );
             let height = u16::try_from(card.len()).unwrap_or(u16::MAX) + 2;
             body.widget(height, move |area, buffer| {
-                let card_width = area.width.min(68);
-                let card_area = Rect::new(area.x, area.y, card_width, area.height);
+                let card_area = Rect::new(area.x, area.y, card_width.min(area.width), area.height);
                 Paragraph::new(card)
                     .block(
                         Block::default()
                             .borders(Borders::ALL)
                             .border_style(Style::default().fg(self.ui_theme.roles.border)),
                     )
-                    .wrap(Wrap { trim: false })
                     .render(card_area, buffer);
             });
             return body;
@@ -463,64 +467,202 @@ impl App {
     }
 
     /// The addons selected to install, in a column on the right of the
-    /// sheet, one per row, so they stay in sight through new searches.
-    /// None when the sheet is too narrow for it (the line takes over), while
-    /// nothing is selected, and while a run installs them or shows how it went.
+    /// sheet, one per row, so they stay in sight through new searches. The
+    /// column is there from the moment Install opens, so selecting the first
+    /// addon or starting a run never moves the rest of the sheet: with
+    /// nothing selected it says how to select, and while a run installs them
+    /// each one shows how it is going. None when the sheet is too narrow for
+    /// it (the line takes over).
     fn search_selected_rail(&self, width: u16, height: u16) -> Option<Vec<Line<'static>>> {
-        if width < SELECTED_RAIL_MIN_SHEET_WIDTH || !self.selected_addons_show() {
+        if width < SELECTED_RAIL_MIN_SHEET_WIDTH {
             return None;
         }
-        let lemon = Style::default().fg(self.ui_theme.roles.lemon);
+        let pane = &self.search_pane;
+        let roles = self.ui_theme.roles;
+        let lemon = Style::default().fg(roles.lemon);
         // The rail's gap, border and space before the text.
         let room = usize::from(SELECTED_RAIL_WIDTH.saturating_sub(3));
-        let items = self.search_pane.marks.items();
+        let ellipsis = self.ui_theme.symbols.ellipsis;
+        let count = match &pane.batch {
+            Some(batch) => batch.total(),
+            None => pane.marks.items().len(),
+        };
         let mut lines = vec![
             Line::from(Span::styled(
-                format!("Selected ({})", items.len()),
+                format!("Selected ({count})"),
                 lemon.add_modifier(Modifier::BOLD),
             )),
             Line::from(""),
         ];
+        // Each entry: its mark, its name, and a muted note after the name.
+        let mut entries: Vec<(Span<'static>, String, Style, Option<String>)> = Vec::new();
+        if let Some(batch) = &pane.batch {
+            // How the run is going, counted by state with the marks of its
+            // rows, so the column stays short and repeats no names the rows
+            // beside it show.
+            let symbols = self.ui_theme.symbols;
+            let count = |matches: fn(&RunState) -> bool| {
+                batch
+                    .rows()
+                    .iter()
+                    .filter(|row| matches(&row.state))
+                    .count()
+            };
+            let states: [(usize, &str, Style, &str); 7] = [
+                (
+                    count(|state| matches!(state, RunState::Installing)),
+                    self.spinner_frame(),
+                    lemon,
+                    "installing",
+                ),
+                (
+                    count(|state| matches!(state, RunState::Held(_))),
+                    "?",
+                    lemon,
+                    "need your answer",
+                ),
+                (
+                    count(|state| matches!(state, RunState::Waiting)),
+                    "○",
+                    roles.muted,
+                    "waiting",
+                ),
+                (
+                    count(|state| matches!(state, RunState::Installed(_))),
+                    symbols.done,
+                    Style::default().fg(roles.green),
+                    "installed",
+                ),
+                (
+                    count(|state| matches!(state, RunState::Failed(_))),
+                    symbols.failed,
+                    Style::default().fg(roles.red),
+                    "didn't install",
+                ),
+                (
+                    count(|state| matches!(state, RunState::Kept)),
+                    "·",
+                    roles.muted,
+                    "kept your copy",
+                ),
+                (
+                    count(|state| matches!(state, RunState::NotTried)),
+                    "·",
+                    roles.muted,
+                    "not tried",
+                ),
+            ];
+            // The marks share a column, as wide as the widest one.
+            let mark_width = states
+                .iter()
+                .map(|(_, mark, _, _)| cells(mark))
+                .max()
+                .unwrap_or(1);
+            let text = Style::default().fg(roles.text);
+            for (count, mark, style, word) in states {
+                if count == 0 || lines.len() >= usize::from(height) {
+                    continue;
+                }
+                let pad = " ".repeat(mark_width.saturating_sub(cells(mark)) + 1);
+                lines.push(Line::from(vec![
+                    Span::styled(format!("{mark}{pad}"), style),
+                    Span::styled(format!("{count} {word}"), text),
+                ]));
+            }
+            return Some(lines);
+        } else {
+            let items = pane.marks.items();
+            if items.is_empty() {
+                // Only while the sheet shows rows to select: not over the
+                // key box, a link to install, or an install under way, where
+                // space does something else or nothing.
+                let rows_shown = pane.key_box.is_none()
+                    && pane.pending_direct_install().is_none()
+                    && !self.install_running()
+                    && (pane.showing_suggestions || !pane.results.is_empty())
+                    && self
+                        .search_state_lines(width.saturating_sub(SELECTED_RAIL_WIDTH).max(1))
+                        .is_none();
+                // The key stands out as a pill, lit as the key line lights a
+                // key. It goes after the words when it fits there whole, else
+                // on a row of its own.
+                let room = u16::try_from(room).unwrap_or(u16::MAX);
+                let mut hint = wrap_lines(
+                    &[Line::from(Span::styled(
+                        "Select multiple with",
+                        roles.muted,
+                    ))],
+                    room,
+                );
+                let pill = Span::styled(
+                    " space ",
+                    Style::default()
+                        .fg(roles.background)
+                        .bg(roles.lemon)
+                        .add_modifier(Modifier::BOLD),
+                );
+                match hint.last_mut() {
+                    Some(last) if last.width() + 1 + pill.width() <= usize::from(room) => {
+                        last.spans.push(Span::raw(" "));
+                        last.spans.push(pill);
+                    }
+                    _ => hint.push(Line::from(pill)),
+                }
+                // Whole or not at all.
+                if rows_shown && lines.len() + hint.len() <= usize::from(height) {
+                    lines.extend(hint);
+                }
+                return Some(lines);
+            }
+            // The entry for the row the cursor is on lights up, so space's
+            // effect on the rail is plain.
+            let cursor_id = pane
+                .results_focused()
+                .then(|| pane.selected_result())
+                .flatten()
+                .map(|result| result.id.as_str());
+            for addon in items {
+                let style = if cursor_id == Some(addon.id()) {
+                    lemon.add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default()
+                };
+                // Addons you already have say they reinstall, after the name.
+                let label = self
+                    .marked_reinstall(addon)
+                    .then(|| format!(" {REINSTALL_LABEL}"));
+                entries.push((
+                    Span::styled("● ", lemon),
+                    addon.name().to_string(),
+                    style,
+                    label,
+                ));
+            }
+        }
         // Past the sheet's height, the last row counts the rest.
         let rows = usize::from(height).saturating_sub(lines.len()).max(1);
-        let shown = if items.len() > rows {
+        let shown = if entries.len() > rows {
             rows - 1
         } else {
-            items.len()
+            entries.len()
         };
-        // The entry for the row the cursor is on lights up, so space's
-        // effect on the rail is plain.
-        let cursor_id = self
-            .search_pane
-            .results_focused()
-            .then(|| self.search_pane.selected_result())
-            .flatten()
-            .map(|result| result.id.as_str());
-        for addon in &items[..shown] {
-            // Addons you already have say they reinstall, after the name.
-            let label = self
-                .marked_reinstall(addon)
-                .then(|| format!(" {REINSTALL_LABEL}"));
+        let hidden = entries.len() - shown;
+        for (mark, name, style, label) in entries.into_iter().take(shown) {
             let name = cut_with_ellipsis(
-                addon.name(),
-                room.saturating_sub(2 + label.as_deref().map_or(0, cells)),
-                self.ui_theme.symbols.ellipsis,
+                &name,
+                room.saturating_sub(cells(&mark.content) + label.as_deref().map_or(0, cells)),
+                ellipsis,
             );
-            let name = if cursor_id == Some(addon.id()) {
-                Span::styled(name, lemon.add_modifier(Modifier::BOLD))
-            } else {
-                Span::raw(name)
-            };
-            let mut spans = vec![Span::styled("● ", lemon), name];
+            let mut spans = vec![mark, Span::styled(name, style)];
             if let Some(label) = label {
-                spans.push(Span::styled(label, self.ui_theme.roles.muted));
+                spans.push(Span::styled(label, roles.muted));
             }
             lines.push(Line::from(spans));
         }
-        if shown < items.len() {
+        if hidden > 0 {
             lines.push(Line::from(Span::styled(
-                format!("  +{} more", items.len() - shown),
-                self.ui_theme.roles.muted,
+                format!("  +{hidden} more"),
+                roles.muted,
             )));
         }
         Some(lines)
