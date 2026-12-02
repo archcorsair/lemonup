@@ -183,8 +183,8 @@ pub(super) enum HelpWhen {
     /// The Install result the cursor is on can be installed: it is not a
     /// CurseForge-only addon or one whose repository is already linked.
     InstallableResult,
-    /// The Install result the cursor is on can be selected: it can be
-    /// installed and is not installed and linked already.
+    /// The Install result the cursor is on can be selected: a Wago.io
+    /// result, linked or not, or a known addon that can be installed.
     MarkableResult,
 }
 
