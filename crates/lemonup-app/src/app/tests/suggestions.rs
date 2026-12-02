@@ -667,6 +667,35 @@ fn a_selected_wowinterface_pick_installs_from_wowinterface() {
             },
         ]
     );
+    // Each row says where it comes from, and the words after the sources
+    // start in one column whatever the sources are called.
+    for target in &targets {
+        apply_all(
+            &mut app,
+            AppMessage::BackgroundTask(AppTaskEvent::InstallRunStep(
+                crate::install_run::InstallEvent::Started {
+                    id: target.id.clone(),
+                },
+            )),
+        );
+    }
+    for (width, height) in [(80, 24), (140, 40)] {
+        let rows = render_rows(&mut app, width, height);
+        let text = rows.join("\n");
+        let word_at = |name: &str, source: &str| {
+            let row = rows
+                .iter()
+                .find(|row| row.contains(name) && row.contains(source))
+                .unwrap_or_else(|| panic!("no {name} row from {source}:\n{text}"));
+            let at = row.rfind("Installing").expect("its word");
+            row[..at].chars().count()
+        };
+        assert_eq!(
+            word_at("Trainer Pick", "WoWInterface"),
+            word_at("Bag Pick", "Wago.io"),
+            "{width}x{height}:\n{text}"
+        );
+    }
 }
 
 /// Install with no key, the lists still loading, and a key saved from the

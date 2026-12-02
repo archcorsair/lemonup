@@ -1030,8 +1030,15 @@ impl App {
             })
             .collect();
         let longest = rows.iter().map(|row| cells(&row.name)).max().unwrap_or(0);
+        // The sources share a column as wide as the longest one in the run.
+        let source_width = rows
+            .iter()
+            .map(|row| cells(row.source))
+            .max()
+            .unwrap_or(0)
+            .max(cells("Wago.io"));
         // The indent, the mark, and the source with its gaps.
-        let chrome = 2 + glyph_width + 2 + 7 + 2;
+        let chrome = 2 + glyph_width + 2 + source_width + 2;
         let width_cells = usize::from(width);
         // Names get the room the longest word leaves on one line, counting
         // at least "Needs your answer" so the column stays put as rows move
@@ -1077,7 +1084,14 @@ impl App {
                     ),
                     name_style,
                 ),
-                Span::styled(format!("{:<7}  ", row.source), muted),
+                Span::styled(
+                    format!(
+                        "{}{}",
+                        row.source,
+                        " ".repeat(source_width.saturating_sub(cells(row.source)) + 2)
+                    ),
+                    muted,
+                ),
                 Span::styled(word, word_style),
             ]);
             groups.push(wrap_lines_hanging(
