@@ -128,6 +128,8 @@ pub struct SharedFields {
     pub show_addon_suggestions: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub terminal_progress: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none", rename = "addon_icons")]
+    pub addon_pictures: Option<bool>,
 }
 
 impl SharedFields {
@@ -154,6 +156,7 @@ impl SharedFields {
             check_lemonup_updates: Some(settings.check_lemonup_updates),
             show_addon_suggestions: Some(settings.show_addon_suggestions),
             terminal_progress: Some(settings.terminal_progress),
+            addon_pictures: Some(settings.addon_pictures),
         }
     }
 
@@ -185,6 +188,7 @@ impl SharedFields {
             &other.show_addon_suggestions,
         );
         fill(&mut self.terminal_progress, &other.terminal_progress);
+        fill(&mut self.addon_pictures, &other.addon_pictures);
     }
 
     /// The values `self` has that differ from `written`. A value `self` doesn't have is not
@@ -216,6 +220,7 @@ impl SharedFields {
                 &written.show_addon_suggestions,
             ),
             terminal_progress: changed(&self.terminal_progress, &written.terminal_progress),
+            addon_pictures: changed(&self.addon_pictures, &written.addon_pictures),
         }
     }
 
@@ -257,6 +262,9 @@ impl SharedFields {
         if let Some(value) = self.terminal_progress {
             settings.terminal_progress = value;
         }
+        if let Some(value) = self.addon_pictures {
+            settings.addon_pictures = value;
+        }
     }
 
     fn is_empty(&self) -> bool {
@@ -287,6 +295,7 @@ impl fmt::Debug for SharedFields {
             .field("check_lemonup_updates", &self.check_lemonup_updates)
             .field("show_addon_suggestions", &self.show_addon_suggestions)
             .field("terminal_progress", &self.terminal_progress)
+            .field("addon_pictures", &self.addon_pictures)
             .finish()
     }
 }
@@ -313,6 +322,9 @@ pub struct SharedSettings {
     pub show_addon_suggestions: bool,
     /// Progress shows in the terminal's own progress bar, on terminals that draw one.
     pub terminal_progress: bool,
+    /// Addons show their icons, in terminals that draw them. Saved as `addon_icons`.
+    #[serde(rename = "addon_icons")]
+    pub addon_pictures: bool,
     /// The profile the TUI opened last; plain `lemonup` opens it again.
     pub last_used_profile: Option<String>,
     /// Per profile, the shared values LemonUp last wrote into its `config.toml`. Values
@@ -347,6 +359,7 @@ impl SharedSettings {
             check_lemonup_updates: config.check_lemonup_updates,
             show_addon_suggestions: config.show_addon_suggestions,
             terminal_progress: config.terminal_progress,
+            addon_pictures: config.addon_pictures,
             last_used_profile: None,
             profile_copies: BTreeMap::new(),
             wago_hash_notice_shown: false,
@@ -397,6 +410,9 @@ impl SharedSettings {
         if changed(|seen, config| seen.terminal_progress != config.terminal_progress) {
             self.terminal_progress = config.terminal_progress;
         }
+        if changed(|seen, config| seen.addon_pictures != config.addon_pictures) {
+            self.addon_pictures = config.addon_pictures;
+        }
     }
 
     /// Puts the shared values into a profile's `config`.
@@ -413,6 +429,7 @@ impl SharedSettings {
         config.check_lemonup_updates = self.check_lemonup_updates;
         config.show_addon_suggestions = self.show_addon_suggestions;
         config.terminal_progress = self.terminal_progress;
+        config.addon_pictures = self.addon_pictures;
     }
 }
 
@@ -1086,6 +1103,7 @@ mod tests {
         config.check_lemonup_updates = false;
         config.show_addon_suggestions = false;
         config.terminal_progress = false;
+        config.addon_pictures = false;
         config.addon_dir = Some("/games/_retail_/Interface/AddOns".into());
         config.backup_retention = 9;
         config
@@ -1124,6 +1142,7 @@ mod tests {
         assert!(!settings.check_lemonup_updates);
         assert!(!settings.show_addon_suggestions);
         assert!(!settings.terminal_progress);
+        assert!(!settings.addon_pictures);
         assert!(store.read().expect("reread") == Some(expected));
         // The default profile's config is left exactly as it was.
         assert_eq!(fs::read(roots.default_config_file()).expect("read"), before);
@@ -1377,6 +1396,31 @@ mod tests {
             toml::from_str::<SharedSettings>("schema_version = 1\nterminal_progress = false\n")
                 .expect("shared.toml");
         assert!(!off.terminal_progress);
+    }
+
+    /// Files written before 2.10 have no `addon_icons`; it reads as on.
+    #[test]
+    fn files_from_before_addon_pictures_read_them_as_on() {
+        let shared = toml::from_str::<SharedSettings>("schema_version = 1\ntheme = \"light\"\n")
+            .expect("shared.toml");
+        assert!(shared.addon_pictures);
+        let config =
+            toml::from_str::<AppConfig>("schema_version = 1\ntheme = \"light\"\n").expect("config");
+        assert!(config.addon_pictures);
+        let fields = toml::from_str::<SharedFields>("theme = \"light\"\n").expect("fields");
+        assert_eq!(fields.addon_pictures, None);
+        let off = toml::from_str::<SharedSettings>("schema_version = 1\naddon_icons = false\n")
+            .expect("shared.toml");
+        assert!(!off.addon_pictures);
+        let config = toml::from_str::<AppConfig>("schema_version = 1\naddon_icons = false\n")
+            .expect("config");
+        assert!(!config.addon_pictures);
+        let fields = SharedFields::of(&off);
+        assert!(
+            toml::to_string(&fields)
+                .expect("fields")
+                .contains("addon_icons = false")
+        );
     }
 
     /// Files written before 2.10 have no `show_addon_suggestions`; it reads as on.

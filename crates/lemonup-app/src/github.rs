@@ -1225,6 +1225,11 @@ pub(crate) fn github_url_is_repo(url: &str, owner: &str, repo: &str) -> bool {
     })
 }
 
+/// The owner of the GitHub repository at `url`, for the owner's picture.
+pub(crate) fn github_owner(url: &str) -> Option<String> {
+    parse_github_repo_url(url).ok().map(|parsed| parsed.owner)
+}
+
 fn parse_github_repo_url(value: &str) -> Result<GithubRepoRef, String> {
     let url = Url::parse(&crate::http::with_https(value, "github.com"))
         .map_err(|_| "GitHub install currently requires a full repo URL".to_string())?;

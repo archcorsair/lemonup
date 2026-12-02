@@ -55,6 +55,10 @@ pub struct AppConfig {
     /// Progress shows in the terminal's own progress bar, on terminals that draw one.
     /// Shared by all games. Configs written before it existed load as `true`.
     pub terminal_progress: bool,
+    /// Addons show their icons, in terminals that draw them. Shared by all games. Configs
+    /// written before it existed load as `true`. Saved as `addon_icons`.
+    #[serde(rename = "addon_icons")]
+    pub addon_pictures: bool,
     /// The sources the Find sheet looks at in this game: `wago`, `wowinterface`, `tukui`.
     /// Missing means all of them. Only this game's `config.toml` holds it. A value that isn't
     /// a list of names reads as missing, and names LemonUp doesn't know are ignored, so a
@@ -129,6 +133,7 @@ impl fmt::Debug for AppConfig {
             .field("check_lemonup_updates", &self.check_lemonup_updates)
             .field("show_addon_suggestions", &self.show_addon_suggestions)
             .field("terminal_progress", &self.terminal_progress)
+            .field("addon_pictures", &self.addon_pictures)
             .field("find_sources", &self.find_sources)
             .finish()
     }
@@ -158,6 +163,7 @@ impl AppConfig {
             check_lemonup_updates: true,
             show_addon_suggestions: true,
             terminal_progress: true,
+            addon_pictures: true,
             find_sources: None,
         }
     }

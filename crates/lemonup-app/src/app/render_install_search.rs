@@ -8,6 +8,10 @@ use super::sheet::{
     wrap_lines_hanging,
 };
 use super::*;
+
+/// The preview has the addon's picture only in a sheet at least this tall, so the list keeps
+/// its rows at 80x24.
+const PREVIEW_PICTURE_MIN_HEIGHT: u16 = 26;
 use crate::github::GithubTokenSource;
 use crate::source_error::FolderClash;
 
@@ -336,16 +340,14 @@ impl App {
             // Box, hint, gap, the preview and the selected line. The list
             // takes the rest, so the sheet doesn't move as the lists load.
             let fixed = 5u16
-                .saturating_add(text_height(&preview, width))
+                .saturating_add(self.preview_height(&preview, width, max_height))
                 .saturating_add(selected_rows);
             let height = max_height.saturating_sub(fixed).max(5);
             body.list_widget(height, |area, buffer| {
                 self.render_suggestions_list(area, buffer)
             })
             .focus_last();
-            if !preview.is_empty() {
-                body.text(preview);
-            }
+            self.push_preview(&mut body, preview, width, max_height);
             return body;
         }
         if pane.results.is_empty() {
@@ -356,7 +358,7 @@ impl App {
         let preview = self.search_selected_preview_lines(width);
         // Box, hint, gap, the preview and the selected line.
         let fixed = 5u16
-            .saturating_add(text_height(&preview, width))
+            .saturating_add(self.preview_height(&preview, width, max_height))
             .saturating_add(selected_rows);
         // The header, the rule under it, and a row for each.
         let needed = u16::try_from(pane.results.len())
@@ -372,10 +374,107 @@ impl App {
             self.render_search_results_list(area, buffer)
         })
         .focus_last();
-        if !preview.is_empty() {
-            body.text(preview);
-        }
+        self.push_preview(&mut body, preview, width, max_height);
         body
+    }
+
+    /// Whether the preview has the selected addon's picture beside its text: pictures are on,
+    /// the preview names an addon, and the sheet is tall enough to keep room for the list.
+    fn preview_has_picture(&self, preview: &[Line<'static>], max_height: u16) -> bool {
+        self.pictures_on() && preview.len() > 2 && max_height >= PREVIEW_PICTURE_MIN_HEIGHT
+    }
+
+    /// The rows the preview takes, with the picture on the left of its text.
+    fn preview_height(&self, preview: &[Line<'static>], width: u16, max_height: u16) -> u16 {
+        if !self.preview_has_picture(preview, max_height) {
+            return text_height(preview, width);
+        }
+        let (picture_width, picture_height) = pictures::PREVIEW_PICTURE;
+        let text = text_height(&preview[2..], width.saturating_sub(picture_width + 2));
+        2 + text.max(picture_height)
+    }
+
+    /// Adds the preview: the rule, then the selected addon's picture on the left of its text.
+    fn push_preview<'a>(
+        &'a self,
+        body: &mut SheetBody<'a>,
+        mut preview: Vec<Line<'static>>,
+        width: u16,
+        max_height: u16,
+    ) {
+        if preview.is_empty() {
+            return;
+        }
+        if !self.preview_has_picture(&preview, max_height) {
+            body.text(preview);
+            return;
+        }
+        let height = self.preview_height(&preview, width, max_height) - 2;
+        let text = preview.split_off(2);
+        body.text(preview);
+        body.widget(height, move |area, canvas| {
+            let (picture_width, picture_height) = pictures::PREVIEW_PICTURE;
+            if let Some(result) = self.search_pane.selected_result() {
+                self.pictures.place_in_sheet(
+                    &self.result_picture(result),
+                    &result.display_name,
+                    Rect::new(
+                        area.x,
+                        area.y,
+                        picture_width.min(area.width),
+                        picture_height.min(area.height),
+                    ),
+                    canvas,
+                    &self.ui_theme.roles,
+                    pictures::PictureSize::Large,
+                );
+            }
+            let text_area = Rect::new(
+                area.x + picture_width + 2,
+                area.y,
+                area.width.saturating_sub(picture_width + 2),
+                area.height,
+            );
+            Paragraph::new(wrap_lines(&text, text_area.width)).render(text_area, canvas);
+        });
+    }
+
+    /// Where a result's picture comes from: a known addon's own source, else Wago.io.
+    pub(super) fn result_picture(&self, result: &WagoSearchResult) -> pictures::PictureId {
+        use pictures::PictureId;
+        match self
+            .search_pane
+            .known_entry(result)
+            .map(|addon| &addon.source)
+        {
+            Some(KnownSource::GitHub { owner, .. }) => PictureId::GitHub(owner.clone()),
+            Some(KnownSource::Wago { id, .. }) => PictureId::Wago(id.clone()),
+            Some(KnownSource::WowInterface { id }) => PictureId::WowInterface(id.to_string()),
+            Some(KnownSource::Tukui { slug }) => PictureId::Tukui(slug.clone()),
+            Some(KnownSource::CurseForgeOnly) => PictureId::None,
+            None => PictureId::Wago(result.id.clone()),
+        }
+    }
+
+    /// The small picture of the result on the row drawn at `row` (on the sheet's canvas),
+    /// after its cursor bar and mark.
+    pub(super) fn place_result_picture(
+        &self,
+        result: &WagoSearchResult,
+        row: Rect,
+        canvas: &mut Buffer,
+    ) {
+        if !self.pictures_on() || row.width < 6 {
+            return;
+        }
+        self.pictures.place_in_sheet(
+            &self.result_picture(result),
+            &result.display_name,
+            Rect::new(row.x + 3, row.y, 2, 1),
+            canvas,
+            &self.ui_theme.roles,
+            pictures::PictureSize::Row,
+        );
     }
 
     /// The addons selected to install, on one line pinned to the bottom of
@@ -1571,6 +1670,16 @@ impl App {
             .column_spacing(2);
         let mut state = TableState::default();
         render_stateful(table, table_area, buffer, &mut state);
+        for (result, y) in pane.results[window_start..window_end]
+            .iter()
+            .zip(table_area.y + 2..table_area.bottom())
+        {
+            self.place_result_picture(
+                result,
+                Rect::new(table_area.x, y, table_area.width, 1),
+                buffer,
+            );
+        }
         // The rows start under the header and the rule.
         let hits = (window_start..window_end)
             .zip(table_area.y + 2..table_area.bottom())
@@ -1634,7 +1743,14 @@ impl App {
         show_downloads: bool,
     ) -> Row<'static> {
         let heading = self.ui_theme.roles.muted.add_modifier(Modifier::BOLD);
-        let mut header = vec![Cell::from(Span::styled("   Addon", heading))];
+        let mut header = vec![Cell::from(Span::styled(
+            if self.pictures_on() {
+                "      Addon"
+            } else {
+                "   Addon"
+            },
+            heading,
+        ))];
         if show_author {
             header.push(Cell::from(Span::styled("Author", heading)));
         }
@@ -1690,8 +1806,9 @@ impl App {
         let mut cells = vec![Cell::from(Line::from(vec![
             Span::styled(if selected { "▌" } else { " " }, lemon),
             mark,
-            // A gap between the mark and the name, as in the addon list.
-            Span::raw(" "),
+            // A gap between the mark and the name, as in the addon list, and room for the
+            // addon's picture.
+            Span::raw(if self.pictures_on() { "    " } else { " " }),
             Span::styled(
                 result.display_name.clone(),
                 if selected {

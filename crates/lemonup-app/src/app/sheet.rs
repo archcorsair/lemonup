@@ -771,7 +771,11 @@ impl App {
 
         if !geometry.full {
             dim_area(frame.buffer_mut(), region, roles);
+            self.pictures.cover(region);
         }
+        self.pictures.cover(geometry.outer);
+        // Pictures this sheet's parts queue on its canvas, and only those.
+        self.pictures.take_sheet();
         frame.render_widget(Clear, geometry.outer);
         frame.render_widget(
             Block::default().style(Style::default().bg(roles.sheet).fg(roles.text)),
@@ -907,6 +911,25 @@ impl App {
                     ));
                 }
             }
+        }
+        // The canvas pictures in view: a whole one is placed, a cut one shows its box.
+        for placement in self.pictures.take_sheet() {
+            let area = placement.area;
+            let top = area.top().max(shown_top);
+            let bottom = area.bottom().min(shown_bottom);
+            let right = area.right().min(parts_width);
+            if top >= bottom || area.left() >= right {
+                continue;
+            }
+            let screen = Rect::new(
+                geometry.body.x + area.left(),
+                geometry.body.y + (top - offset),
+                right - area.left(),
+                bottom - top,
+            );
+            let whole = top == area.top() && bottom == area.bottom() && right == area.right();
+            self.pictures
+                .place_from_sheet(placement, screen, whole, buffer, &roles);
         }
         self.sheet_targets.replace(SheetTargets {
             kind: Some(kind),

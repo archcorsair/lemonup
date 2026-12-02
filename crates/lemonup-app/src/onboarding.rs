@@ -51,11 +51,13 @@ impl OnboardingStep {
     }
 }
 
-/// The rows step 3 shows: three settings worded as the Settings sheet
-/// words them, and, when two games were found, whether to set up the other.
+/// The rows step 3 shows: settings worded as the Settings sheet words them,
+/// and, when two games were found, whether to set up the other.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreferenceField {
     Theme,
+    /// Shown only where the terminal can draw addon pictures.
+    AddonPictures,
     BackupWtf,
     BackupRetention,
     /// "Also set up <other game>". Shown only when the other game was found
@@ -70,6 +72,7 @@ impl PreferenceField {
     pub fn label(self) -> &'static str {
         match self {
             Self::Theme => "Theme",
+            Self::AddonPictures => "Addon icons",
             Self::BackupWtf => "Back up my game settings before updates",
             Self::BackupRetention => "Backups to keep",
             Self::AlsoSetUp => "Also set up my other game",
@@ -422,9 +425,13 @@ impl OnboardingState {
         self.edit_text(TextInput::backspace)
     }
 
-    /// The rows step 3 shows, top to bottom.
-    pub fn preference_fields(&self) -> Vec<PreferenceField> {
+    /// The rows step 3 shows, top to bottom. `pictures`: the terminal can draw addon
+    /// pictures, so whether to show them is asked after the theme.
+    pub fn preference_fields(&self, pictures: bool) -> Vec<PreferenceField> {
         let mut fields = PreferenceField::SETTINGS.to_vec();
+        if pictures {
+            fields.insert(1, PreferenceField::AddonPictures);
+        }
         if self.other_game.is_some() {
             fields.push(PreferenceField::AlsoSetUp);
         }
@@ -432,9 +439,9 @@ impl OnboardingState {
     }
 
     /// The row moves down (`forward`) or up and stops at the ends.
-    pub fn move_preference(&self, forward: bool) -> Self {
+    pub fn move_preference(&self, forward: bool, pictures: bool) -> Self {
         let mut next = self.clone();
-        let fields = next.preference_fields();
+        let fields = next.preference_fields(pictures);
         let index = fields
             .iter()
             .position(|field| *field == next.preference)
@@ -455,6 +462,9 @@ impl OnboardingState {
         match next.preference {
             PreferenceField::Theme => {
                 next.draft.theme = crate::theme::cycle_theme(next.draft.theme, delta);
+            }
+            PreferenceField::AddonPictures => {
+                next.draft.addon_pictures = !next.draft.addon_pictures;
             }
             PreferenceField::BackupWtf => next.draft.backup_wtf = !next.draft.backup_wtf,
             PreferenceField::AlsoSetUp => next.set_up_other_game = !next.set_up_other_game,
@@ -597,7 +607,9 @@ mod tests {
         let mut state = OnboardingState::new();
         state.step = OnboardingStep::Preferences;
         assert_eq!(state.change_preference(1).draft.theme, ThemeMode::Light);
-        let backups = state.move_preference(true).move_preference(true);
+        let backups = state
+            .move_preference(true, false)
+            .move_preference(true, false);
         assert_eq!(backups.preference, PreferenceField::BackupRetention);
         let kept = backups.draft.backup_retention;
         assert_eq!(
@@ -607,7 +619,7 @@ mod tests {
         let mut one = backups.clone();
         one.draft.backup_retention = 1;
         assert_eq!(one.change_preference(-1).draft.backup_retention, 1);
-        let wtf = state.move_preference(true);
+        let wtf = state.move_preference(true, false);
         assert_eq!(
             wtf.change_preference(-1).draft.backup_wtf,
             !state.draft.backup_wtf
@@ -617,14 +629,19 @@ mod tests {
     #[test]
     fn also_set_up_is_a_row_only_with_another_game_and_starts_off() {
         let state = OnboardingState::new();
-        assert_eq!(state.preference_fields(), PreferenceField::SETTINGS);
-        let last = state.move_preference(true).move_preference(true);
-        assert_eq!(last.move_preference(true).preference, last.preference);
+        assert_eq!(state.preference_fields(false), PreferenceField::SETTINGS);
+        let last = state
+            .move_preference(true, false)
+            .move_preference(true, false);
+        assert_eq!(
+            last.move_preference(true, false).preference,
+            last.preference
+        );
 
         let offered = state.with_other_game(Some(PathBuf::from("/r/_forever_/Interface/AddOns")));
         assert!(!offered.set_up_other_game);
         assert_eq!(
-            offered.preference_fields().last(),
+            offered.preference_fields(false).last(),
             Some(&PreferenceField::AlsoSetUp)
         );
         let mut on = offered;

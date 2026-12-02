@@ -176,7 +176,13 @@ impl DrawnLinks {
                 .x
                 .saturating_add(link.cells.len() as u16)
                 .min(area.right());
-            backend.draw((start..end).map(|x| (x, link.y, &buffer[(x, link.y)])))?;
+            // A picture's cells are left alone: its first cell moves the cursor and the rest are
+            // its own, so writing them again would cut holes in it.
+            backend.draw(
+                (start..end)
+                    .map(|x| (x, link.y, &buffer[(x, link.y)]))
+                    .filter(|(_, _, cell)| !cell.skip && !cell.symbol().starts_with('\x1b')),
+            )?;
         }
         for link in &self.links {
             write!(backend, "\x1b]8;;{}\x1b\\", link.url)?;
@@ -498,6 +504,26 @@ mod tests {
         assert_eq!(strip_escapes(old_row).len(), 24);
         assert!(new_link.ends_with("\x1b]8;;\x1b\\\x1b8"), "{new_link:?}");
         assert_eq!(strip_escapes(new_link), "lemonup.org/github-token");
+    }
+
+    #[test]
+    fn an_old_link_over_a_picture_now_leaves_the_picture_alone() {
+        let before = buffer_with(&["see lemonup.org/github-token"]);
+        let written = DrawnLinks::find(&before, &[]);
+        let mut after = buffer_with(&["see lemonup.org/github-token"]);
+        // A picture now starts at column 8: its first cell holds the kitty text, the next three
+        // are its own.
+        after[(8, 0)].set_symbol("\x1b[s\u{10EEEE}\x1b[u\x1b[3C");
+        for x in 9..12 {
+            after[(x, 0)].set_skip(true);
+        }
+        let mut out = Vec::new();
+        DrawnLinks::default()
+            .write(&written, &after, &mut CrosstermBackend::new(&mut out))
+            .expect("write");
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(!text.contains('\u{10EEEE}'), "{text:?}");
+        assert_eq!(strip_escapes(&text), "lemoorg/github-token");
     }
 
     #[test]

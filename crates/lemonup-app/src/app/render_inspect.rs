@@ -140,17 +140,46 @@ impl App {
     ///
     /// The sheet is as tall as the tallest addon's Details, so moving to
     /// another addon never moves or resizes it.
-    pub(super) fn inspect_sheet_body(&self, room: &SheetRoom) -> SheetBody<'static> {
+    pub(super) fn inspect_sheet_body(&self, room: &SheetRoom) -> SheetBody<'_> {
         let width = room.width;
         let mut body = SheetBody::new();
+        // The addon's picture on top, where the sheet has room for it.
+        let picture_rows = if self.pictures_on() {
+            pictures::DETAILS_PICTURE_ROWS.min(room.height / 3)
+        } else {
+            0
+        };
+        let picture_rows = if picture_rows >= 4 { picture_rows } else { 0 };
+        if picture_rows > 0
+            && let Some(target) = self.inspect_resolved_target()
+        {
+            let item = target.item;
+            let id = pictures::PictureId::for_linked(item.source, item.source_url.as_deref());
+            let name = item.name.clone();
+            body.widget(picture_rows, move |area, canvas| {
+                self.pictures.place_in_sheet(
+                    &id,
+                    &name,
+                    area,
+                    canvas,
+                    &self.ui_theme.roles,
+                    pictures::PictureSize::Large,
+                );
+            })
+            .gap(1);
+        }
         match self.details_content() {
             Some(content) => body.text(self.details_sheet_lines(&content, width)),
             None => body.text(self.details_empty_lines()),
         };
-        body.reserve(
-            room.reserved()
-                .unwrap_or_else(|| self.details_sheet_rows(width)),
-        );
+        body.reserve(room.reserved().unwrap_or_else(|| {
+            let picture = if picture_rows > 0 {
+                picture_rows + 1
+            } else {
+                0
+            };
+            self.details_sheet_rows(width) + picture
+        }));
         body
     }
 
@@ -620,6 +649,30 @@ impl App {
             ])),
             title,
         );
+        // The addon's picture at the top of the panel, where it leaves room for the facts.
+        let rows = pictures::DETAILS_PICTURE_ROWS;
+        let body = if self.pictures_on() && body.height > rows + 8 {
+            if let Some(target) = self.inspect_resolved_target() {
+                let item = target.item;
+                let id = pictures::PictureId::for_linked(item.source, item.source_url.as_deref());
+                self.pictures.place(
+                    &id,
+                    &item.name,
+                    Rect::new(body.x + 1, body.y + 1, text_width, rows),
+                    frame.buffer_mut(),
+                    &roles,
+                    pictures::PictureSize::Large,
+                );
+            }
+            Rect::new(
+                body.x,
+                body.y + rows + 1,
+                body.width,
+                body.height - rows - 1,
+            )
+        } else {
+            body
+        };
         let mut lines = self.details_docked_lines(text_width);
         let folder = self.docked_details_folder();
         {

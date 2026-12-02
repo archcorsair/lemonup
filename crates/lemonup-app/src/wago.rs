@@ -1,8 +1,10 @@
 use crate::update::PreparedUpdate;
 use crate::update_targets::ReplaceNotLinked;
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 use clap::ValueEnum;
 use lemonup_core::{
@@ -151,6 +153,56 @@ struct WagoAddonSummaryRaw {
     download_count: Option<u64>,
     releases: Option<WagoReleases>,
     recent_release: Option<WagoReleases>,
+    /// The addon's picture, when its author gave one: `None` when the answer left the field
+    /// out, `Some(None)` when it said there is none.
+    #[serde(default, deserialize_with = "present")]
+    thumbnail_image: Option<Option<String>>,
+}
+
+/// A field that was in the answer, even as `null`.
+fn present<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer).map(Some)
+}
+
+/// What Wago.io said about addons' pictures this run, by addon id and by the slug in its
+/// page link, lowercased: the picture's address, or `None` when it has none. Every answer
+/// about an addon (search, popular list, details at a check) adds to it, so a picture needs
+/// no request of its own once Wago.io has answered about the addon.
+static PICTURES: Mutex<Option<HashMap<String, Option<String>>>> = Mutex::new(None);
+
+/// The picture Wago.io gave addon `id_or_slug` this run: `Some(None)` when it said there is
+/// none, `None` when it hasn't answered about the addon yet.
+pub(crate) fn known_picture(id_or_slug: &str) -> Option<Option<String>> {
+    PICTURES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()?
+        .get(&id_or_slug.to_ascii_lowercase())
+        .cloned()
+}
+
+fn note_picture(raw: &WagoAddonSummaryRaw) {
+    // An answer without the field says nothing about the picture.
+    let Some(picture) = &raw.thumbnail_image else {
+        return;
+    };
+    let picture = picture
+        .as_deref()
+        .map(str::trim)
+        .filter(|url| url.starts_with("https://"))
+        .map(str::to_string);
+    let slug = raw
+        .website_url
+        .as_deref()
+        .and_then(|url| parse_wago_target(url).ok());
+    let mut pictures = PICTURES.lock().unwrap_or_else(PoisonError::into_inner);
+    let pictures = pictures.get_or_insert_with(HashMap::new);
+    for name in std::iter::once(raw.id.as_str()).chain(slug.as_deref()) {
+        pictures.insert(name.to_ascii_lowercase(), picture.clone());
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -197,6 +249,7 @@ impl WagoAddonSummary {
             WagoAddonDetailsResponse::Wrapped { data } => data,
             WagoAddonDetailsResponse::Direct(data) => data,
         };
+        note_picture(&raw);
 
         Self {
             id: raw.id,
@@ -1135,6 +1188,29 @@ async fn fetch_addon_details(
     Ok(WagoAddonSummary::from_response(parsed))
 }
 
+/// The picture of Wago.io addon `addon_id`, asked of its details when no other answer
+/// named it: `None` when it has none.
+pub(crate) async fn fetch_picture(
+    addon_id: &str,
+    api_key: &str,
+    flavor: GameFlavor,
+) -> Result<Option<String>, SourceError> {
+    let client = crate::http::client_builder()
+        .build()
+        .map_err(SourceError::from_reqwest)?;
+    let details = fetch_addon_details(&client, addon_id, api_key, flavor).await?;
+    answered_picture(addon_id, &details.id)
+}
+
+/// What Wago.io's answer about `addon_id` (whose id is `details_id`) said about its picture.
+/// An answer without the picture field is an error, not "no picture": it says nothing, and the
+/// picture kept from before stays.
+fn answered_picture(addon_id: &str, details_id: &str) -> Result<Option<String>, SourceError> {
+    known_picture(addon_id)
+        .or_else(|| known_picture(details_id))
+        .ok_or_else(|| SourceError::from("Wago.io's answer had no picture field".to_string()))
+}
+
 async fn fetch_addon_search_results(
     client: &Client,
     query: &str,
@@ -1792,6 +1868,7 @@ mod tests {
                 website_url: None,
                 download_count: Some(1_000_000),
                 releases: None,
+                thumbnail_image: None,
                 recent_release: Some(WagoReleases {
                     stable: Some(WagoRelease {
                         label: Some("v1.2.3".to_string()),
@@ -1835,6 +1912,32 @@ mod tests {
 
         assert!(discovered.source_root.ends_with("wrapper"));
         assert_eq!(discovered.folders, vec!["Details", "Details_DataStorage"]);
+    }
+
+    #[test]
+    fn answers_about_addons_note_their_pictures_by_id_and_slug() {
+        let popular = br#"{"data":[
+            {"id":"pictureid1","display_name":"Pictured","website_url":"https://addons.wago.io/addons/pictured-slug","thumbnail_image":"https://media.wago.io/pictured.png"},
+            {"id":"plainid2","display_name":"Plain","thumbnail_image":null},
+            {"id":"unsafeid3","display_name":"Unsafe","thumbnail_image":"http://media.wago.io/unsafe.png"},
+            {"id":"silentid5","display_name":"Silent"}
+        ]}"#;
+        super::parse_popular(popular).expect("popular list");
+        let picture = Some(Some("https://media.wago.io/pictured.png".to_string()));
+        assert_eq!(super::known_picture("pictureid1"), picture);
+        assert_eq!(super::known_picture("Pictured-Slug"), picture);
+        // Wago.io said there is none, or gave an address that isn't https: no picture.
+        assert_eq!(super::known_picture("plainid2"), Some(None));
+        assert_eq!(super::known_picture("unsafeid3"), Some(None));
+        // Not answered about yet, or the answer left the picture out.
+        assert_eq!(super::known_picture("neveraskedid4"), None);
+        assert_eq!(super::known_picture("silentid5"), None);
+        // A details answer without the field is no answer about the picture.
+        assert!(super::answered_picture("silentid5", "silentid5").is_err());
+        assert_eq!(
+            super::answered_picture("plainid2", "plainid2").ok(),
+            Some(None)
+        );
     }
 
     #[test]

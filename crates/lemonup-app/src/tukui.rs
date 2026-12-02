@@ -18,7 +18,7 @@ use crate::archive::safe_entry_relative_path;
 use crate::install_run::{Applied, InstalledPackage, PreparedInstall};
 use crate::source_error::{SourceError, SourceErrorKind};
 
-const API_URL: &str = "https://api.tukui.org/v1/addons";
+pub(crate) const API_URL: &str = "https://api.tukui.org/v1/addons";
 const CACHE_TTL: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Debug, Clone, PartialEq, Eq)]

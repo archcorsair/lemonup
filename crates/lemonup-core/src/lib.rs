@@ -12,6 +12,7 @@ pub mod known_addons;
 pub mod lemonup_release;
 pub mod marquee;
 pub mod paths;
+pub mod pictures;
 pub mod profiles;
 pub mod scan;
 pub mod search_rank;

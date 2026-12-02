@@ -15,6 +15,7 @@ const CONFIG_SECTIONS: [(ConfigGroup, &[ConfigField]); 2] = [
             ConfigField::SimpleSymbols,
             ConfigField::ReduceMotion,
             ConfigField::TerminalProgress,
+            ConfigField::AddonPictures,
             ConfigField::AutoCheckEnabled,
             ConfigField::AutoCheckInterval,
             ConfigField::CheckInterval,
@@ -375,6 +376,20 @@ impl App {
                 ConfigField::TerminalProgress => {
                     "shows progress in your terminal's own progress bar".to_string()
                 }
+                ConfigField::AddonPictures => match self.pictures.support() {
+                    pictures::Support::Kitty => {
+                        "icons from Wago.io, WoWInterface, TukUI and GitHub".to_string()
+                    }
+                    pictures::Support::NotAsked => {
+                        "icons show from the next start once turned on".to_string()
+                    }
+                    pictures::Support::Multiplexer => {
+                        "off, because icons don't show inside tmux or screen".to_string()
+                    }
+                    pictures::Support::NoGraphics | pictures::Support::Unknown => {
+                        "off, because this terminal can't show icons".to_string()
+                    }
+                },
                 ConfigField::ShowLibs => "each addon's folders open in the list".to_string(),
                 ConfigField::ChangeGameFolder => {
                     "opens setup to choose a different game folder".to_string()
@@ -547,6 +562,22 @@ impl App {
                         " It is off now: LemonUp knows Ghostty 1.2, iTerm2 3.6.6, Windows \
                          Terminal, ConEmu, Ptyxis 48 and WezTerm nightly builds to draw one, \
                          and not inside tmux or screen.",
+                    );
+                }
+                plain(&text)
+            }
+            ConfigField::AddonPictures => {
+                let mut text = String::from(
+                    "Shows each addon's icon from Wago.io, WoWInterface or TukUI (for \
+                     GitHub, its owner's) in Details, Install and the lists. An addon without \
+                     one shows its initials in a box.",
+                );
+                if self.pictures.support() == pictures::Support::NotAsked {
+                    text.push_str(" Turned on, icons show from the next start.");
+                } else if self.pictures.support() != pictures::Support::Kitty {
+                    text.push_str(
+                        " It is off now: icons need a terminal that draws kitty graphics, \
+                         such as Ghostty, and don't show inside tmux or screen.",
                     );
                 }
                 plain(&text)
