@@ -26410,6 +26410,36 @@ pick = "A Pick from TukUI."
                 rows.last().is_some_and(|row| row.contains("finish")),
                 "{joined}"
             );
+
+            // With the pictures row chosen, on or off, the message takes the preview's place.
+            app.pictures.assume_kitty();
+            press_key(&mut app, KeyCode::Up);
+            press_key(&mut app, KeyCode::Up);
+            press_key(&mut app, KeyCode::Up);
+            press_key(&mut app, KeyCode::Down);
+            assert_eq!(
+                app.onboarding.preference,
+                crate::onboarding::PreferenceField::AddonPictures
+            );
+            for _ in 0..2 {
+                let joined = render_rows(&mut app, 80, 24).join("\n");
+                assert!(joined.contains("the disk is full"), "{joined}");
+                assert!(!joined.contains("will look like this"), "{joined}");
+                press_key(&mut app, KeyCode::Right);
+            }
+            // Without a problem the preview is back, and every row of it fits.
+            app.onboarding.problem = None;
+            for _ in 0..2 {
+                let joined = render_rows(&mut app, 80, 24).join("\n");
+                assert!(joined.contains("Also set up WoW Forever"), "{joined}");
+                assert!(joined.contains("will look like this"), "{joined}");
+                assert!(joined.contains("WeakAuras"), "{joined}");
+                assert!(
+                    joined.contains("shows its initials.") || joined.contains("names only"),
+                    "{joined}"
+                );
+                press_key(&mut app, KeyCode::Right);
+            }
         }
 
         #[test]

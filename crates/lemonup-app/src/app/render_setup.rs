@@ -87,9 +87,11 @@ impl App {
     /// The page row of the preview's first addon, while the pictures row is chosen.
     fn preview_first_row(&self) -> Option<u16> {
         let offered = self.pictures_offered();
+        // A problem saving takes the preview's place, so it always fits.
         if self.onboarding.step != OnboardingStep::Preferences
             || self.onboarding.preference != PreferenceField::AddonPictures
             || !offered
+            || self.onboarding.problem.is_some()
         {
             return None;
         }
@@ -583,8 +585,12 @@ impl App {
             lines.push(Line::from(spans));
         }
         lines.push(Line::from(""));
+        let pictures_row =
+            self.onboarding.preference == PreferenceField::AddonPictures && self.pictures_offered();
         if self.preview_first_row().is_some() {
             lines.extend(self.pictures_preview_lines(width));
+        } else if pictures_row {
+            // A problem saving shows in the preview's place, just below the rows.
         } else {
             lines.extend(self.setup_prose(
                 "Game settings are your keybinds, macros and addon setups (the game's WTF folder).",
@@ -597,7 +603,7 @@ impl App {
                 width,
             ));
         }
-        if self.onboarding.other_game.is_some() && self.preview_first_row().is_none() {
+        if self.onboarding.other_game.is_some() && !pictures_row {
             lines.extend(self.setup_prose(
                 "Each game has its own addon list and backups. Switch games any time with p.",
                 roles.muted,
