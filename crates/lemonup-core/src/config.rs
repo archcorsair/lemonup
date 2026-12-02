@@ -49,6 +49,9 @@ pub struct AppConfig {
     pub check_other_games: OtherGamesCheck,
     /// The TUI looks on GitHub once a day for a newer LemonUp. Shared by all games.
     pub check_lemonup_updates: bool,
+    /// Install shows popular addons and Picks before anything is typed. Shared by all games.
+    /// Configs written before it existed load as `true`.
+    pub show_addon_suggestions: bool,
     /// Progress shows in the terminal's own progress bar, on terminals that draw one.
     /// Shared by all games. Configs written before it existed load as `true`.
     pub terminal_progress: bool,
@@ -124,6 +127,7 @@ impl fmt::Debug for AppConfig {
             .field("reduce_motion", &self.reduce_motion)
             .field("check_other_games", &self.check_other_games)
             .field("check_lemonup_updates", &self.check_lemonup_updates)
+            .field("show_addon_suggestions", &self.show_addon_suggestions)
             .field("terminal_progress", &self.terminal_progress)
             .field("find_sources", &self.find_sources)
             .finish()
@@ -152,6 +156,7 @@ impl AppConfig {
             reduce_motion: false,
             check_other_games: OtherGamesCheck::default(),
             check_lemonup_updates: true,
+            show_addon_suggestions: true,
             terminal_progress: true,
             find_sources: None,
         }

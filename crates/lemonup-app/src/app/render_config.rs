@@ -20,6 +20,7 @@ const CONFIG_SECTIONS: [(ConfigGroup, &[ConfigField]); 2] = [
             ConfigField::CheckInterval,
             ConfigField::CheckOtherGames,
             ConfigField::CheckLemonupUpdates,
+            ConfigField::ShowAddonSuggestions,
         ],
     ),
     (
@@ -341,6 +342,9 @@ impl App {
                 ConfigField::CheckLemonupUpdates => "looks on GitHub once a day for a newer \
                      LemonUp and shows it at the top of the addon list"
                     .to_string(),
+                ConfigField::ShowAddonSuggestions => {
+                    "shows popular addons and Top Picks in Install before you type".to_string()
+                }
                 ConfigField::BackupWtf => {
                     "copies your keybinds, macros and addon setups before updates".to_string()
                 }
@@ -483,6 +487,10 @@ impl App {
             ConfigField::CheckLemonupUpdates => plain(
                 "Looks on GitHub once a day for a newer LemonUp and shows it at the top of the \
                  addon list.",
+            ),
+            ConfigField::ShowAddonSuggestions => plain(
+                "Shows popular addons and LemonUp's Top Picks in Install before you type. Turn it off and \
+                 LemonUp doesn't fetch them.",
             ),
             ConfigField::BackupWtf => plain(
                 "Before updates, LemonUp saves a copy of your game settings: your keybinds, \

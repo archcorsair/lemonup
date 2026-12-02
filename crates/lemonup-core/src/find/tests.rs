@@ -314,6 +314,9 @@ fn wowi_file(id: &str, title: &str, version: &str, folders: &[(&str, &str)]) -> 
                 api_version: Some("16001".to_string()),
             })
             .collect(),
+        downloads: None,
+        downloads_monthly: None,
+        library: false,
     }
 }
 
@@ -648,6 +651,9 @@ fn wowinterface_files_are_filtered_by_interface_number() {
             version: None,
             api_version: Some(api.to_string()),
         }],
+        downloads: None,
+        downloads_monthly: None,
+        library: false,
     };
     let mut files = vec![
         file("forever", "16001"),

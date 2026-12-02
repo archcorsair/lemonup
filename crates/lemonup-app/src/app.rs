@@ -86,6 +86,7 @@ mod render_setup;
 mod render_shared;
 mod sheet;
 mod status;
+mod suggestions;
 pub(crate) mod text_input;
 mod toc_editor;
 
@@ -112,6 +113,7 @@ use self::render_shared::{
 };
 pub(crate) use self::sheet::{SheetMove, SheetScroll};
 pub(crate) use self::status::{StatusKind, StatusMessage, StatusOffer};
+pub(crate) use self::suggestions::WowiSuggestions;
 use self::toc_editor::run_toc_apply;
 pub(crate) use self::toc_editor::{TocApplyRequest, TocEditMessage, TocEditPane};
 
@@ -596,6 +598,8 @@ enum AppTaskEvent {
     BackupDeleteFinished(std::result::Result<BackupDeleteOutcome, String>),
     TransferImportFinished(std::result::Result<TransferImportOutcome, String>),
     WagoSearchFinished(std::result::Result<WagoSearchOutcome, SourceError>),
+    /// What the sources answered for Install's suggestions.
+    SuggestionsLoaded(Box<suggestions::SuggestionsAnswer>),
     WagoInstallFinished(std::result::Result<WagoInstallTaskOutcome, SourceError>),
     DirectInstallFinished {
         request: DirectInstallRequest,
@@ -878,6 +882,8 @@ enum ConfigField {
     CheckOtherGames,
     /// Whether LemonUp looks on GitHub once a day for a newer LemonUp.
     CheckLemonupUpdates,
+    /// Whether Install shows popular addons and Picks before anything is typed.
+    ShowAddonSuggestions,
     BackupWtf,
     BackupRetention,
     Theme,
@@ -911,7 +917,7 @@ const TIME_STEPS_SECS: [u64; 9] = [60, 300, 900, 1_800, 3_600, 10_800, 21_600, 4
 impl ConfigField {
     /// Every row in the order Settings shows them: first the ones all
     /// games share, then the ones of the game in use.
-    const ALL: [Self; 17] = [
+    const ALL: [Self; 18] = [
         Self::WagoApiKey,
         Self::GithubToken,
         Self::Theme,
@@ -923,6 +929,7 @@ impl ConfigField {
         Self::CheckInterval,
         Self::CheckOtherGames,
         Self::CheckLemonupUpdates,
+        Self::ShowAddonSuggestions,
         Self::BackupWtf,
         Self::BackupRetention,
         Self::ShowLibs,
@@ -940,6 +947,7 @@ impl ConfigField {
             Self::CheckInterval => "Don't re-check an addon for",
             Self::CheckOtherGames => "Check other games",
             Self::CheckLemonupUpdates => "Check for LemonUp updates",
+            Self::ShowAddonSuggestions => "Show addon suggestions",
             Self::BackupWtf => "Back up my game settings before updates",
             Self::BackupRetention => "Backups to keep",
             Self::Theme => "Theme",
@@ -958,6 +966,7 @@ impl ConfigField {
             Self::WagoApiKey | Self::GithubToken => ConfigRowKind::Text,
             Self::AutoCheckEnabled
             | Self::CheckLemonupUpdates
+            | Self::ShowAddonSuggestions
             | Self::BackupWtf
             | Self::Theme
             | Self::SimpleSymbols
@@ -1197,6 +1206,9 @@ impl ConfigPaneState {
             }
             ConfigField::CheckLemonupUpdates => {
                 draft.check_lemonup_updates = !draft.check_lemonup_updates;
+            }
+            ConfigField::ShowAddonSuggestions => {
+                draft.show_addon_suggestions = !draft.show_addon_suggestions;
             }
             ConfigField::BackupWtf => {
                 draft.backup_wtf = !draft.backup_wtf;
@@ -2628,6 +2640,10 @@ pub struct SearchPaneState {
     marks: InstallMarks,
     /// The marked addons installing. Boxed to keep the pane small.
     batch: Option<Box<InstallBatch>>,
+    /// What Install suggests before anything is typed, while the setting is on.
+    suggestions: Option<Box<suggestions::Suggestions>>,
+    /// The rows are the suggestions: the box is empty and nothing else shows.
+    showing_suggestions: bool,
 }
 
 /// Debug output never shows the Wago.io key in the key box.
@@ -2648,6 +2664,8 @@ impl std::fmt::Debug for SearchPaneState {
             .field("known_only", &self.known_only)
             .field("marks", &self.marks)
             .field("batch", &self.batch)
+            .field("suggestions", &self.suggestions)
+            .field("showing_suggestions", &self.showing_suggestions)
             .finish()
     }
 }
@@ -2726,13 +2744,24 @@ impl Default for SearchPaneState {
             known_only: false,
             marks: InstallMarks::default(),
             batch: None,
+            suggestions: None,
+            showing_suggestions: false,
         }
     }
 }
 
-/// The row id of a known addon. Names are unique on the list.
+/// The row id of a known addon: its name, which is unique on the list, or
+/// for an addon from Wago.io, WoWInterface or TukUI, its id there, so a
+/// suggested addon with a list entry's name is still its own row.
 fn known_row_id(addon: &KnownAddon) -> String {
-    format!("{KNOWN_ROW_ID_PREFIX}{}", addon.name)
+    match &addon.source {
+        KnownSource::Wago { id, .. } => format!("{KNOWN_ROW_ID_PREFIX}wago/{id}"),
+        KnownSource::WowInterface { id } => format!("{KNOWN_ROW_ID_PREFIX}wowinterface/{id}"),
+        KnownSource::Tukui { slug } => format!("{KNOWN_ROW_ID_PREFIX}tukui/{slug}"),
+        KnownSource::GitHub { .. } | KnownSource::CurseForgeOnly => {
+            format!("{KNOWN_ROW_ID_PREFIX}{}", addon.name)
+        }
+    }
 }
 
 /// A known addon as a results row: its name, the repository owner as the
@@ -2780,7 +2809,14 @@ impl SearchPaneState {
                     | SearchInstallState::Installing { .. }
                     | SearchInstallState::InstallingDirect { .. }
             );
-        let mut next = if busy { self.clone() } else { Self::default() };
+        let mut next = if busy {
+            self.clone()
+        } else {
+            Self {
+                suggestions: self.kept_suggestions(),
+                ..Self::default()
+            }
+        };
         next.presentation_mode = presentation_mode;
         next.focus = SearchFocus::Box;
         next.key_box = None;
@@ -2880,6 +2916,7 @@ impl SearchPaneState {
 
     fn start_search(&self) -> Self {
         let mut next = self.clone();
+        next.showing_suggestions = false;
         next.key_box = None;
         next.focus = SearchFocus::Box;
         next.in_progress = true;
@@ -2897,6 +2934,7 @@ impl SearchPaneState {
         known: Vec<KnownAddon>,
     ) -> Self {
         let mut next = self.clone();
+        next.showing_suggestions = false;
         next.in_progress = false;
         results.extend(known.iter().map(known_row));
         next.known_rows = known;
@@ -2987,6 +3025,7 @@ impl SearchPaneState {
 
     fn fail_search(&self, error: &SourceError) -> Self {
         let mut next = self.clone();
+        next.showing_suggestions = false;
         next.in_progress = false;
         next.results.clear();
         next.known_rows.clear();
@@ -3106,6 +3145,7 @@ impl SearchPaneState {
     /// The addon is in the list now: the box empties for the next one.
     fn finished(&self, state: SearchInstallState) -> Self {
         let mut next = self.clone();
+        next.remember_suggestions_row();
         next.query = TextInput::default();
         next.results.clear();
         next.known_rows.clear();
@@ -3132,6 +3172,7 @@ impl SearchPaneState {
     /// cleared so the overlay body shows the question and then the install progress.
     fn request_direct_install(&self, request: DirectInstallRequest) -> Self {
         let mut next = self.clone();
+        next.remember_suggestions_row();
         next.key_box = None;
         next.focus = SearchFocus::Box;
         next.results.clear();
@@ -3215,7 +3256,9 @@ impl SearchPaneState {
                     .known
                     .as_ref()
                     .and_then(known_direct_request)
-                    .is_some_and(|known| known.target == request.target)
+                    .is_some_and(|known| {
+                        known.provider == request.provider && known.target == request.target
+                    })
             })
             .map(|addon| addon.id().to_string())
             .collect();
@@ -3861,6 +3904,10 @@ impl App {
         }
 
         if self.newer_lemonup_shimmers() {
+            return true;
+        }
+
+        if self.suggestions_spinning() {
             return true;
         }
 
@@ -5695,10 +5742,15 @@ impl App {
                     ]
                 }
             }
-            AppMessage::OpenSearch(mode) => vec![
-                AppAction::SetSearchPaneState(self.search_pane.open_with_mode(mode)),
-                AppAction::SetDetailMode(DetailMode::Search),
-            ],
+            AppMessage::OpenSearch(mode) => {
+                let (pane, start) = self.with_suggestions(self.search_pane.open_with_mode(mode));
+                let mut actions = vec![
+                    AppAction::SetSearchPaneState(pane),
+                    AppAction::SetDetailMode(DetailMode::Search),
+                ];
+                actions.extend(start);
+                actions
+            }
             AppMessage::FindOnline => self.find_actions(FindMessage::OpenOne),
             AppMessage::SearchFocusBox => {
                 vec![AppAction::SetSearchPaneState(self.search_pane.focus_box())]
@@ -6704,6 +6756,11 @@ impl App {
                         )),
                     ]
                 }
+                AppTaskEvent::SuggestionsLoaded(answer) => {
+                    vec![AppAction::SetSearchPaneState(
+                        self.search_pane.suggestions_loaded(*answer),
+                    )]
+                }
                 AppTaskEvent::WagoSearchFinished(Err(error)) => {
                     let mut pane = self.search_pane.fail_search(&error);
                     if error.kind == SourceErrorKind::KeyRejected {
@@ -7129,6 +7186,9 @@ impl App {
                 self.install_pane = state;
             }
             AppAction::SetSearchPaneState(state) => {
+                // The suggestions take the rows whenever the box is empty and
+                // nothing else shows, and give them back once text is typed.
+                let state = state.settle_suggestions();
                 if self.search_pane.marquee_key() != state.marquee_key() {
                     self.shell_ui.search_selection_tick = self.shell_ui.motion.tick_count;
                 }
@@ -7711,6 +7771,9 @@ impl App {
 
                     let _ = sender.send(AppTaskEvent::TransferImportFinished(result));
                 });
+            }
+            AppAction::StartSuggestions { flavor, api_key } => {
+                self.start_suggestions(flavor, api_key);
             }
             AppAction::StartWagoSearch { query, api_key } => {
                 let sender = self.task_events_tx.clone();
@@ -10118,6 +10181,7 @@ fn config_value_text(draft: &AppConfig, field: ConfigField) -> String {
         ConfigField::AutoCheckInterval => human_duration(draft.auto_check_interval_secs),
         ConfigField::CheckOtherGames => draft.check_other_games.label().to_string(),
         ConfigField::CheckLemonupUpdates => on_off(draft.check_lemonup_updates).to_string(),
+        ConfigField::ShowAddonSuggestions => on_off(draft.show_addon_suggestions).to_string(),
         ConfigField::BackupWtf => on_off(draft.backup_wtf).to_string(),
         ConfigField::BackupRetention => draft.backup_retention.to_string(),
         ConfigField::Theme => theme_name(draft.theme).to_string(),
@@ -10406,6 +10470,7 @@ mod tests {
     mod install_marks;
     mod newer_lemonup;
     mod source_pauses;
+    mod suggestions;
     mod terminal_bar;
 
     /// A synthetic `_retail_` game folder with a `.curseclient`, and a
@@ -10496,6 +10561,9 @@ mod tests {
             config_pane: ConfigPaneState::new({
                 let mut config = config.clone();
                 config.wago_api_key = Some("test-wago-key".to_string());
+                // Suggestions ask the sources from a task; the tests that
+                // need them turn them on.
+                config.show_addon_suggestions = false;
                 config
             }),
             backup_pane: BackupPaneState::default(),
@@ -12761,6 +12829,8 @@ mod tests {
             known_only: false,
             marks: Default::default(),
             batch: None,
+            suggestions: None,
+            showing_suggestions: false,
         };
         let checking = app
             .search_pane
@@ -12833,6 +12903,8 @@ mod tests {
             known_only: false,
             marks: Default::default(),
             batch: None,
+            suggestions: None,
+            showing_suggestions: false,
         };
 
         let actions = app.update(AppMessage::SearchInstallSelected);
@@ -14401,8 +14473,8 @@ games = ["forever"]
     }
 
     #[test]
-    fn only_a_github_known_addon_installs_from_a_known_row() {
-        let app = app_for_tests(ShellMode::Dashboard);
+    fn known_rows_install_from_github_wowinterface_and_tukui() {
+        let mut app = app_for_tests(ShellMode::Dashboard);
         let list = lemonup_core::known_addons::parse_known_addons(
             r#"
 [[addon]]
@@ -14441,14 +14513,76 @@ pick = "A Pick from TukUI."
             .iter()
             .map(|addon| app.known_addon_installable(addon))
             .collect();
-        assert_eq!(installable, vec![true, false, false, false, false]);
-        // Search doesn't list the Wago.io, WoWInterface and TukUI Picks, so
-        // their preview says nothing rather than "Only on CurseForge".
-        let previews: Vec<usize> = list
+        // A Wago.io Pick installs as a Wago.io row, not a known one.
+        assert_eq!(installable, vec![true, false, false, true, true]);
+        let requests: Vec<
+            Option<(
+                crate::app::direct_install::DirectInstallProvider,
+                String,
+                String,
+            )>,
+        > = list
             .iter()
-            .map(|addon| app.known_preview_lines(addon).len())
+            .map(|addon| {
+                crate::app::direct_install::known_direct_request(addon)
+                    .map(|request| (request.provider, request.target.clone(), request.name()))
+            })
             .collect();
-        assert_eq!(previews, vec![1, 1, 0, 0, 0]);
+        assert_eq!(
+            requests[3..],
+            [
+                Some((
+                    crate::app::direct_install::DirectInstallProvider::Wowinterface,
+                    "25031".to_string(),
+                    "Known WoWInterface Pick".to_string()
+                )),
+                Some((
+                    crate::app::direct_install::DirectInstallProvider::Tukui,
+                    "elvui".to_string(),
+                    "Known TukUI Pick".to_string()
+                )),
+            ]
+        );
+        // A Pick's line, then where it comes from. A Wago.io Pick's preview
+        // is a Wago.io row's.
+        let previews: Vec<Vec<String>> = list
+            .iter()
+            .map(|addon| {
+                app.known_preview_lines(addon)
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect()
+            })
+            .collect();
+        assert_eq!(previews[0], ["github.com/RaidOwner/KnownRaidTools"]);
+        assert_eq!(previews[2], Vec::<String>::new());
+        assert_eq!(
+            previews[3],
+            [
+                "A Pick from WoWInterface.",
+                "wowinterface.com/downloads/info25031"
+            ]
+        );
+        assert_eq!(previews[4], ["A Pick from TukUI.", "tukui.org/elvui"]);
+
+        // Linked copies, matched by their WoWInterface page and TukUI
+        // package, are installed and don't install again.
+        let mut wowi =
+            AddonRecord::new("Whats Training", "WhatsTraining", SourceKind::WowInterface);
+        wowi.source_url = Some("https://www.wowinterface.com/downloads/info25031.html".to_string());
+        let mut elvui = AddonRecord::new("ElvUI", "ElvUI", SourceKind::Tukui);
+        elvui.source_url = Some("https://tukui.org/elvui".to_string());
+        // Another WoWInterface addon isn't this one.
+        let mut other = AddonRecord::new("Other", "Other", SourceKind::WowInterface);
+        other.source_url = Some("https://www.wowinterface.com/downloads/info250.html".to_string());
+        app.dashboard = DashboardState::from_addons(vec![wowi, elvui, other]);
+        let linked: Vec<bool> = list
+            .iter()
+            .map(|addon| app.linked_known_addon(addon))
+            .collect();
+        assert_eq!(linked, vec![false, false, false, true, true]);
+        assert!(!app.known_addon_installable(&list[3]));
+        assert!(!app.known_addon_installable(&list[4]));
     }
 
     #[test]
@@ -26313,6 +26447,7 @@ pick = "A Pick from TukUI."
             retail.runtime.display.progress_bar = true;
             change_setting(&mut retail, ConfigField::CheckOtherGames);
             change_setting(&mut retail, ConfigField::CheckLemonupUpdates);
+            change_setting(&mut retail, ConfigField::ShowAddonSuggestions);
             change_setting(&mut retail, ConfigField::TerminalProgress);
             change_setting(&mut retail, ConfigField::Theme);
             change_setting(&mut retail, ConfigField::ShowLibs);
@@ -26320,6 +26455,7 @@ pick = "A Pick from TukUI."
             assert!(after.wago_api_key.as_deref() == Some(KEY));
             assert_ne!(after.check_other_games, before.check_other_games);
             assert!(before.check_lemonup_updates && !after.check_lemonup_updates);
+            assert!(before.show_addon_suggestions && !after.show_addon_suggestions);
             assert!(before.terminal_progress && !after.terminal_progress);
             assert_ne!(after.theme, before.theme);
             assert!(retail.config_pane.persisted.show_libs);
@@ -26330,6 +26466,7 @@ pick = "A Pick from TukUI."
             assert_eq!(last.theme, after.theme);
             assert_eq!(last.check_other_games, after.check_other_games);
             assert!(!last.check_lemonup_updates);
+            assert!(!last.show_addon_suggestions);
             assert!(!last.terminal_progress);
             assert!(last.wago_api_key.as_deref() == Some(KEY));
 
@@ -26361,6 +26498,7 @@ pick = "A Pick from TukUI."
                 "Reduce motion",
                 "Check other games",
                 "Check for LemonUp updates",
+                "Show addon suggestions",
             ] {
                 let at = shown.find(shared).unwrap_or_else(|| panic!("{shared}"));
                 assert!(all < at && at < this, "{shared}:\n{shown}");
