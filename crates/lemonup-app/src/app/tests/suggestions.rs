@@ -997,3 +997,31 @@ fn back_from_a_search_the_cursor_finds_its_addon_where_it_moved() {
         Some("details")
     );
 }
+
+#[test]
+fn asked_again_the_cursor_stays_on_the_row_it_is_on_now() {
+    let mut app = suggestions_app();
+    // No Picks, so the rows go away while the sources are asked again.
+    app.known_addons = Vec::new();
+    open_install(&mut app);
+    loaded(&mut app, usual_answer());
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Char('p'));
+    press(&mut app, KeyCode::Backspace);
+    press(&mut app, KeyCode::Up);
+    let now = app
+        .search_pane
+        .selected_result()
+        .map(|result| result.id.clone());
+    // A key saved in Settings asks again.
+    app.wago_api_key = Some("other-key".to_string());
+    assert_eq!(open_install(&mut app).len(), 1);
+    loaded(&mut app, usual_answer());
+    assert_eq!(
+        app.search_pane
+            .selected_result()
+            .map(|result| result.id.clone()),
+        now
+    );
+}

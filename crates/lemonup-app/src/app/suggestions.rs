@@ -32,9 +32,8 @@ pub(crate) struct Suggestions {
     pub(super) load: SuggestionsLoad,
     /// The row the cursor was on, kept while a search shows instead.
     pub(super) selected: Option<usize>,
-    /// The sources were asked with a Wago.io key.
-    pub(super) asked_with_key: bool,
-    /// A fingerprint of that key (never the key), to tell when it changed.
+    /// A fingerprint of the Wago.io key they were asked with (never the key),
+    /// to tell when it changed.
     asked_key: Option<u64>,
     /// The id of the row the cursor was on, kept with `selected`.
     selected_id: Option<String>,
@@ -180,7 +179,6 @@ impl Suggestions {
             picks: picks(list, flavor).into_iter().cloned().collect(),
             load: SuggestionsLoad::Loading,
             selected: None,
-            asked_with_key: false,
             asked_key: None,
             selected_id: None,
             request: NEXT_SUGGESTIONS_REQUEST.fetch_add(1, Ordering::Relaxed),
@@ -534,14 +532,19 @@ impl App {
             return (pane, None);
         }
         let mut suggestions = Suggestions::new(flavor, &self.known_addons);
-        suggestions.asked_with_key = api_key.is_some();
         suggestions.asked_key = api_key.as_deref().map(key_fingerprint);
-        // The cursor stays where it was when the same game's lists are asked again.
+        // The cursor stays on the row it is on now, or the one kept while a
+        // search shows.
         if let Some(current) = pane.suggestions.as_deref()
             && current.flavor == flavor
         {
-            suggestions.selected = current.selected;
-            suggestions.selected_id = current.selected_id.clone();
+            if pane.showing_suggestions {
+                suggestions.selected = pane.selected_result;
+                suggestions.selected_id = pane.selected_result().map(|result| result.id.clone());
+            } else {
+                suggestions.selected = current.selected;
+                suggestions.selected_id = current.selected_id.clone();
+            }
         }
         let action = AppAction::StartSuggestions { flavor, api_key };
         (pane.with_suggestions(Some(suggestions)), Some(action))
@@ -868,6 +871,23 @@ mod tests {
         assert_eq!(window(&lines, Some(9), 4), (6, 10));
         // No room: nothing.
         assert_eq!(window(&lines, Some(3), 0), (0, 0));
+    }
+
+    #[test]
+    fn a_window_of_one_or_two_lines_on_the_last_row_holds() {
+        let lines = vec![
+            ListLine::Heading("Picks"),
+            ListLine::Row(0),
+            ListLine::Row(1),
+            ListLine::Heading("Wago"),
+            ListLine::Note("why".into()),
+        ];
+        // Too small to keep clear of the "more" lines, but no panic.
+        for rows in 1..=2 {
+            let (start, end) = window(&lines, Some(2), rows);
+            assert_eq!(end - start, rows);
+            assert!(end <= lines.len());
+        }
     }
 
     #[test]
