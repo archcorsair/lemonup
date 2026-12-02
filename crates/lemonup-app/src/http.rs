@@ -63,8 +63,9 @@ fn client_builder_with(connect: Duration, read: Duration) -> ClientBuilder {
 }
 
 /// Follows redirects as reqwest does on its own, as many as it does, except one that would
-/// leave https. That one is handed back as it is, and it ends as an error: a download goes
-/// through `follow_download_redirects`, any other answer through `ensure_success`.
+/// leave https. That one is handed back as it is and never fetched: a download goes through
+/// `follow_download_redirects`, which reports it, and any other request fails to read the
+/// redirect page as its answer.
 fn redirect_policy() -> reqwest::redirect::Policy {
     reqwest::redirect::Policy::custom(|attempt| {
         let allowed = attempt
