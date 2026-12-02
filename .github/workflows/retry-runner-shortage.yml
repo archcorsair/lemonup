@@ -1,0 +1,58 @@
+name: Retry runner shortage
+
+# GitHub sometimes has no hosted runner free (mostly macOS arm64). It then
+# drops the job after 15 minutes with "The job was not acquired by Runner of
+# type hosted even after multiple attempts", and the run fails although no
+# code ran. This re-runs such a run once, and only when every failed job is
+# one that never got a runner. Build and test failures are never retried.
+#
+# workflow_run always uses this file and the script from the default
+# branch, and the job never checks out or runs code from the run it looks
+# at. The logic is in .github/scripts/retry-runner-shortage.sh.
+
+on:
+  workflow_run:
+    workflows: ["Nix", "Release"]
+    types: [completed]
+
+permissions: {}
+
+concurrency:
+  group: retry-runner-shortage-${{ github.event.workflow_run.id }}
+  cancel-in-progress: false
+
+jobs:
+  retry:
+    name: Retry jobs that never got a runner
+    # Only the real Nix and Release workflows, not a same-named one a pull
+    # request adds, and only their first attempt. The script checks the path
+    # again with its case, which this comparison ignores.
+    if: >-
+      github.event.workflow_run.conclusion == 'failure' &&
+      github.event.workflow_run.run_attempt == 1 &&
+      contains(fromJSON('[".github/workflows/nix.yml", ".github/workflows/release.yml"]'), github.event.workflow_run.path)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      checks: read
+      contents: read
+    steps:
+      # Checks out the default branch (what workflow_run runs from), never
+      # the code of the run it looks at.
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Re-run jobs GitHub never started
+        run: .github/scripts/retry-runner-shortage.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          WORKFLOW_ID: ${{ github.event.workflow_run.workflow_id }}
+          WORKFLOW_PATH: ${{ github.event.workflow_run.path }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+          CREATED_AT: ${{ github.event.workflow_run.created_at }}
