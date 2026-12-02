@@ -581,6 +581,13 @@ fn a_run_asks_before_it_reinstalls_an_addon_you_have_and_labels_its_row() {
         ),
         "{started:?}"
     );
+    assert!(
+        app.status_line
+            .text
+            .contains("Reinstalling Bagnon from Wago.io"),
+        "{:?}",
+        app.status_line
+    );
     wago_installed(&mut app, "bagnon", "Bagnon");
     assert_eq!(started_wago_target(pump(&mut app)), "adi");
     wago_installed(&mut app, "adi", "AdiBags");
