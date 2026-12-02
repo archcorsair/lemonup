@@ -667,16 +667,57 @@ fn the_selected_addons_stay_in_sight_while_you_search_again() {
     assert_eq!(at("AdiBags"), at("Bagnon") + 1);
     assert!(!rows.iter().any(|row| row.contains("Selected (2): ")));
 
-    // While they install, the run's own line takes over.
+    // While they install, the run's own line takes over on a narrow sheet;
+    // the column stays on a wide one, each addon marked with how it goes.
     app.search_pane.focus = SearchFocus::Results;
     press(&mut app, KeyCode::Enter);
     assert!(app.search_pane.batch.is_some());
     assert!(!screen(&mut app).contains("Selected ("));
+    let rows = render_rows(&mut app, 140, 30);
     assert!(
-        !render_rows(&mut app, 140, 30)
-            .join("\n")
-            .contains("Selected (")
+        rows.iter().any(|row| row.contains("│ Selected (2)")),
+        "{rows:#?}"
     );
+    assert!(
+        rows.iter().any(|row| row.contains("│ ○ Bagnon")),
+        "{rows:#?}"
+    );
+    assert!(
+        rows.iter().any(|row| row.contains("○ AdiBags")),
+        "{rows:#?}"
+    );
+}
+
+#[test]
+fn the_selected_column_holds_its_place_from_the_start() {
+    let mut app = install_app();
+    search(
+        &mut app,
+        "bags",
+        vec![result("bagnon", "Bagnon"), result("adi", "AdiBags")],
+    );
+    // Before anything is selected the column is there, saying how to select.
+    let before = render_rows(&mut app, 140, 30);
+    let text = before.join("\n");
+    assert!(text.contains("│ Selected (0)"), "{text}");
+    assert!(text.contains("Space selects an addon."), "{text}");
+    // Selecting one fills it in, and the results stay where they were
+    // (AdiBags, not selected, as the mark of a selected row is its own).
+    let result_column = |rows: &[String]| {
+        rows.iter()
+            .find_map(|row| row.find("AdiBags").map(|byte| row[..byte].chars().count()))
+            .unwrap_or_else(|| panic!("{rows:#?}"))
+    };
+    let column = result_column(&before);
+    mark(&mut app, "Bagnon");
+    let after = render_rows(&mut app, 140, 30);
+    let text = after.join("\n");
+    assert!(text.contains("│ Selected (1)"), "{text}");
+    assert!(!text.contains("Space selects an addon."), "{text}");
+    assert_eq!(result_column(&after), column);
+    // The narrow sheet keeps its line, shown only once something is selected.
+    app.search_pane.marks = Default::default();
+    assert!(!screen(&mut app).contains("Selected ("));
 }
 
 #[test]
@@ -2215,8 +2256,20 @@ fn a_run_that_cant_ask_about_curseforge_says_what_to_do_on_the_rows() {
     assert_eq!(app.active_question(), None);
     assert!(app.search_pane.batch.is_none());
     let text = render_rows(&mut app, 140, 40).join("\n");
+    // The advice may wrap under itself, beside the Selected column.
+    let row = text
+        .lines()
+        .position(|line| line.contains(" Bagnon  "))
+        .unwrap_or_else(|| panic!("no row for Bagnon:\n{text}"));
+    let advice = text
+        .lines()
+        .skip(row)
+        .take(2)
+        .flat_map(|line| line.split('│').nth(1).unwrap_or(line).split_whitespace())
+        .collect::<Vec<_>>()
+        .join(" ");
     assert!(
-        run_row(&text, "Bagnon").contains("Mark it Ignored there. Quit CurseForge to have"),
+        advice.contains("Mark it Ignored there. Quit CurseForge to have"),
         "{text}"
     );
 }

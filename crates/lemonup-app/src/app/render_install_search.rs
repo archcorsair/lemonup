@@ -463,64 +463,119 @@ impl App {
     }
 
     /// The addons selected to install, in a column on the right of the
-    /// sheet, one per row, so they stay in sight through new searches.
-    /// None when the sheet is too narrow for it (the line takes over), while
-    /// nothing is selected, and while a run installs them or shows how it went.
+    /// sheet, one per row, so they stay in sight through new searches. The
+    /// column is there from the moment Install opens, so selecting the first
+    /// addon or starting a run never moves the rest of the sheet: with
+    /// nothing selected it says how to select, and while a run installs them
+    /// each one shows how it is going. None when the sheet is too narrow for
+    /// it (the line takes over).
     fn search_selected_rail(&self, width: u16, height: u16) -> Option<Vec<Line<'static>>> {
-        if width < SELECTED_RAIL_MIN_SHEET_WIDTH || !self.selected_addons_show() {
+        if width < SELECTED_RAIL_MIN_SHEET_WIDTH {
             return None;
         }
-        let lemon = Style::default().fg(self.ui_theme.roles.lemon);
+        let pane = &self.search_pane;
+        let roles = self.ui_theme.roles;
+        let lemon = Style::default().fg(roles.lemon);
         // The rail's gap, border and space before the text.
         let room = usize::from(SELECTED_RAIL_WIDTH.saturating_sub(3));
-        let items = self.search_pane.marks.items();
+        let ellipsis = self.ui_theme.symbols.ellipsis;
+        let count = match &pane.batch {
+            Some(batch) => batch.total(),
+            None => pane.marks.items().len(),
+        };
         let mut lines = vec![
             Line::from(Span::styled(
-                format!("Selected ({})", items.len()),
+                format!("Selected ({count})"),
                 lemon.add_modifier(Modifier::BOLD),
             )),
             Line::from(""),
         ];
+        // Each entry: its mark, its name, and a muted note after the name.
+        let mut entries: Vec<(Span<'static>, String, Style, Option<String>)> = Vec::new();
+        if let Some(batch) = &pane.batch {
+            // How each one of the run is going, with the marks of its rows.
+            let symbols = self.ui_theme.symbols;
+            let text = Style::default().fg(roles.text);
+            for row in batch.rows() {
+                let (mark, style) = match &row.state {
+                    RunState::Waiting => ("○", roles.muted),
+                    RunState::Installing => (self.spinner_frame(), lemon),
+                    RunState::Held(_) => ("?", lemon),
+                    RunState::Installed(_) => (symbols.done, Style::default().fg(roles.green)),
+                    RunState::Kept | RunState::NotTried => ("·", roles.muted),
+                    RunState::Failed(_) => (symbols.failed, Style::default().fg(roles.red)),
+                };
+                entries.push((
+                    Span::styled(format!("{mark} "), style),
+                    row.name.clone(),
+                    text,
+                    None,
+                ));
+            }
+        } else {
+            let items = pane.marks.items();
+            if items.is_empty() {
+                // Only where there are rows to select.
+                if pane.showing_suggestions || !pane.results.is_empty() {
+                    lines.extend(wrap_lines(
+                        &[Line::from(Span::styled(
+                            "Space selects an addon. Select several to install them together.",
+                            roles.muted,
+                        ))],
+                        u16::try_from(room).unwrap_or(u16::MAX),
+                    ));
+                }
+                return Some(lines);
+            }
+            // The entry for the row the cursor is on lights up, so space's
+            // effect on the rail is plain.
+            let cursor_id = pane
+                .results_focused()
+                .then(|| pane.selected_result())
+                .flatten()
+                .map(|result| result.id.as_str());
+            for addon in items {
+                let style = if cursor_id == Some(addon.id()) {
+                    lemon.add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default()
+                };
+                // Addons you already have say they reinstall, after the name.
+                let label = self
+                    .marked_reinstall(addon)
+                    .then(|| format!(" {REINSTALL_LABEL}"));
+                entries.push((
+                    Span::styled("● ", lemon),
+                    addon.name().to_string(),
+                    style,
+                    label,
+                ));
+            }
+        }
         // Past the sheet's height, the last row counts the rest.
         let rows = usize::from(height).saturating_sub(lines.len()).max(1);
-        let shown = if items.len() > rows {
+        let shown = if entries.len() > rows {
             rows - 1
         } else {
-            items.len()
+            entries.len()
         };
-        // The entry for the row the cursor is on lights up, so space's
-        // effect on the rail is plain.
-        let cursor_id = self
-            .search_pane
-            .results_focused()
-            .then(|| self.search_pane.selected_result())
-            .flatten()
-            .map(|result| result.id.as_str());
-        for addon in &items[..shown] {
-            // Addons you already have say they reinstall, after the name.
-            let label = self
-                .marked_reinstall(addon)
-                .then(|| format!(" {REINSTALL_LABEL}"));
+        let hidden = entries.len() - shown;
+        for (mark, name, style, label) in entries.into_iter().take(shown) {
             let name = cut_with_ellipsis(
-                addon.name(),
-                room.saturating_sub(2 + label.as_deref().map_or(0, cells)),
-                self.ui_theme.symbols.ellipsis,
+                &name,
+                room.saturating_sub(cells(&mark.content) + label.as_deref().map_or(0, cells)),
+                ellipsis,
             );
-            let name = if cursor_id == Some(addon.id()) {
-                Span::styled(name, lemon.add_modifier(Modifier::BOLD))
-            } else {
-                Span::raw(name)
-            };
-            let mut spans = vec![Span::styled("● ", lemon), name];
+            let mut spans = vec![mark, Span::styled(name, style)];
             if let Some(label) = label {
-                spans.push(Span::styled(label, self.ui_theme.roles.muted));
+                spans.push(Span::styled(label, roles.muted));
             }
             lines.push(Line::from(spans));
         }
-        if shown < items.len() {
+        if hidden > 0 {
             lines.push(Line::from(Span::styled(
-                format!("  +{} more", items.len() - shown),
-                self.ui_theme.roles.muted,
+                format!("  +{hidden} more"),
+                roles.muted,
             )));
         }
         Some(lines)
