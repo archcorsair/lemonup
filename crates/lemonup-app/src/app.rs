@@ -26011,6 +26011,39 @@ pick = "A Pick from TukUI."
         }
 
         #[test]
+        fn a_game_never_started_on_a_version_without_rules_gets_no_addons_folder() {
+            let games = games(false);
+            let app = open_app(&games, DEFAULT_PROFILE);
+            // The Classic folder on an expansion this LemonUp doesn't know, never started.
+            let wow = games._temp.path().join("World of Warcraft");
+            let client = wow.join("_classic_");
+            std::fs::create_dir_all(&client).expect("client");
+            std::fs::write(client.join("WowClassic.exe"), "").expect("exe");
+            std::fs::write(
+                client.join(".flavor.info"),
+                "Product Flavor!STRING:0\nwow_classic\n",
+            )
+            .expect("flavor");
+            std::fs::write(
+                wow.join(".build.info"),
+                "Branch!STRING:0|Active!DEC:1|Version!STRING:0|Product!STRING:0\n\
+                 us|1|6.0.1.80000|wow_classic\n",
+            )
+            .expect("build info");
+
+            let error = app
+                .create_new_addons_dir(&client.join("Interface").join("AddOns"))
+                .expect_err("no rules for 6.0.1");
+            // The reason's own period is not doubled.
+            assert_eq!(
+                error,
+                "this isn't a game's AddOns folder (LemonUp doesn't support game version 6.0.1 \
+                 yet. Update LemonUp, then try again)."
+            );
+            assert!(!client.join("Interface").exists());
+        }
+
+        #[test]
         fn add_another_game_creates_the_addons_folder_of_a_game_never_started() {
             let games = games(false);
             // WoW Forever was installed but never started: no Interface folder yet.

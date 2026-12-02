@@ -593,7 +593,11 @@ impl App {
             let reason = lemonup_core::validate_addons_location(addon_dir)
                 .err()
                 .unwrap_or_else(|| "it changed on disk".to_string());
-            return Err(format!("this isn't a game's AddOns folder ({reason})."));
+            // The reason can be whole sentences, which bring their own period.
+            return Err(format!(
+                "this isn't a game's AddOns folder ({}).",
+                reason.trim_end_matches('.')
+            ));
         }
         Ok(())
     }
