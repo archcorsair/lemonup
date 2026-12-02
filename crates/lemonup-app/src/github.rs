@@ -5,7 +5,7 @@ use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 
-use crate::install_run::{Applied, InstalledPackage, PreparedInstall, ReplaceQuestion};
+use crate::install_run::{Applied, InstalledPackage, PreparedInstall};
 use crate::source_error::{SourceError, SourceErrorKind};
 use lemonup_core::github_release::{
     ReleaseAsset, ReleaseJson, choose_release_asset, release_json_asset,
@@ -289,30 +289,22 @@ fn github_package_apply(
 ) -> impl Fn(&mut StateDatabase, &Path, &[u8], Option<&[String]>) -> Result<Applied, SourceError>
 + Send
 + 'static {
-    move |database, addon_dir, bytes, agreed| match install_downloaded_github_addon(
-        database,
-        addon_dir,
-        &resolved,
-        bytes,
-        false,
-        agreed.unwrap_or_default(),
-    ) {
-        Ok(summary) => Ok(Applied::Installed(InstalledPackage {
+    move |database, addon_dir, bytes, agreed| {
+        let installed = install_downloaded_github_addon(
+            database,
+            addon_dir,
+            &resolved,
+            bytes,
+            false,
+            agreed.unwrap_or_default(),
+        )
+        .map(|summary| InstalledPackage {
             name: summary.repo_name,
             parent_folder: summary.parent_folder,
             folders: summary.installed_folders,
-        })),
-        // Folders in the way that the yes, if there was one, did not name.
-        Err(error) if error.kind == SourceErrorKind::FoldersInTheWay => {
-            let clash = error.clash.map(|clash| *clash).unwrap_or_default();
-            Ok(Applied::Asks(ReplaceQuestion {
-                name: clash
-                    .existing_name
-                    .unwrap_or_else(|| resolved.metadata.repo.clone()),
-                folders: clash.replaceable,
-            }))
-        }
-        Err(error) => Err(error),
+            warning: None,
+        });
+        Applied::from_install(installed, &resolved.metadata.repo)
     }
 }
 

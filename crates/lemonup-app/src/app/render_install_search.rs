@@ -1051,12 +1051,9 @@ impl App {
         let Some(batch) = &self.search_pane.batch else {
             return Vec::new();
         };
+        // A stopping run no longer counts: nothing more installs.
         let header = if batch.stopping() && !batch.is_over() {
-            format!(
-                "Installing {} of {}. Stopping.",
-                batch.shown_position(),
-                batch.total()
-            )
+            "Stopping.".to_string()
         } else {
             format!("Installing {} of {}", batch.shown_position(), batch.total())
         };

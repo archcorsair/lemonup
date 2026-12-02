@@ -584,6 +584,7 @@ fn wago_package_apply(
                 name: summary.addon_name,
                 parent_folder: summary.parent_folder,
                 folders: summary.installed_folders,
+                warning: None,
             })),
             // The folders in the way are not the ones the yes named: asked again.
             Err(error) if error.kind == SourceErrorKind::FoldersInTheWay => {
@@ -2589,5 +2590,28 @@ mod tests {
         assert!(matches!(applied, crate::install_run::Applied::Installed(_)));
         assert!(!addon_dir.join("Details").join("mine.lua").exists());
         assert_eq!(database.list_addons().expect("list addons").len(), 1);
+    }
+
+    #[test]
+    fn a_package_of_a_run_never_takes_a_linked_addons_folder() {
+        let temp = tempdir().expect("tempdir");
+        // The linked addon's folder differs from the package's only in case.
+        let (addon_dir, mut database) = game_with(&temp, &["details"]);
+        let linked =
+            lemonup_core::AddonRecord::new("Some Other Meter", "details", SourceKind::GitHub);
+        database.upsert_addon(&linked).expect("linked addon");
+        let apply = super::wago_package_apply(sample_addon(), WagoStability::Stable);
+
+        // It fails without a question, and a yes that named the folder changes nothing.
+        for agreed in [None, Some(vec!["Details".to_string()])] {
+            let error = apply(&mut database, &addon_dir, &details_zip(), agreed.as_deref())
+                .expect_err("a linked addon's folder");
+            assert_eq!(error.kind, SourceErrorKind::FoldersOfLinkedAddon);
+        }
+        assert!(addon_dir.join("details").join("old.lua").exists());
+        assert!(!addon_dir.join("Details_DataStorage").exists());
+        let rows = database.list_addons().expect("list addons");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].source, SourceKind::GitHub);
     }
 }

@@ -953,6 +953,7 @@ fn package(name: &str) -> InstalledPackage {
         name: name.to_string(),
         parent_folder: name.to_string(),
         folders: vec![name.to_string()],
+        warning: None,
     }
 }
 
@@ -1341,7 +1342,10 @@ fn esc_during_the_run_stops_it_and_leaves_the_rest_untried() {
     press(&mut app, KeyCode::Esc);
     // The sheet stays open and says so.
     assert_eq!(app.dashboard.detail_mode, DetailMode::Search);
-    assert!(screen(&mut app).contains("Installing 1 of 2. Stopping."));
+    // A stopping run no longer counts: nothing more installs.
+    let text = screen(&mut app);
+    assert!(text.contains("Stopping."), "{text}");
+    assert!(!text.contains("Installing 1 of 2"), "{text}");
     let keys = key_line(&mut app);
     assert!(keys.contains("Stopping."), "{keys}");
     assert!(!keys.contains("esc"), "{keys}");
@@ -1349,8 +1353,14 @@ fn esc_during_the_run_stops_it_and_leaves_the_rest_untried() {
     assert!(app.update(AppMessage::SearchStopBatch).is_empty());
 
     // Bagnon's folders were changing, so it finished. AdiBags's download
-    // was dropped.
+    // was dropped. The status still says the run is stopping.
     installed(&mut app, "bagnon", "Bagnon");
+    assert_eq!(app.status_line.kind, StatusKind::Note);
+    assert!(
+        app.status_line.text.contains("Stopping") && !app.status_line.text.contains("Installing"),
+        "{:?}",
+        app.status_line
+    );
     not_tried(&mut app, "adi");
     downloads_done(&mut app);
     let text = screen(&mut app);
@@ -1665,6 +1675,7 @@ fn a_yes_that_takes_a_folder_another_question_offered_fails_that_addon_without_a
                 name: "Bagnon".to_string(),
                 parent_folder: "Bagnon".to_string(),
                 folders: vec!["Bagnon".to_string(), "Shared".to_string()],
+                warning: None,
             }),
             list: Some(Ok(scan())),
         },
@@ -1781,6 +1792,110 @@ fn a_list_that_was_not_read_after_a_yes_stops_the_questions() {
     assert!(text.contains("! Installed 1 of 2."), "{text}");
     assert!(run_row(&text, "AdiBags").contains("Not tried"), "{text}");
     assert!(text.contains("Reload the game interface"), "{text}");
+    assert_eq!(marked_names(&app), ["AdiBags"]);
+}
+
+#[test]
+fn a_list_that_was_not_read_after_a_yes_says_so_on_the_addon_that_yes_installed() {
+    let mut app = install_app();
+    let names = vec![
+        "Bagnon".to_string(),
+        "AdiBags".to_string(),
+        "Plater".to_string(),
+    ];
+    start_run_of(&mut app, &names);
+    for (id, name, folders) in [
+        ("bagnon", "Bagnon", vec!["Bagnon"]),
+        ("adibags", "AdiBags", vec!["Shared"]),
+    ] {
+        finished(
+            &mut app,
+            id,
+            InstallResult::Held(replace_question(name, &folders)),
+        );
+    }
+    installed(&mut app, "plater", "Plater");
+    ended(&mut app, None);
+    answer(&mut app, 'y');
+    // Bagnon installs and takes the folder AdiBags asked about, so AdiBags
+    // fails last. The list is about Bagnon's install all the same.
+    event(
+        &mut app,
+        AppTaskEvent::HeldInstallFinished {
+            id: "bagnon".to_string(),
+            result: HeldInstallResult::Installed(InstalledPackage {
+                name: "Bagnon".to_string(),
+                parent_folder: "Bagnon".to_string(),
+                folders: vec!["Bagnon".to_string(), "Shared".to_string()],
+                warning: None,
+            }),
+            list: Some(Err("database is locked".to_string())),
+        },
+    );
+    assert!(app.search_pane.batch.is_none());
+    let text = render_rows(&mut app, 200, 40).join("\n");
+    assert!(
+        run_row(&text, "Bagnon").contains("couldn't read your addon list again"),
+        "{text}"
+    );
+    assert!(
+        !run_row(&text, "Plater").contains("couldn't read"),
+        "{text}"
+    );
+}
+
+#[test]
+fn what_a_source_says_about_an_install_stays_on_its_row_through_the_curseforge_answer() {
+    let mut app = install_app();
+    let _game = use_markable_curseforge(&mut app, &[("Bagnon", &["Bagnon"])]);
+    let names = vec!["Bagnon".to_string()];
+    start_run_of(&mut app, &names);
+    finished(
+        &mut app,
+        "bagnon",
+        InstallResult::Installed(InstalledPackage {
+            warning: Some("Check that it loads.".to_string()),
+            ..package("Bagnon")
+        }),
+    );
+    downloads_done(&mut app);
+    assert!(app.curseforge_mark.is_some());
+    // Yes marks it in CurseForge: that part of the row goes, the rest stays.
+    answer(&mut app, 'y');
+    pump(&mut app);
+    assert!(app.search_pane.batch.is_none());
+    let text = render_rows(&mut app, 140, 40).join("\n");
+    assert!(
+        run_row(&text, "Bagnon").contains("Check that it loads."),
+        "{text}"
+    );
+    assert!(!run_row(&text, "Bagnon").contains("CurseForge"), "{text}");
+}
+
+#[test]
+fn esc_while_a_yes_installs_lets_it_finish_and_asks_nothing_more() {
+    let mut app = install_app();
+    let names = vec!["Bagnon".to_string(), "AdiBags".to_string()];
+    start_run_of(&mut app, &names);
+    held(&mut app, "bagnon", "Bagnon");
+    held(&mut app, "adibags", "AdiBags");
+    ended(&mut app, None);
+    answer(&mut app, 'y');
+    // Bagnon's folders are changing: esc stops what comes after it.
+    press(&mut app, KeyCode::Esc);
+    assert!(
+        app.status_line.text.contains("Stopping"),
+        "{:?}",
+        app.status_line
+    );
+    assert!(screen(&mut app).contains("Stopping."));
+    held_installed(&mut app, "bagnon", "Bagnon");
+    assert_eq!(app.active_question(), None);
+    assert!(app.search_pane.batch.is_none());
+    let text = screen(&mut app);
+    assert!(text.contains("! Installed 1 of 2."), "{text}");
+    assert!(run_row(&text, "Bagnon").contains('✓'), "{text}");
+    assert!(run_row(&text, "AdiBags").contains("Not tried"), "{text}");
     assert_eq!(marked_names(&app), ["AdiBags"]);
 }
 
@@ -2179,7 +2294,7 @@ fn a_stopping_run_with_a_long_name_still_fits_at_80x24() {
     }
     press(&mut app, KeyCode::Esc);
     let text = screen(&mut app);
-    assert!(text.contains("Installing 1 of 13. Stopping."), "{text}");
+    assert!(text.contains("Stopping."), "{text}");
     assert!(!text.contains(" more"), "{text}");
     assert!(run_row(&text, "Addon 06").contains("Wago.io"), "{text}");
 }

@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use lemonup_core::known_addons::{KnownAddon, KnownSource};
 
-use super::direct_install::known_direct_request;
+use super::direct_install::{DirectInstallProvider, known_direct_request};
 use super::render_install_search::{InstalledCopy, install_error_advice, rate_limited_advice};
 use super::{AddonScanOutcome, App, AppAction, AppTaskEvent, DetailMode, StatusKind};
 use crate::install_run::{
@@ -34,6 +34,14 @@ pub(crate) struct MarkedAddon {
 }
 
 impl MarkedAddon {
+    /// Where it installs from: its known addon's source, else Wago.io.
+    pub(crate) fn source(&self) -> &'static str {
+        self.known
+            .as_ref()
+            .and_then(known_direct_request)
+            .map_or("Wago.io", |request| request.provider.label())
+    }
+
     pub(crate) fn id(&self) -> &str {
         &self.result.id
     }
@@ -172,6 +180,18 @@ impl BatchSummary {
     }
 }
 
+/// What the row of an installed addon says besides Installed. The parts are
+/// kept apart so that one never replaces another.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct RowNotes {
+    id: String,
+    /// About the install itself: what its source wants said, and that the
+    /// addon list wasn't read again after it.
+    own: Vec<String>,
+    /// About CurseForge also managing it.
+    curseforge: Option<String>,
+}
+
 /// Installing the marked addons: the downloads first, several at once, then
 /// the questions about the copies already there, one at a time.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -186,6 +206,8 @@ pub(crate) struct InstallBatch {
     answering: Option<String>,
     /// The id of the addon that finished last, whatever the outcome.
     last_done: Option<String>,
+    /// What the rows of installed addons say besides Installed.
+    notes: Vec<RowNotes>,
     /// The installed addons CurseForge also manages, by id, and their folders.
     curseforge: Vec<(String, Vec<String>)>,
     /// The CurseForge question about them was asked, or didn't need asking.
@@ -203,6 +225,7 @@ impl InstallBatch {
             stopping: false,
             answering: None,
             last_done: None,
+            notes: Vec::new(),
             curseforge: Vec::new(),
             curseforge_asked: false,
             unrefreshed: false,
@@ -212,12 +235,7 @@ impl InstallBatch {
                 .map(|addon| RunRow {
                     id: addon.id().to_string(),
                     name: addon.name().to_string(),
-                    // Known addons install from GitHub, the rest from Wago.io.
-                    source: if addon.known.is_some() {
-                        "GitHub"
-                    } else {
-                        "Wago.io"
-                    },
+                    source: addon.source(),
                     reinstall: reinstalls.iter().any(|id| id == addon.id()),
                     state: RunState::Waiting,
                 })
@@ -302,15 +320,55 @@ impl InstallBatch {
         }
     }
 
-    /// An addon is installed. `curseforge` are its folders when CurseForge
-    /// also manages one of them, asked about once the run is done.
+    /// The notes of the row of `id`, made when it has none yet.
+    fn notes_of(&mut self, id: &str) -> &mut RowNotes {
+        let at = match self.notes.iter().position(|notes| notes.id == id) {
+            Some(at) => at,
+            None => {
+                self.notes.push(RowNotes {
+                    id: id.to_string(),
+                    ..RowNotes::default()
+                });
+                self.notes.len() - 1
+            }
+        };
+        &mut self.notes[at]
+    }
+
+    /// Puts the notes of `id` on its row: what its install has to say, then
+    /// CurseForge's part.
+    fn show_notes(&mut self, id: &str) {
+        let notes = self.notes_of(id);
+        let parts: Vec<&str> = notes
+            .own
+            .iter()
+            .map(String::as_str)
+            .chain(notes.curseforge.as_deref())
+            .collect();
+        let note = (!parts.is_empty()).then(|| parts.join(" "));
+        if let Some(row) = self.rows.iter_mut().find(|row| row.id == id)
+            && matches!(row.state, RunState::Installed(_))
+        {
+            row.state = RunState::Installed(note);
+        }
+    }
+
+    /// An addon is installed. `warning` is what its source wants said about
+    /// the install. `curseforge` are its folders when CurseForge also manages
+    /// one of them, asked about once the run is done.
     pub(crate) fn installed(
         &mut self,
         id: &str,
         warning: Option<String>,
         curseforge: Option<Vec<String>>,
     ) {
-        self.set_state(id, RunState::Installed(warning));
+        self.set_state(id, RunState::Installed(None));
+        let notes = self.notes_of(id);
+        notes.own = warning.into_iter().collect();
+        notes.curseforge = curseforge
+            .is_some()
+            .then(|| CURSEFORGE_ALSO_MANAGES.to_string());
+        self.show_notes(id);
         if let Some(folders) = curseforge {
             self.curseforge.push((id.to_string(), folders));
         }
@@ -370,18 +428,21 @@ impl InstallBatch {
         self.stopping = true;
     }
 
-    /// An addon installed, but the addon list couldn't be read again:
-    /// `warning` says so on the addon installed last, and the run stops.
-    pub(crate) fn list_not_read(&mut self, warning: String) {
+    /// The addon list couldn't be read again after an install: the run stops,
+    /// and the row of the addon that installed last says so. `after` is that
+    /// addon when the caller knows it.
+    pub(crate) fn list_not_read(&mut self, after: Option<&str>, warning: String) {
         self.unrefreshed = true;
         self.stopping = true;
-        let last = self
-            .last_done
-            .clone()
-            .filter(|id| {
-                self.row(id)
-                    .is_some_and(|row| matches!(row.state, RunState::Installed(_)))
-            })
+        let installed = |batch: &Self, id: &str| {
+            batch
+                .row(id)
+                .is_some_and(|row| matches!(row.state, RunState::Installed(_)))
+        };
+        let last = after
+            .map(str::to_string)
+            .filter(|id| installed(self, id))
+            .or_else(|| self.last_done.clone().filter(|id| installed(self, id)))
             .or_else(|| {
                 self.rows
                     .iter()
@@ -389,8 +450,9 @@ impl InstallBatch {
                     .find(|row| matches!(row.state, RunState::Installed(_)))
                     .map(|row| row.id.clone())
             });
-        if let Some(row) = last.and_then(|id| self.rows.iter_mut().find(|row| row.id == id)) {
-            row.state = RunState::Installed(Some(warning));
+        if let Some(id) = last {
+            self.notes_of(&id).own.push(warning);
+            self.show_notes(&id);
         }
     }
 
@@ -459,28 +521,27 @@ impl InstallBatch {
         let Some(extra) = extra else {
             return;
         };
-        for (id, _) in &self.curseforge {
-            if let Some(row) = self.rows.iter_mut().find(|row| row.id == *id)
-                && let RunState::Installed(Some(note)) = &mut row.state
-            {
+        let ids: Vec<String> = self.curseforge.iter().map(|(id, _)| id.clone()).collect();
+        for id in ids {
+            if let Some(note) = &mut self.notes_of(&id).curseforge {
                 note.push(' ');
                 note.push_str(extra);
             }
+            self.show_notes(&id);
         }
     }
 
     /// What the answer to the CurseForge question says on the rows of the
     /// addons it asked about: `None` once they're marked, else why not.
+    /// What else those rows say stays.
     pub(crate) fn note_curseforge(&mut self, problem: Option<String>) {
         if !self.curseforge_asked {
             return;
         }
-        for (id, _) in &self.curseforge {
-            if let Some(row) = self.rows.iter_mut().find(|row| row.id == *id)
-                && matches!(row.state, RunState::Installed(_))
-            {
-                row.state = RunState::Installed(problem.clone());
-            }
+        let ids: Vec<String> = self.curseforge.iter().map(|(id, _)| id.clone()).collect();
+        for id in ids {
+            self.notes_of(&id).curseforge = problem.clone();
+            self.show_notes(&id);
         }
     }
 
@@ -641,9 +702,15 @@ impl InstallRunHandle {
 /// only on CurseForge.
 fn install_target(addon: &MarkedAddon) -> Option<InstallTarget> {
     let from = match &addon.known {
-        Some(known) => InstallFrom::Github {
-            target: known_direct_request(known)?.target,
-        },
+        Some(known) => {
+            let request = known_direct_request(known)?;
+            let target = request.target;
+            match request.provider {
+                DirectInstallProvider::Github => InstallFrom::Github { target },
+                DirectInstallProvider::Wowinterface => InstallFrom::Wowinterface { target },
+                DirectInstallProvider::Tukui => InstallFrom::Tukui { target },
+            }
+        }
         None => InstallFrom::Wago {
             target: addon.id().to_string(),
         },
@@ -797,8 +864,12 @@ impl App {
         ]
     }
 
-    /// The status line while `pane`'s run downloads: `Installing 2 of 5`.
+    /// The status line while `pane`'s run downloads: `Installing 2 of 5`, or
+    /// that it is stopping once esc asked.
     fn install_run_status(&self, pane: &super::SearchPaneState) -> AppAction {
+        if pane.batch.as_ref().is_some_and(|batch| batch.stopping()) {
+            return self.stopping_status();
+        }
         let text = pane.batch.as_ref().map_or_else(String::new, |batch| {
             format!("Installing {} of {}", batch.shown_position(), batch.total())
         });
@@ -806,6 +877,14 @@ impl App {
             StatusKind::Working,
             DetailMode::Search,
             &text,
+        ))
+    }
+
+    fn stopping_status(&self) -> AppAction {
+        AppAction::SetStatus(self.dashboard_status_for(
+            StatusKind::Note,
+            DetailMode::Search,
+            "Stopping",
         ))
     }
 
@@ -821,11 +900,7 @@ impl App {
         vec![
             AppAction::SetSearchPaneState(self.search_pane.with_batch(InstallBatch::stop)),
             AppAction::InstallRun(InstallRunAction::Stop),
-            AppAction::SetStatus(self.dashboard_status_for(
-                StatusKind::Note,
-                DetailMode::Search,
-                "Stopping",
-            )),
+            self.stopping_status(),
         ]
     }
 
@@ -847,20 +922,12 @@ impl App {
         })
     }
 
-    /// The note for an installed addon's row and its folders, when
-    /// CurseForge also manages one of them.
-    fn run_curseforge_note(&self, folders: &[String]) -> (Option<String>, Option<Vec<String>>) {
-        if self
-            .curseforge_now()
+    /// An installed addon's folders, when CurseForge also manages one of
+    /// them.
+    fn run_curseforge_folders(&self, folders: &[String]) -> Option<Vec<String>> {
+        self.curseforge_now()
             .manages_any(folders.iter().map(String::as_str))
-        {
-            (
-                Some(CURSEFORGE_ALSO_MANAGES.to_string()),
-                Some(folders.to_vec()),
-            )
-        } else {
-            (None, None)
-        }
+            .then(|| folders.to_vec())
     }
 
     /// The list read again after an install, as the actions that show it,
@@ -868,6 +935,7 @@ impl App {
     fn run_list_actions(
         &self,
         pane: &mut super::SearchPaneState,
+        after: Option<&str>,
         list: ListReadAgain,
     ) -> Vec<AppAction> {
         match list {
@@ -883,7 +951,7 @@ impl App {
             Some(Err(reason)) => {
                 tracing::warn!(%reason, "could not read the AddOns folder after an install run");
                 if let Some(batch) = pane.batch.as_mut() {
-                    batch.list_not_read(super::unrefreshed_text(&reason));
+                    batch.list_not_read(after, super::unrefreshed_text(&reason));
                 }
                 Vec::new()
             }
@@ -916,8 +984,8 @@ impl App {
                 let provider = batch.row(&id).map_or("Wago.io", |row| row.source);
                 match result {
                     InstallResult::Installed(installed) => {
-                        let (note, folders) = self.run_curseforge_note(&installed.folders);
-                        batch.installed(&id, note, folders);
+                        let folders = self.run_curseforge_folders(&installed.folders);
+                        batch.installed(&id, installed.warning.clone(), folders);
                     }
                     InstallResult::Held(question) => {
                         let curseforge = self
@@ -945,15 +1013,15 @@ impl App {
                     batch.stop();
                 }
                 actions.push(AppAction::InstallRun(InstallRunAction::Keep(ended.held)));
-                actions.extend(self.run_list_actions(&mut pane, ended.list));
+                actions.extend(self.run_list_actions(&mut pane, None, ended.list));
                 actions.extend(Self::leave_held_actions(&mut pane));
             }
             AppTaskEvent::HeldInstallFinished { id, result, list } => {
                 let provider = batch.row(&id).map_or("Wago.io", |row| row.source);
                 match result {
                     HeldInstallResult::Installed(installed) => {
-                        let (note, folders) = self.run_curseforge_note(&installed.folders);
-                        batch.installed(&id, note, folders);
+                        let folders = self.run_curseforge_folders(&installed.folders);
+                        batch.installed(&id, installed.warning.clone(), folders);
                         // Its folders belong to it now. A question that offers to
                         // replace one of them is no longer true, and a yes would be
                         // refused: say so without asking.
@@ -997,7 +1065,7 @@ impl App {
                         batch.failed(&id, self.run_failure_advice(&error, provider));
                     }
                 }
-                actions.extend(self.run_list_actions(&mut pane, list));
+                actions.extend(self.run_list_actions(&mut pane, Some(&id), list));
                 actions.extend(Self::leave_held_actions(&mut pane));
             }
             _ => return Vec::new(),
@@ -1303,12 +1371,23 @@ async fn run_install_run_task(
     .await;
     drop(database);
     // A failed read must not look like a failed install.
-    let list = installed.then(|| super::sync_dashboard_state(state_db_file, addon_dir));
+    let list = installed
+        .then(|| read_list_again(|| super::sync_dashboard_state(state_db_file, addon_dir)));
     InstallRunEnded {
         held: HeldInstalls::new(held),
         list,
         crashed: None,
     }
+}
+
+/// Reads the addon list again after an install. A read that panics is a list
+/// that couldn't be read, never an install that failed or a run that never
+/// ends.
+fn read_list_again(
+    read: impl FnOnce() -> Result<AddonScanOutcome, String>,
+) -> Result<AddonScanOutcome, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(read))
+        .unwrap_or_else(|_| Err("reading the addon list stopped unexpectedly".to_string()))
 }
 
 /// How a run's task ended. A task that panicked still ends the run on
@@ -1322,7 +1401,9 @@ async fn run_task_end(
         Ok(ended) => ended,
         Err(error) => InstallRunEnded {
             held: HeldInstalls::default(),
-            list: Some(super::sync_dashboard_state(state_db_file, addon_dir)),
+            list: Some(read_list_again(|| {
+                super::sync_dashboard_state(state_db_file, addon_dir)
+            })),
             crashed: Some(error.to_string()),
         },
     }
@@ -1347,7 +1428,9 @@ fn install_held(
     match outcome {
         HeldOutcome::Installed(installed) => (
             HeldInstallResult::Installed(installed),
-            Some(super::sync_dashboard_state(state_db_file, addon_dir)),
+            Some(read_list_again(|| {
+                super::sync_dashboard_state(state_db_file, addon_dir)
+            })),
         ),
         HeldOutcome::AsksAgain(install) => (
             HeldInstallResult::AsksAgain(
@@ -1518,7 +1601,7 @@ mod tests {
         batch.installed("b", None, None);
         batch.failed("c", "No zip for this game.".to_string());
         batch.downloads_done();
-        batch.list_not_read("The list wasn't read again.".to_string());
+        batch.list_not_read(None, "The list wasn't read again.".to_string());
         assert!(batch.stopping());
         assert_eq!(state(&batch, "a"), RunState::Installed(None));
         assert_eq!(
@@ -1551,11 +1634,11 @@ mod tests {
     fn the_curseforge_question_is_asked_once_about_every_addon_it_manages() {
         let note = CURSEFORGE_ALSO_MANAGES.to_string();
         let mut batch = run_of(&["a", "b", "c"]);
-        batch.installed("a", Some(note.clone()), Some(vec!["A".to_string()]));
+        batch.installed("a", None, Some(vec!["A".to_string()]));
         batch.installed("b", None, None);
         batch.installed(
             "c",
-            Some(note.clone()),
+            None,
             Some(vec!["C".to_string(), "C_Options".to_string()]),
         );
         batch.downloads_done();
@@ -1589,11 +1672,7 @@ mod tests {
     #[test]
     fn what_cant_be_asked_about_curseforge_is_added_to_the_rows_it_is_about() {
         let mut batch = run_of(&["a", "b"]);
-        batch.installed(
-            "a",
-            Some(CURSEFORGE_ALSO_MANAGES.to_string()),
-            Some(vec!["A".to_string()]),
-        );
+        batch.installed("a", None, Some(vec!["A".to_string()]));
         batch.installed("b", None, None);
         batch.downloads_done();
         batch.curseforge_asked(Some("Quit CurseForge first."));
@@ -1604,6 +1683,77 @@ mod tests {
             )))
         );
         assert_eq!(state(&batch, "b"), RunState::Installed(None));
+    }
+
+    #[test]
+    fn the_answer_about_curseforge_keeps_what_else_a_row_says() {
+        let mut batch = run_of(&["a", "b"]);
+        batch.installed(
+            "a",
+            Some("Its source says to restart the game.".to_string()),
+            Some(vec!["A".to_string()]),
+        );
+        batch.installed("b", None, Some(vec!["B".to_string()]));
+        batch.downloads_done();
+        batch.list_not_read(Some("b"), "The list wasn't read again.".to_string());
+        assert_eq!(
+            state(&batch, "a"),
+            RunState::Installed(Some(format!(
+                "Its source says to restart the game. {CURSEFORGE_ALSO_MANAGES}"
+            )))
+        );
+        assert_eq!(
+            state(&batch, "b"),
+            RunState::Installed(Some(format!(
+                "The list wasn't read again. {CURSEFORGE_ALSO_MANAGES}"
+            )))
+        );
+        batch.curseforge_asked(None);
+        // Marked: only CurseForge's part goes.
+        batch.note_curseforge(None);
+        assert_eq!(
+            state(&batch, "a"),
+            RunState::Installed(Some("Its source says to restart the game.".to_string()))
+        );
+        assert_eq!(
+            state(&batch, "b"),
+            RunState::Installed(Some("The list wasn't read again.".to_string()))
+        );
+        // Not marked: why not is added to what the row already says.
+        batch.note_curseforge(Some("Couldn't mark it.".to_string()));
+        assert_eq!(
+            state(&batch, "b"),
+            RunState::Installed(Some(
+                "The list wasn't read again. Couldn't mark it.".to_string()
+            ))
+        );
+    }
+
+    #[test]
+    fn a_list_that_was_not_read_again_says_so_on_the_addon_that_was_just_installed() {
+        let mut batch = run_of(&["a", "b", "c"]);
+        batch.installed("a", None, None);
+        batch.installed("b", None, None);
+        // "c" failed after "a" installed from its kept package: the warning
+        // is about "a", not about whatever settled last.
+        batch.failed("c", "No zip for this game.".to_string());
+        batch.downloads_done();
+        batch.list_not_read(Some("a"), "The list wasn't read again.".to_string());
+        assert_eq!(
+            state(&batch, "a"),
+            RunState::Installed(Some("The list wasn't read again.".to_string()))
+        );
+        assert_eq!(state(&batch, "b"), RunState::Installed(None));
+    }
+
+    #[test]
+    fn reading_the_list_again_turns_a_panic_into_a_list_that_was_not_read() {
+        let read = read_list_again(|| panic!("the scan broke"));
+        assert_eq!(
+            read.expect_err("not read"),
+            "reading the addon list stopped unexpectedly"
+        );
+        assert!(read_list_again(|| Err("no folder".to_string())).is_err());
     }
 
     /// A game's AddOns folder and the file of its addon list, in `temp`.
@@ -1639,6 +1789,7 @@ mod tests {
                     name: "Bagnon".to_string(),
                     parent_folder: "Bagnon".to_string(),
                     folders: vec!["Bagnon".to_string()],
+                    warning: None,
                 }))
             }),
         )

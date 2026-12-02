@@ -27,6 +27,10 @@ pub(crate) enum InstallFrom {
     Wago { target: String },
     /// A GitHub repository, by its link.
     Github { target: String },
+    /// A WoWInterface addon, by its id or link.
+    Wowinterface { target: String },
+    /// A TukUI addon, by its name.
+    Tukui { target: String },
 }
 
 impl InstallFrom {
@@ -34,6 +38,8 @@ impl InstallFrom {
         match self {
             Self::Wago { .. } => SourceKind::Wago,
             Self::Github { .. } => SourceKind::GitHub,
+            Self::Wowinterface { .. } => SourceKind::WowInterface,
+            Self::Tukui { .. } => SourceKind::Tukui,
         }
     }
 }
@@ -53,6 +59,8 @@ pub(crate) struct InstalledPackage {
     pub(crate) parent_folder: String,
     /// Every folder it put in the AddOns folder.
     pub(crate) folders: Vec<String>,
+    /// What its source wants said about the install, as a single install says it.
+    pub(crate) warning: Option<String>,
 }
 
 /// The question an install waits on: its package would replace folders already in the AddOns
@@ -71,6 +79,28 @@ pub(crate) enum Applied {
     Installed(InstalledPackage),
     /// Nothing changed: the person has to agree to replacing these folders first.
     Asks(ReplaceQuestion),
+}
+
+impl Applied {
+    /// What a source's own install of a downloaded package came to. Folders in the way that
+    /// the yes, if there was one, did not name ask (again) and change nothing. The question
+    /// names the addon already there when it has a name, else `name`.
+    pub(crate) fn from_install(
+        installed: Result<InstalledPackage, SourceError>,
+        name: &str,
+    ) -> Result<Self, SourceError> {
+        match installed {
+            Ok(installed) => Ok(Self::Installed(installed)),
+            Err(error) if error.kind == SourceErrorKind::FoldersInTheWay => {
+                let clash = error.clash.map(|clash| *clash).unwrap_or_default();
+                Ok(Self::Asks(ReplaceQuestion {
+                    name: clash.existing_name.unwrap_or_else(|| name.to_string()),
+                    folders: clash.replaceable,
+                }))
+            }
+            Err(error) => Err(error),
+        }
+    }
 }
 
 /// Applies a downloaded package: plan, folder swap and database write. Its last argument is
@@ -191,6 +221,8 @@ struct Halts(Arc<Mutex<HaltedSources>>);
 struct HaltedSources {
     all: bool,
     sources: Vec<SourceKind>,
+    /// The sources that asked an addon of this run to slow down.
+    limited: Vec<SourceKind>,
 }
 
 impl Halts {
@@ -201,8 +233,18 @@ impl Halts {
             SourceErrorKind::KeyRejected if !halted.sources.contains(&source) => {
                 halted.sources.push(source);
             }
+            SourceErrorKind::SlowDown if !error.skipped && !halted.limited.contains(&source) => {
+                halted.limited.push(source);
+            }
             _ => {}
         }
+    }
+
+    /// Whether `source` asked an addon of this run to slow down. That addon says so; the
+    /// ones never asked for because of it are left untried.
+    fn limited_here(&self, source: SourceKind) -> bool {
+        let halted = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        halted.limited.contains(&source)
     }
 
     fn stops(&self, source: SourceKind) -> bool {
@@ -340,6 +382,12 @@ pub(crate) async fn prepare_install(
         InstallFrom::Github { target } => {
             crate::github::prepare_github_install(client, target, flavor).await
         }
+        InstallFrom::Wowinterface { target } => {
+            crate::wowinterface::prepare_wowinterface_install(client, target).await
+        }
+        InstallFrom::Tukui { target } => {
+            crate::tukui::prepare_tukui_install(client, target, flavor).await
+        }
     }
 }
 
@@ -422,7 +470,9 @@ where
                         continue;
                     }
                 },
-                InstallFrom::Github { .. } => None,
+                InstallFrom::Github { .. }
+                | InstallFrom::Wowinterface { .. }
+                | InstallFrom::Tukui { .. } => None,
             };
             let client = if source == SourceKind::GitHub {
                 github_client.get_or_insert_with(crate::github::build_github_client)
@@ -479,10 +529,14 @@ where
             let result = match turn {
                 Turn::NotAsked => InstallResult::NotTried,
                 Turn::Prepared(Err(error)) => {
-                    // The first addon a rate limited source stops says so; the ones after
-                    // it that were never asked for are left untried.
+                    // The addon a source asked to slow down says so, and the ones never
+                    // asked for because of it are left untried, whichever comes first in
+                    // the run. For a source paused since before the run, the first says so.
                     let limited = error.kind == SourceErrorKind::SlowDown;
-                    if limited && error.skipped && told_limited.contains(&source) {
+                    if limited
+                        && error.skipped
+                        && (told_limited.contains(&source) || halts.limited_here(source))
+                    {
                         InstallResult::NotTried
                     } else {
                         if limited && !told_limited.contains(&source) {
@@ -650,7 +704,10 @@ mod tests {
     /// The id of the addon a request is for: the tests' targets are their ids.
     fn id_of(request: &PrepareInstall) -> String {
         match &request.from {
-            InstallFrom::Wago { target } | InstallFrom::Github { target } => target.clone(),
+            InstallFrom::Wago { target }
+            | InstallFrom::Github { target }
+            | InstallFrom::Wowinterface { target }
+            | InstallFrom::Tukui { target } => target.clone(),
         }
     }
 
@@ -659,6 +716,7 @@ mod tests {
             name: name.to_string(),
             parent_folder: name.to_string(),
             folders: vec![name.to_string()],
+            warning: None,
         }
     }
 
@@ -1315,5 +1373,99 @@ mod tests {
         );
         assert_eq!(finished[1], installed("G1"));
         assert_eq!(started(&events), ["G1"]);
+    }
+
+    /// GitHub asks a later addon of the run to slow down before an earlier one gets to ask.
+    /// The one GitHub answered says so. The earlier one was never asked for because of it,
+    /// so it is left untried, although its turn comes first.
+    #[tokio::test]
+    async fn an_addon_not_asked_for_since_a_later_one_was_told_to_slow_down_is_not_tried() {
+        let applied = Noted::default();
+        let until = time::OffsetDateTime::now_utc() + time::Duration::minutes(20);
+        let (told_tx, told_rx) = tokio::sync::oneshot::channel::<()>();
+        let (mut told_tx, mut told_rx) = (Some(told_tx), Some(told_rx));
+        let mut events = Vec::new();
+        run_with(
+            &[github("G1"), github("G2")],
+            &SourceLimits::new(64, 64, 64, 64, 64),
+            |request| {
+                let id = id_of(&request);
+                let prepared = installs(&id, &applied);
+                let (told_tx, told_rx) = if id == "G2" {
+                    (told_tx.take(), None)
+                } else {
+                    (None, told_rx.take())
+                };
+                async move {
+                    if let Some(told) = told_tx {
+                        let _ = told.send(());
+                        return Err(SourceError::slow_down("slow down", Some(until)));
+                    }
+                    if let Some(told) = told_rx {
+                        // What an addon gets that finds its source paused.
+                        told.await.expect("G2 was told");
+                        return Err(SourceError::paused(SourceKind::GitHub, Some(until)));
+                    }
+                    Ok(prepared)
+                }
+            },
+            &mut events,
+        )
+        .await;
+
+        let finished = finished(&events);
+        assert_eq!(finished[0], not_tried("G1"));
+        assert!(
+            matches!(
+                &finished[1],
+                (id, InstallResult::Failed(error))
+                    if id == "G2" && error.kind == SourceErrorKind::SlowDown && !error.skipped
+            ),
+            "{finished:?}"
+        );
+    }
+
+    /// WoWInterface and TukUI addons are asked for without a key, each from its own source.
+    #[tokio::test]
+    async fn wowinterface_and_tukui_addons_install_in_a_run_without_a_key() {
+        let targets = [
+            InstallTarget {
+                id: "25687".to_string(),
+                from: InstallFrom::Wowinterface {
+                    target: "25687".to_string(),
+                },
+            },
+            InstallTarget {
+                id: "elvui".to_string(),
+                from: InstallFrom::Tukui {
+                    target: "elvui".to_string(),
+                },
+            },
+        ];
+        assert_eq!(targets[0].from.source(), SourceKind::WowInterface);
+        assert_eq!(targets[1].from.source(), SourceKind::Tukui);
+
+        let temp = tempdir().expect("tempdir");
+        let (addon_dir, mut database) = game(&temp);
+        let applied = Noted::default();
+        let (_stop, stop_asked) = StopInstalls::new();
+        let mut events = Vec::new();
+        run_installs_in(
+            &mut database,
+            &addon_dir,
+            &targets,
+            None,
+            &SourceLimits::standard(),
+            stop_asked,
+            |request: PrepareInstall| {
+                assert_eq!(request.wago_api_key, None);
+                let prepared = installs(&id_of(&request), &applied);
+                async move { Ok(prepared) }
+            },
+            |event| events.push(event),
+        )
+        .await;
+
+        assert_eq!(finished(&events), [installed("25687"), installed("elvui")]);
     }
 }
