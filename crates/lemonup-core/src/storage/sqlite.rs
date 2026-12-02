@@ -929,6 +929,49 @@ impl StateDatabase {
     }
 }
 
+/// Notices when another connection to the state database commits a change, another LemonUp's
+/// (a CLI command next to the TUI, say) included. It only reads, and holds no lock between
+/// questions.
+pub struct StateChanges {
+    connection: Connection,
+    version: i64,
+}
+
+impl StateChanges {
+    /// Starts watching the database at `path`: `None` when it doesn't exist yet. Changes made
+    /// before this are not reported.
+    pub fn watch(path: &Path) -> Result<Option<Self>> {
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        // Asked from the TUI's draw loop: never wait long on another writer.
+        connection.busy_timeout(Duration::from_millis(50))?;
+        let version = Self::data_version(&connection)?;
+        Ok(Some(Self {
+            connection,
+            version,
+        }))
+    }
+
+    /// The database's version when another connection committed a change since the version
+    /// last passed to [`Self::saw`] (or since [`Self::watch`]), `None` when nothing changed.
+    /// Pass it to [`Self::saw`] once the change has been read, so a failed read is asked again.
+    pub fn changed(&self) -> Result<Option<i64>> {
+        let version = Self::data_version(&self.connection)?;
+        Ok((version != self.version).then_some(version))
+    }
+
+    /// Marks the changes up to `version`, from [`Self::changed`], as read.
+    pub fn saw(&mut self, version: i64) {
+        self.version = version;
+    }
+
+    fn data_version(connection: &Connection) -> Result<i64> {
+        Ok(connection.query_row("PRAGMA data_version", [], |row| row.get(0))?)
+    }
+}
+
 fn merge_scanned_addon(
     scanned_addon: &ScannedAddon,
     existing: Option<&AddonRecord>,
@@ -1406,7 +1449,7 @@ mod tests {
     use crate::domain::{AddonRecord, OwnedFolder, SourceKind};
     use crate::scan::ScannedAddon;
 
-    use super::StateDatabase;
+    use super::{StateChanges, StateDatabase};
     use crate::domain::{AddonKind, GameFlavor};
 
     #[test]
@@ -1452,6 +1495,28 @@ mod tests {
             .bind_addon_dir(temp.path())
             .expect("bind waits for the lock");
         release.join().expect("blocker thread");
+    }
+
+    #[test]
+    fn state_changes_reports_another_connections_change_until_it_is_read() {
+        let temp = tempdir().expect("tempdir");
+        let path = temp.path().join("state.sqlite");
+        assert!(StateChanges::watch(&path).expect("watch").is_none());
+
+        let other = StateDatabase::open(&path).expect("open db");
+        let mut changes = StateChanges::watch(&path)
+            .expect("watch")
+            .expect("database exists");
+        assert_eq!(changes.changed().expect("ask"), None);
+
+        other
+            .upsert_addon(&AddonRecord::new("Bagnon", "Bagnon", SourceKind::Wago))
+            .expect("write");
+        let version = changes.changed().expect("ask").expect("a change");
+        // Until it is marked as read, the change is reported again.
+        assert_eq!(changes.changed().expect("ask again"), Some(version));
+        changes.saw(version);
+        assert_eq!(changes.changed().expect("ask once read"), None);
     }
 
     #[test]

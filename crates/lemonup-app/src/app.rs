@@ -22,10 +22,10 @@ use lemonup_core::curseforge::CurseForgeManaged;
 use lemonup_core::known_addons::{KnownAddon, KnownSource};
 use lemonup_core::{
     AddonKind, AddonRecord, AppConfig, AppPaths, ConfigLoad, ConfigStore, DEFAULT_PROFILE,
-    GameFlavor, ImportAnalysis, ScanSummary, SourceKind, StateDatabase, ThemeMode, UpdateStatus,
-    addon_count, analyze_import, default_transfer_path, detect_known_addons_paths, export_addons,
-    parse_import_file, paths_match, resolve_install_addons_paths, scan_addons_dir_report,
-    search_for_wow_installs, validate_addons_path,
+    GameFlavor, ImportAnalysis, ScanSummary, SourceKind, StateChanges, StateDatabase, ThemeMode,
+    UpdateStatus, addon_count, analyze_import, default_transfer_path, detect_known_addons_paths,
+    export_addons, parse_import_file, paths_match, resolve_install_addons_paths,
+    scan_addons_dir_report, search_for_wow_installs, validate_addons_path,
 };
 use tokio::sync::mpsc;
 
@@ -131,6 +131,8 @@ pub(crate) const NO_ADDON_HAS_EVERY_WORD: &str =
 /// URL path, so it never has a `/` and never looks like one of these.
 const KNOWN_ROW_ID_PREFIX: &str = "known/";
 const IDLE_TICK_RATE: StdDuration = StdDuration::from_millis(250);
+/// How often the addon list looks for changes another LemonUp made to the state database.
+const STATE_CHANGE_CHECK_INTERVAL: StdDuration = StdDuration::from_secs(2);
 /// How long the terminal's own progress bar stays as a job left it.
 const TERMINAL_BAR_HOLD: StdDuration = StdDuration::from_millis(500);
 const ANIMATED_TICK_RATE: StdDuration = StdDuration::from_millis(100);
@@ -3527,6 +3529,11 @@ pub struct App {
     toc_apply_running: bool,
     /// An addon list is being loaded into this game.
     import_running: bool,
+    /// Notices changes another LemonUp (a CLI command, say) makes to the state database, so
+    /// the list shows them. `None` until the database exists.
+    state_changes: Option<StateChanges>,
+    /// When the list next looks for those changes.
+    next_state_check: Instant,
     /// When the key being handled was read from the terminal; `None` in tests.
     key_read_at: Option<Instant>,
     /// The question last drawn and when it first was, so a key typed before
@@ -3590,6 +3597,13 @@ impl App {
         let backup_store = backup_root(&data_dir);
         let database = StateDatabase::open(state_db_file.clone())?;
         let addons = database.list_addons()?;
+        // Without it the list only misses changes made elsewhere; the app still starts.
+        let state_changes = StateChanges::watch(&state_db_file)
+            .inspect_err(|error| {
+                tracing::warn!(%error, "could not watch the state database for changes");
+            })
+            .ok()
+            .flatten();
         let config_present = matches!(config_state, ConfigLoad::Loaded(_));
         let wago_env_key = environment_wago_api_key(process_env);
         // A game that isn't set up yet starts from the settings all games share.
@@ -3755,6 +3769,8 @@ impl App {
             toc_pane: TocEditPane::default(),
             toc_apply_running: false,
             import_running: false,
+            state_changes,
+            next_state_check: Instant::now() + STATE_CHANGE_CHECK_INTERVAL,
             key_read_at: None,
             question_shown: None,
             last_dashboard_list_area: None,
@@ -3985,6 +4001,59 @@ impl App {
     /// Starts a check of `targets`, or says why it cannot start.
     /// The running check or update, if any: an update counts from the key
     /// press, a check from its start, the automatic check included.
+    /// Whether the list should look for changes another LemonUp made: it is time, and nothing
+    /// of this one's is changing the list or waiting on an answer about it.
+    fn state_check_due(&self, now: Instant) -> bool {
+        now >= self.next_state_check
+            && self.shell_mode == ShellMode::Dashboard
+            && matches!(
+                self.scan_state,
+                ScanState::Succeeded { .. } | ScanState::Failed(_) | ScanState::Idle
+            )
+            && self.dashboard_job_running().is_none()
+            && self.install_running_status().is_none()
+            && !self.wago_install_in_progress
+            && !self.direct_install_in_progress
+            && !self.delete_in_progress
+            && !self.undo_delete_in_progress
+            && !self.import_running
+            && self.active_question().is_none()
+    }
+
+    /// Shows the addons as stored when another LemonUp changed them. A failed read keeps the
+    /// list as it is and is tried again at the next look.
+    fn reload_if_state_changed(&mut self) {
+        let Some(changes) = &self.state_changes else {
+            // The database may exist by now; what changed before this is already in the list.
+            self.state_changes = StateChanges::watch(&self.state_db_file)
+                .inspect_err(|error| {
+                    tracing::warn!(%error, "could not watch the state database for changes");
+                })
+                .ok()
+                .flatten();
+            return;
+        };
+        let version = match changes.changed() {
+            Ok(Some(version)) => version,
+            Ok(None) => return,
+            Err(error) => {
+                tracing::warn!(%error, "could not look for changes to the state database");
+                return;
+            }
+        };
+        match StateDatabase::read_addons(&self.state_db_file) {
+            Ok(addons) => {
+                self.apply(AppAction::ReplaceDashboardAddons(addons));
+                if let Some(changes) = &mut self.state_changes {
+                    changes.saw(version);
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, "could not read the addons another LemonUp changed");
+            }
+        }
+    }
+
     fn dashboard_job_running(&self) -> Option<DashboardJobKind> {
         if self.dashboard.update_in_progress() || self.dashboard.job_is_update {
             Some(DashboardJobKind::Update)
@@ -5113,6 +5182,9 @@ impl App {
                     actions.push(AppAction::Games(GamesAction::StartCheck(profile)));
                     actions
                 } else {
+                    if self.state_check_due(Instant::now()) {
+                        actions.push(AppAction::ReloadIfStateChanged);
+                    }
                     actions
                 }
             }
@@ -7874,6 +7946,10 @@ impl App {
                     let _ = sender.send(AppTaskEvent::DirectInstallFinished { request, result });
                 });
             }
+            AppAction::ReloadIfStateChanged => {
+                self.next_state_check = Instant::now() + STATE_CHANGE_CHECK_INTERVAL;
+                self.reload_if_state_changed();
+            }
             AppAction::ReplaceDashboardAddons(addons) => {
                 self.dashboard.replace_addons(addons);
                 self.refresh_update_not_linked_on_disk();
@@ -10537,8 +10613,9 @@ mod tests {
         truncate_middle_text, visible_search_result_window,
     };
     use super::{
-        DashboardItem, DashboardUndoDeleteState, SheetMove, SheetScroll, StatusKind, StatusMessage,
-        StatusOffer, TocApplyRequest, TocEditMessage, TocEditPane,
+        DashboardItem, DashboardUndoDeleteState, STATE_CHANGE_CHECK_INTERVAL, SheetMove,
+        SheetScroll, StateChanges, StatusKind, StatusMessage, StatusOffer, TocApplyRequest,
+        TocEditMessage, TocEditPane,
     };
     use crate::action::AppAction;
     use crate::app::render_install_search::install_error_advice;
@@ -10704,6 +10781,8 @@ mod tests {
             toc_pane: TocEditPane::default(),
             toc_apply_running: false,
             import_running: false,
+            state_changes: None,
+            next_state_check: Instant::now() + STATE_CHANGE_CHECK_INTERVAL,
             key_read_at: None,
             question_shown: None,
             last_dashboard_list_area: None,
@@ -17977,6 +18056,91 @@ pick = "A Pick from TukUI."
                     "D:\\Sandbox\\World of Warcraft\\_retail_\\Interface\\AddOns"
                 )),
             ]
+        );
+    }
+
+    /// A dashboard whose state database another LemonUp (a CLI command) can write to.
+    fn app_watching_a_state_database(temp: &Path) -> App {
+        let mut app = app_for_tests(ShellMode::Dashboard);
+        app.state_db_file = temp.join("state.sqlite");
+        StateDatabase::open(&app.state_db_file).expect("open db");
+        app.state_changes = StateChanges::watch(&app.state_db_file).expect("watch");
+        app
+    }
+
+    fn list_folders(app: &App) -> Vec<String> {
+        let mut folders = app
+            .dashboard
+            .items
+            .iter()
+            .map(|item| item.folder.clone())
+            .collect::<Vec<_>>();
+        folders.sort();
+        folders
+    }
+
+    #[test]
+    fn list_shows_what_another_lemonup_saved_at_the_next_look() {
+        let temp = tempdir().expect("tempdir");
+        let mut app = app_watching_a_state_database(temp.path());
+        let before = list_folders(&app);
+
+        // Nothing changed yet: the look leaves the list as it is.
+        app.next_state_check = Instant::now();
+        let actions = app.update(AppMessage::Tick);
+        assert!(actions.contains(&AppAction::ReloadIfStateChanged));
+        for action in actions {
+            app.apply(action);
+        }
+        assert_eq!(list_folders(&app), before);
+
+        StateDatabase::open(&app.state_db_file)
+            .expect("open as the CLI")
+            .upsert_addon(&AddonRecord::new("Bagnon", "Bagnon", SourceKind::Wago))
+            .expect("CLI saves an addon");
+
+        // Not time for the next look yet.
+        assert!(
+            !app.update(AppMessage::Tick)
+                .contains(&AppAction::ReloadIfStateChanged)
+        );
+        app.next_state_check = Instant::now();
+        for action in app.update(AppMessage::Tick) {
+            app.apply(action);
+        }
+        assert_eq!(list_folders(&app), vec!["Bagnon".to_string()]);
+    }
+
+    #[test]
+    fn list_never_looks_for_changes_while_its_own_job_runs_or_a_question_is_open() {
+        let temp = tempdir().expect("tempdir");
+        let mut app = app_watching_a_state_database(temp.path());
+        app.next_state_check = Instant::now();
+
+        app.dashboard.job_is_update = true;
+        assert!(
+            !app.update(AppMessage::Tick)
+                .contains(&AppAction::ReloadIfStateChanged)
+        );
+        app.dashboard.job_is_update = false;
+
+        app.dashboard.pending_delete_folders = Some(vec!["First".to_string()]);
+        assert!(
+            !app.update(AppMessage::Tick)
+                .contains(&AppAction::ReloadIfStateChanged)
+        );
+        app.dashboard.pending_delete_folders = None;
+
+        app.scan_state = ScanState::Running(temp.path().to_path_buf());
+        assert!(
+            !app.update(AppMessage::Tick)
+                .contains(&AppAction::ReloadIfStateChanged)
+        );
+        app.scan_state = ScanState::Idle;
+
+        assert!(
+            app.update(AppMessage::Tick)
+                .contains(&AppAction::ReloadIfStateChanged)
         );
     }
 
