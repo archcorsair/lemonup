@@ -10,6 +10,7 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
 # Fake gh: `gh api [-X METHOD] ENDPOINT [-f k=v | -F k=v]... [--silent]`.
+# Without -X it is a GET, or a POST when fields are given, as with the real gh.
 # A GET is logged to $GETS with its fields and answered from
 # $FIXTURES/<endpoint without query, / as _>.json, or fails like gh does when
 # that file is missing. A POST is logged to $CALLS and sends nothing.
@@ -18,7 +19,7 @@ cat > "$work/bin/gh" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 shift # api
-method=GET endpoint= fields=
+method= endpoint= fields=
 while [ $# -gt 0 ]; do
   case "$1" in
     -X) method=$2; shift 2 ;;
@@ -27,8 +28,12 @@ while [ $# -gt 0 ]; do
     *) endpoint=$1; shift ;;
   esac
 done
+# Like the real gh, fields without -X make the request a POST.
+if [ -z "$method" ]; then
+  if [ -n "$fields" ]; then method=POST; else method=GET; fi
+fi
 if [ "$method" = POST ]; then
-  echo "POST $endpoint" >> "$CALLS"
+  echo "POST $endpoint$fields" >> "$CALLS"
   exit 0
 fi
 echo "GET $endpoint$fields" >> "$GETS"
@@ -78,13 +83,15 @@ run_script() {
     bash "$script" > "$case_dir/out" 2>&1
 }
 
-# expect NAME EXIT_CODE EXPECTED_POSTS GOT_EXIT
+# expect NAME EXIT_CODE EXPECTED_POSTS GOT_EXIT [TEXT THE OUTPUT MUST HOLD]
 expect() {
-  local name=$1 want_exit=$2 want_calls=$3 got_exit=$4
+  local name=$1 want_exit=$2 want_calls=$3 got_exit=$4 want_text=${5:-}
   local got_calls
   got_calls=$(cat "$case_dir/calls")
   [ "$got_exit" -ne 0 ] && got_exit=1
-  if [ "$got_exit" -ne "$want_exit" ] || [ "$got_calls" != "$want_calls" ]; then
+  if [ "$got_exit" -ne "$want_exit" ] || [ "$got_calls" != "$want_calls" ] ||
+    { [ -n "$want_text" ] && ! grep -qF -- "$want_text" "$case_dir/out"; }; then
+    [ -n "$want_text" ] && echo "  output must hold: $want_text"
     echo "FAIL: $name"
     echo "  exit: want $want_exit, got $got_exit"
     echo "  posts: want [$want_calls], got [$got_calls]"
@@ -124,52 +131,52 @@ expect "newer runs are looked up by branch and creation time, from any event" 0 
 new_case real-failure
 jobs "[$(with_runner 11 'Nix (aarch64-darwin)' failure)]" 1
 annotations 11 "$exit_code"
-run_script; expect "a build or test failure is not retried" 0 "" $?
+run_script; expect "a build or test failure is not retried" 0 "" $? "ended as failure (runner)"
 
 new_case real-failure-and-no-runner
 jobs "[$(no_runner 11 'Nix (aarch64-darwin)'), $(with_runner 13 'Nix (x86_64-darwin)' failure)]" 2
 annotations 11 "$shortage"
 annotations 13 "$exit_code"
-run_script; expect "a real failure next to a job without a runner is not retried" 0 "" $?
+run_script; expect "a real failure next to a job without a runner is not retried" 0 "" $? "ended as failure (runner)"
 
 for c in timed_out startup_failure action_required stale; do
   new_case "other-conclusion-$c"
   jobs "[$(no_runner 11 'Nix (aarch64-darwin)'), $(with_runner 13 'Nix (x86_64-darwin)' "$c")]" 2
   annotations 11 "$shortage"
-  run_script; expect "a job that ended as $c is not retried" 0 "" $?
+  run_script; expect "a job that ended as $c is not retried" 0 "" $? "ended as $c (runner)"
 done
 
 new_case failure-without-runner
 jobs "[$(no_runner 11 'Nix (aarch64-darwin)' failure)]" 1
 annotations 11 "$shortage"
-run_script; expect "a failed (not cancelled) job is not retried, even with the annotation" 0 "" $?
+run_script; expect "a failed (not cancelled) job is not retried, even with the annotation" 0 "" $? "ended as failure (no-runner)"
 
 new_case cancelled-without-annotation
 jobs "[$(no_runner 11 'Nix (aarch64-darwin)')]" 1
 annotations 11 '[]'
-run_script; expect "a job cancelled before it got a runner, without the annotation, is not retried" 0 "" $?
+run_script; expect "a job cancelled before it got a runner, without the annotation, is not retried" 0 "" $? "cancelled for another reason"
 
 new_case self-hosted
 jobs "[$(no_runner 11 'Nix (aarch64-darwin)')]" 1
 annotations 11 "$self_hosted"
-run_script; expect "a job waiting for a self-hosted runner is not retried" 0 "" $?
+run_script; expect "a job waiting for a self-hosted runner is not retried" 0 "" $? "cancelled for another reason"
 
 new_case notice-only
 jobs "[$(no_runner 11 'Nix (aarch64-darwin)')]" 1
 annotations 11 '[{"annotation_level": "notice", "message": "The job was not acquired by Runner of type hosted even after multiple attempts"}]'
-run_script; expect "the message as a notice, not a failure, is not enough" 0 "" $?
+run_script; expect "the message as a notice, not a failure, is not enough" 0 "" $? "cancelled for another reason"
 
 new_case annotation-but-runner
 jobs "[$(with_runner 11 'Nix (aarch64-darwin)' cancelled)]" 1
 annotations 11 "$shortage"
-run_script; expect "a job that had a runner is not retried, whatever its annotation says" 0 "" $?
+run_script; expect "a job that had a runner is not retried, whatever its annotation says" 0 "" $? "ended as cancelled (runner)"
 
 new_case newer-run
 jobs "[$(no_runner 11 'Nix (aarch64-darwin)')]" 1
 annotations 11 "$shortage"
 runs '[{"id": 105, "head_repository": {"full_name": "archcorsair/lemonup"}},
        {"id": 100, "head_repository": {"full_name": "archcorsair/lemonup"}}]'
-run_script; expect "a run replaced by a newer one is not retried" 0 "" $?
+run_script; expect "a run replaced by a newer one is not retried" 0 "" $? "A newer run exists"
 
 new_case newer-run-from-fork
 jobs "[$(no_runner 11 'Nix (aarch64-darwin)')]" 1
@@ -182,32 +189,43 @@ new_case rerun-since
 jobs "[$(no_runner 11 'Nix (aarch64-darwin)')]" 1
 annotations 11 "$shortage"
 run_state '{"id": 100, "run_attempt": 2, "status": "completed", "conclusion": "success"}'
-run_script; expect "a run someone re-ran since it failed is not retried again" 0 "" $?
+run_script; expect "a run someone re-ran since it failed is not retried again" 0 "" $? "is on attempt 2"
 
 new_case rerun-in-progress
 jobs "[$(no_runner 11 'Nix (aarch64-darwin)')]" 1
 annotations 11 "$shortage"
 run_state '{"id": 100, "run_attempt": 1, "status": "queued", "conclusion": null}'
-run_script; expect "a run that isn't completed is not retried" 0 "" $?
+run_script; expect "a run that isn't completed is not retried" 0 "" $? "(queued)"
 
 new_case too-many-jobs
 jobs "[$(no_runner 11 'Nix (aarch64-darwin)')]" 101
 annotations 11 "$shortage"
-run_script; expect "a run with more than 100 jobs is not retried" 0 "" $?
+run_script; expect "a run with more than 100 jobs is not retried" 0 "" $? "more than 100 jobs"
 
 new_case no-branch
 jobs "[$(no_runner 11 'Nix (aarch64-darwin)')]" 1
 annotations 11 "$shortage"
-run_script ""; expect "a run without a branch is not retried" 0 "" $?
+run_script ""; expect "a run without a branch is not retried" 0 "" $? "has no branch"
 
 new_case no-failed-jobs
 jobs "[$passed]" 1
-run_script; expect "a run with no failed jobs is left alone" 0 "" $?
+run_script; expect "a run with no failed jobs is left alone" 0 "" $? "No failed jobs found"
 
 new_case odd-job-name
 jobs "[{\"id\": 11, \"name\": \"Nix\\n12 cancelled no-runner|x\", \"conclusion\": \"cancelled\", \"runner_name\": \"\"}]" 1
 annotations 11 "$shortage"
 run_script; expect "a job name with a line break and separators doesn't change what is read" 0 "POST repos/archcorsair/lemonup/actions/jobs/11/rerun" $?
+
+new_case blank-annotations
+jobs "[$(no_runner 11 'Nix (aarch64-darwin)')]" 1
+printf ' ' > "$fixtures/repos_archcorsair_lemonup_check-runs_11_annotations.json"
+run_script; expect "a blank answer for annotations stops with an error, not a retry" 1 "" $?
+
+new_case blank-runs
+jobs "[$(no_runner 11 'Nix (aarch64-darwin)')]" 1
+annotations 11 "$shortage"
+printf ' ' > "$fixtures/repos_archcorsair_lemonup_actions_workflows_7_runs.json"
+run_script; expect "a blank answer for newer runs stops with an error, not a retry" 1 "" $?
 
 new_case run-request-fails
 rm "$fixtures/repos_archcorsair_lemonup_actions_runs_100.json"

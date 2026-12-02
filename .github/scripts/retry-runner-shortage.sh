@@ -12,6 +12,15 @@ set -euo pipefail
 
 hosted_shortage="The job was not acquired by Runner of type hosted even after multiple attempts"
 
+# Stops unless $1 is a whole number, so an odd answer never reads as a count.
+count() {
+  if ! [[ "$1" =~ ^[0-9]+$ ]]; then
+    echo "GitHub gave an answer that couldn't be read, so nothing is retried." >&2
+    exit 1
+  fi
+  echo "$1"
+}
+
 if [ -z "$HEAD_BRANCH" ]; then
   echo "The run has no branch, so it is not retried."
   exit 0
@@ -27,7 +36,7 @@ if [ "$attempt" != "1" ] || [ "$status" != "completed" ]; then
 fi
 
 jobs=$(gh api "repos/$REPO/actions/runs/$RUN_ID/attempts/1/jobs?per_page=100")
-if [ "$(jq '.total_count // (.jobs | length)' <<< "$jobs")" -gt 100 ]; then
+if [ "$(count "$(jq '.total_count // (.jobs | length)' <<< "$jobs")")" -gt 100 ]; then
   echo "Run $RUN_ID has more than 100 jobs, so it is not retried."
   exit 0
 fi
@@ -48,8 +57,8 @@ while read -r job_id conclusion runner; do
     exit 0
   fi
   annotations=$(gh api "repos/$REPO/check-runs/$job_id/annotations" < /dev/null)
-  shortage=$(jq --arg msg "$hosted_shortage" \
-    '[.[] | select(.annotation_level == "failure" and .message == $msg)] | length' <<< "$annotations")
+  shortage=$(count "$(jq --arg msg "$hosted_shortage" \
+    '[.[] | select(.annotation_level == "failure" and .message == $msg)] | length' <<< "$annotations")")
   if [ "$shortage" -eq 0 ]; then
     echo "Job $job_id was cancelled for another reason, so the run is not retried."
     exit 0
@@ -64,8 +73,8 @@ done <<< "$rows"
 # listed. Checked last to keep the gap before the re-run short.
 runs=$(gh api -X GET "repos/$REPO/actions/workflows/$WORKFLOW_ID/runs" \
   -f branch="$HEAD_BRANCH" -f created=">=$CREATED_AT" -F per_page=100)
-newer=$(jq --argjson id "$RUN_ID" --arg repo "$HEAD_REPO" \
-  '[.workflow_runs[] | select(.id > $id and (.head_repository.full_name // "") == $repo)] | length' <<< "$runs")
+newer=$(count "$(jq --argjson id "$RUN_ID" --arg repo "$HEAD_REPO" \
+  '[.workflow_runs[] | select(.id > $id and (.head_repository.full_name // "") == $repo)] | length' <<< "$runs")")
 if [ "$newer" -gt 0 ]; then
   echo "A newer run exists for the same branch, so run $RUN_ID is not retried."
   exit 0
