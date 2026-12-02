@@ -153,9 +153,18 @@ struct WagoAddonSummaryRaw {
     download_count: Option<u64>,
     releases: Option<WagoReleases>,
     recent_release: Option<WagoReleases>,
-    /// The addon's picture, when its author gave one.
-    #[serde(default)]
-    thumbnail_image: Option<String>,
+    /// The addon's picture, when its author gave one: `None` when the answer left the field
+    /// out, `Some(None)` when it said there is none.
+    #[serde(default, deserialize_with = "present")]
+    thumbnail_image: Option<Option<String>>,
+}
+
+/// A field that was in the answer, even as `null`.
+fn present<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer).map(Some)
 }
 
 /// What Wago.io said about addons' pictures this run, by addon id and by the slug in its
@@ -176,8 +185,11 @@ pub(crate) fn known_picture(id_or_slug: &str) -> Option<Option<String>> {
 }
 
 fn note_picture(raw: &WagoAddonSummaryRaw) {
-    let picture = raw
-        .thumbnail_image
+    // An answer without the field says nothing about the picture.
+    let Some(picture) = &raw.thumbnail_image else {
+        return;
+    };
+    let picture = picture
         .as_deref()
         .map(str::trim)
         .filter(|url| url.starts_with("https://"))
@@ -1876,7 +1888,8 @@ mod tests {
         let popular = br#"{"data":[
             {"id":"pictureid1","display_name":"Pictured","website_url":"https://addons.wago.io/addons/pictured-slug","thumbnail_image":"https://media.wago.io/pictured.png"},
             {"id":"plainid2","display_name":"Plain","thumbnail_image":null},
-            {"id":"unsafeid3","display_name":"Unsafe","thumbnail_image":"http://media.wago.io/unsafe.png"}
+            {"id":"unsafeid3","display_name":"Unsafe","thumbnail_image":"http://media.wago.io/unsafe.png"},
+            {"id":"silentid5","display_name":"Silent"}
         ]}"#;
         super::parse_popular(popular).expect("popular list");
         let picture = Some(Some("https://media.wago.io/pictured.png".to_string()));
@@ -1885,8 +1898,9 @@ mod tests {
         // Wago.io said there is none, or gave an address that isn't https: no picture.
         assert_eq!(super::known_picture("plainid2"), Some(None));
         assert_eq!(super::known_picture("unsafeid3"), Some(None));
-        // Not answered about yet.
+        // Not answered about yet, or the answer left the picture out.
         assert_eq!(super::known_picture("neveraskedid4"), None);
+        assert_eq!(super::known_picture("silentid5"), None);
     }
 
     #[test]

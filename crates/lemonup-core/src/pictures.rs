@@ -64,10 +64,15 @@ pub fn initials(name: &str) -> String {
 
 /// The first picture of every addon in WoWInterface's v3 file list, by addon
 /// id: its first full-size picture, else its first small one. Addons without
-/// any are left out, and so is anything that isn't a list of addons.
-pub fn wowi_pictures(json: &[u8]) -> HashMap<String, String> {
+/// any are left out. An error when the list isn't a list of addons, or is empty:
+/// that says nothing about any addon's picture.
+pub fn wowi_pictures(json: &[u8]) -> Result<HashMap<String, String>, String> {
+    let unreadable = || "WoWInterface sent a file list LemonUp can't read".to_string();
     let Ok(serde_json::Value::Array(items)) = serde_json::from_slice(json) else {
-        return HashMap::new();
+        return Err(unreadable());
+    };
+    if items.is_empty() {
+        return Err(unreadable());
     };
     let mut pictures = HashMap::new();
     for item in &items {
@@ -85,15 +90,16 @@ pub fn wowi_pictures(json: &[u8]) -> HashMap<String, String> {
             pictures.insert(id, url);
         }
     }
-    pictures
+    Ok(pictures)
 }
 
-/// The square logo of the TukUI addon `slug` in TukUI's addon list.
-pub fn tukui_logo(json: &[u8], slug: &str) -> Option<String> {
-    let serde_json::Value::Array(addons) = serde_json::from_slice(json).ok()? else {
-        return None;
+/// The square logo of the TukUI addon `slug` in TukUI's addon list, `None` when it has
+/// none. An error when the list isn't a list of addons.
+pub fn tukui_logo(json: &[u8], slug: &str) -> Result<Option<String>, String> {
+    let Ok(serde_json::Value::Array(addons)) = serde_json::from_slice(json) else {
+        return Err("TukUI sent an addon list LemonUp can't read".to_string());
     };
-    addons
+    Ok(addons
         .iter()
         .find(|addon| {
             addon
@@ -101,7 +107,7 @@ pub fn tukui_logo(json: &[u8], slug: &str) -> Option<String> {
                 .and_then(serde_json::Value::as_str)
                 .is_some_and(|value| value.eq_ignore_ascii_case(slug))
         })
-        .and_then(|addon| addon.get("logo_square_url").and_then(web_address))
+        .and_then(|addon| addon.get("logo_square_url").and_then(web_address)))
 }
 
 /// `value` when it is an https address.
@@ -196,16 +202,28 @@ pub fn fresh(path: &Path, keep: Duration, now: SystemTime) -> bool {
     fs::metadata(path)
         .and_then(|meta| meta.modified())
         .ok()
-        .and_then(|modified| now.duration_since(modified).ok())
+        // Written after `now` (a moment later, or by a clock ahead of this one): just written.
+        .map(|modified| now.duration_since(modified).unwrap_or(Duration::ZERO))
         .is_some_and(|age| age < keep)
 }
 
 /// Writes the whole file or leaves the old one: a run that stops halfway never
 /// leaves half a picture.
 pub fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let partial = path.with_extension("partial");
-    fs::write(&partial, bytes)?;
+    let partial = partial_path(path);
+    if let Err(error) = fs::write(&partial, bytes) {
+        let _ = fs::remove_file(&partial);
+        return Err(error);
+    }
     fs::rename(&partial, path)
+}
+
+/// A file of its own to write `path` into first: two LemonUps writing the same file never
+/// write into one half-written file.
+fn partial_path(path: &Path) -> std::path::PathBuf {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    path.with_extension(format!("{}-{next}.partial", std::process::id()))
 }
 
 fn remove_if_there(path: &Path) -> io::Result<()> {
@@ -242,6 +260,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn each_write_goes_through_a_file_of_its_own() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("wowi-list.json");
+        let first = partial_path(&path);
+        let second = partial_path(&path);
+        assert_ne!(first, second);
+        assert_eq!(first.parent(), Some(dir.path()));
+        write_whole(&path, b"[]").expect("write");
+        assert_eq!(fs::read(&path).expect("read"), b"[]");
+        let left: Vec<_> = fs::read_dir(dir.path()).expect("list").collect();
+        assert_eq!(left.len(), 1);
+    }
+
+    #[test]
     fn initials_take_two_words_camel_case_or_two_letters() {
         assert_eq!(initials("Deadly Boss Mods"), "DB");
         assert_eq!(initials("ElvUI_WindTools"), "EW");
@@ -266,7 +298,7 @@ mod tests {
             {"UID":"6","UIIMGs":["http://example.com/a.png"]},
             {"UIName":"no id"}
         ]"#;
-        let pictures = wowi_pictures(json);
+        let pictures = wowi_pictures(json).expect("a list");
         assert_eq!(
             pictures.get("29").map(String::as_str),
             Some("https://cdn-wow.mmoui.com/preview/pvw29.jpg")
@@ -279,8 +311,10 @@ mod tests {
         // Only https addresses are taken.
         assert!(!pictures.contains_key("6"));
         assert_eq!(pictures.len(), 2);
-        assert!(wowi_pictures(b"{\"ERROR\":\"x\"}").is_empty());
-        assert!(wowi_pictures(b"not json").is_empty());
+        // An error page, a broken download or an empty list says nothing about pictures.
+        assert!(wowi_pictures(b"{\"ERROR\":\"x\"}").is_err());
+        assert!(wowi_pictures(b"not json").is_err());
+        assert!(wowi_pictures(b"[]").is_err());
     }
 
     #[test]
@@ -291,12 +325,14 @@ mod tests {
             {"slug":"tukui","logo_square_url":""}
         ]"#;
         assert_eq!(
-            tukui_logo(json, "ElvUI").as_deref(),
-            Some("https://storage.tukui.org/ElvUI-Logo-Square.png")
+            tukui_logo(json, "ElvUI"),
+            Ok(Some(
+                "https://storage.tukui.org/ElvUI-Logo-Square.png".to_string()
+            ))
         );
-        assert_eq!(tukui_logo(json, "tukui"), None);
-        assert_eq!(tukui_logo(json, "other"), None);
-        assert_eq!(tukui_logo(b"{}", "elvui"), None);
+        assert_eq!(tukui_logo(json, "tukui"), Ok(None));
+        assert_eq!(tukui_logo(json, "other"), Ok(None));
+        assert!(tukui_logo(b"{}", "elvui").is_err());
     }
 
     #[test]
@@ -335,6 +371,13 @@ mod tests {
                 stale: true
             }
         );
+
+        // Read with a time from just before it was written: still fresh.
+        assert!(fresh(
+            &store.dir().join("wago-a.img"),
+            PICTURE_KEEP,
+            now - Duration::from_secs(5)
+        ));
 
         // The author took the picture away.
         store.write_missing("wago-a").expect("missing");

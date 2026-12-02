@@ -380,6 +380,9 @@ impl App {
                     pictures::Support::Kitty => {
                         "pictures from Wago.io, WoWInterface, TukUI and GitHub".to_string()
                     }
+                    pictures::Support::NotAsked => {
+                        "pictures show from the next start once turned on".to_string()
+                    }
                     pictures::Support::Multiplexer => {
                         "off, because pictures don't show inside tmux or screen".to_string()
                     }
@@ -565,11 +568,13 @@ impl App {
             }
             ConfigField::AddonPictures => {
                 let mut text = String::from(
-                    "Shows the picture an addon's author gave it, from Wago.io, WoWInterface, \
-                     TukUI or GitHub, in Details, Install and the lists. An addon without one \
-                     shows its initials in a box.",
+                    "Shows each addon's picture from Wago.io, WoWInterface or TukUI (for \
+                     GitHub, its owner's) in Details, Install and the lists. An addon without \
+                     one shows its initials in a box.",
                 );
-                if self.pictures.support() != pictures::Support::Kitty {
+                if self.pictures.support() == pictures::Support::NotAsked {
+                    text.push_str(" Turned on, pictures show from the next start.");
+                } else if self.pictures.support() != pictures::Support::Kitty {
                     text.push_str(
                         " It is off now: pictures need a terminal that draws kitty graphics, \
                          such as Ghostty, and don't show inside tmux or screen.",

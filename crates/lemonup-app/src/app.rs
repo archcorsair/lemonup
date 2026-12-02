@@ -7936,9 +7936,14 @@ impl App {
         self.ui_theme.finish_frame(frame.buffer_mut());
     }
 
-    /// Asks the terminal whether it draws pictures. Once, after the terminal starts.
+    /// Asks the terminal whether it draws pictures. Once, after the terminal starts, and only
+    /// when pictures are on: turned off, LemonUp sends the terminal nothing about them.
     pub fn detect_pictures(&mut self) {
-        self.pictures.detect(|name| std::env::var(name).ok());
+        if self.config_pane.draft.addon_pictures {
+            self.pictures.detect(|name| std::env::var(name).ok());
+        } else {
+            self.pictures.skip_detect();
+        }
     }
 
     /// Whether addons show pictures: the terminal draws them and the setting is on.
@@ -7987,7 +7992,10 @@ impl App {
             ConfigField::Theme => display.no_color,
             ConfigField::SimpleSymbols => !display.utf8,
             ConfigField::TerminalProgress => !display.progress_bar,
-            ConfigField::AddonPictures => self.pictures.support() != pictures::Support::Kitty,
+            ConfigField::AddonPictures => !matches!(
+                self.pictures.support(),
+                pictures::Support::Kitty | pictures::Support::NotAsked
+            ),
             _ => false,
         }
     }
@@ -8665,6 +8673,12 @@ impl App {
             ConfigField::SimpleSymbols => on_off(draft.simple_symbols || !display.utf8).to_string(),
             ConfigField::TerminalProgress => {
                 on_off(draft.terminal_progress && display.progress_bar).to_string()
+            }
+            ConfigField::AddonPictures
+                if draft.addon_pictures
+                    && self.pictures.support() == pictures::Support::NotAsked =>
+            {
+                "On next start".to_string()
             }
             ConfigField::AddonPictures => {
                 on_off(draft.addon_pictures && self.pictures.support() == pictures::Support::Kitty)

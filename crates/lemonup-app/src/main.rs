@@ -9,6 +9,7 @@ mod find;
 mod github;
 mod http;
 mod install_run;
+mod kitty;
 mod lemonup_release;
 mod onboarding;
 mod output;

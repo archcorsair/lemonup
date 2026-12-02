@@ -87,6 +87,30 @@ fn settings_has_an_addon_pictures_row_that_is_off_where_the_terminal_cant_show_t
 }
 
 #[test]
+fn pictures_off_at_start_leave_the_terminal_unasked_and_turn_on_from_the_next_start() {
+    let mut app = app_for_tests(ShellMode::Dashboard);
+    app.config_pane.draft.addon_pictures = false;
+    // Off: the terminal isn't asked (which would write to it and read its answer here).
+    app.detect_pictures();
+    assert_eq!(app.pictures.support(), Support::NotAsked);
+    assert!(!app.look_setting_forced(ConfigField::AddonPictures));
+    assert_eq!(
+        app.look_value_text(&app.config_pane.draft, ConfigField::AddonPictures),
+        "Off"
+    );
+    app.config_pane.draft.addon_pictures = true;
+    assert_eq!(
+        app.look_value_text(&app.config_pane.draft, ConfigField::AddonPictures),
+        "On next start"
+    );
+    assert!(!app.pictures_on());
+    open_overlay(&mut app, DetailMode::Config, OverlayKind::Config);
+    select_config_field(&mut app, ConfigField::AddonPictures);
+    let narrow = render_rows(&mut app, 80, 24).join("\n");
+    assert!(narrow.contains("from the next start"), "{narrow}");
+}
+
+#[test]
 fn the_addon_list_shows_a_picture_before_each_name_only_while_pictures_are_on() {
     // Without pictures the name starts after the gutter.
     let mut plain = app_for_tests(ShellMode::Dashboard);

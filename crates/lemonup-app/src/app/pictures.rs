@@ -18,10 +18,9 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Cursor;
-use std::sync::Arc;
-use std::time::SystemTime;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
 use image::DynamicImage;
 use lemonup_core::pictures::{
@@ -30,14 +29,13 @@ use lemonup_core::pictures::{
 };
 use lemonup_core::{GameFlavor, SourceKind};
 use ratatui::buffer::Buffer;
-use ratatui::layout::{Rect, Size};
+use ratatui::layout::Rect;
 use ratatui::style::Style;
+use ratatui::text::Line;
 use ratatui::widgets::{Block, BorderType, Widget};
-use ratatui_image::picker::{Picker, ProtocolType};
-use ratatui_image::protocol::Protocol;
-use ratatui_image::{FilterType, Image, Resize};
 use tokio::sync::{OnceCell, mpsc};
 
+use crate::kitty::{self, CellSize};
 use crate::source_error::SourceError;
 use crate::source_limits::SourceLimits;
 use crate::theme::ColorRoles;
@@ -48,12 +46,21 @@ pub(super) const DETAILS_PICTURE_ROWS: u16 = 6;
 pub(super) const PREVIEW_PICTURE: (u16, u16) = (14, 6);
 /// The columns a row's picture takes before the name, with its gap.
 pub(super) const ROW_PICTURE_COLUMNS: u16 = 3;
-/// Pictures are cut down to this many pixels across once, when downloaded.
-const KEPT_PIXELS: u32 = 640;
+/// Pictures are cut down to this many pixels across: more than the biggest place they are
+/// drawn needs, even with a Retina screen's cells.
+const KEPT_PIXELS: u32 = 320;
 /// A download bigger than this is no picture.
 const MAX_DOWNLOAD_BYTES: usize = 8 * 1024 * 1024;
+/// WoWInterface's file list is far smaller than this; a bigger answer isn't it.
+const MAX_LIST_BYTES: usize = 64 * 1024 * 1024;
 /// Drawn pictures kept for the terminal at once; past this they are made again.
 const MAX_PROTOCOLS: usize = 256;
+/// Pictures kept in memory at once; past this the ones drawn longest ago go, and come back
+/// from disk when shown again.
+const MAX_READY: usize = 200;
+/// How long a picture that couldn't be had (no connection, a paused source) waits before
+/// it is asked for again.
+const RETRY_AFTER: Duration = Duration::from_secs(5 * 60);
 /// What a picture's cells hold until the end of the frame. Anything drawn over them later in
 /// the frame (a menu, a question) replaces it, and the picture then stays off. Never reaches
 /// the terminal: each one becomes the picture or a blank.
@@ -125,6 +132,8 @@ pub(crate) enum PictureSize {
 pub(crate) enum Support {
     /// Not asked: the terminal wasn't started (tests, CLI).
     Unknown,
+    /// Not asked because pictures were off at start: turning them on takes a new start.
+    NotAsked,
     Kitty,
     /// Inside tmux or screen, which LemonUp doesn't ask to pass pictures on.
     Multiplexer,
@@ -146,10 +155,16 @@ pub(super) struct Placement {
 #[derive(Default)]
 struct State {
     loading: HashSet<String>,
-    /// No picture: the source has none, or it couldn't be had this run.
+    /// No picture: the source has none, or what it gave isn't a picture.
     missing: HashSet<String>,
+    /// Couldn't be had, and when: asked for again after `RETRY_AFTER`.
+    failed: HashMap<String, Instant>,
     ready: HashMap<String, Arc<DynamicImage>>,
-    protocols: HashMap<(String, u16, u16), Protocol>,
+    /// The frame each ready picture was last drawn in, to know which go first.
+    drawn: HashMap<String, u64>,
+    frames: u64,
+    /// Pictures made for an area's size, each sent to the terminal once.
+    protocols: HashMap<(String, u16, u16), kitty::Picture>,
 }
 
 #[derive(Default)]
@@ -159,12 +174,44 @@ struct FrameQueue {
     covers: Vec<Rect>,
 }
 
-/// A picture that finished loading, or `None` when there is none.
-type Loaded = (String, Option<DynamicImage>);
+/// What loading a picture came to.
+enum Outcome {
+    Picture(DynamicImage),
+    /// The source says it has none, or what it gave isn't a picture.
+    None,
+    /// It couldn't be had now: try again later.
+    Failed,
+}
+
+type Loaded = (String, Outcome);
+
+/// Sends a load's outcome, or `Failed` when the load ended without one (it panicked), so its
+/// picture never stays on its way.
+struct Report {
+    tx: mpsc::UnboundedSender<Loaded>,
+    key: Option<String>,
+}
+
+impl Report {
+    fn send(mut self, outcome: Outcome) {
+        if let Some(key) = self.key.take() {
+            let _ = self.tx.send((key, outcome));
+        }
+    }
+}
+
+impl Drop for Report {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.take() {
+            let _ = self.tx.send((key, Outcome::Failed));
+        }
+    }
+}
 
 pub(crate) struct Pictures {
     support: Support,
-    picker: Option<Picker>,
+    /// The terminal's cell size, while it draws kitty pictures.
+    cell: Option<CellSize>,
     store: PictureStore,
     /// One request at a time to each source, two in all.
     limits: SourceLimits,
@@ -182,7 +229,7 @@ impl Pictures {
         let (tx, rx) = mpsc::unbounded_channel();
         Self {
             support: Support::Unknown,
-            picker: None,
+            cell: None,
             store: PictureStore::new(cache_dir),
             limits: SourceLimits::new(2, 1, 1, 1, 1),
             wago_key: None,
@@ -202,20 +249,23 @@ impl Pictures {
             self.support = Support::Multiplexer;
             return;
         }
-        match Picker::from_query_stdio() {
-            Ok(picker) if picker.protocol_type() == ProtocolType::Kitty => {
-                self.picker = Some(picker);
+        match kitty::query(&env) {
+            Some(cell) => {
+                self.cell = Some(cell);
                 self.support = Support::Kitty;
             }
-            _ => self.support = Support::NoGraphics,
+            None => self.support = Support::NoGraphics,
         }
+    }
+
+    /// Leaves the terminal unasked: pictures are off, so nothing is sent to it or read back.
+    pub(crate) fn skip_detect(&mut self) {
+        self.support = Support::NotAsked;
     }
 
     #[cfg(test)]
     pub(crate) fn assume_kitty(&mut self) {
-        let mut picker = Picker::halfblocks();
-        picker.set_protocol_type(ProtocolType::Kitty);
-        self.picker = Some(picker);
+        self.cell = Some(CellSize::GUESS);
         self.support = Support::Kitty;
     }
 
@@ -240,15 +290,34 @@ impl Pictures {
     /// Takes the pictures that arrived and starts a new frame of `size`.
     pub(crate) fn begin_frame(&self, size: (u16, u16)) {
         let mut state = self.state.borrow_mut();
-        while let Ok((key, image)) = self.rx.borrow_mut().try_recv() {
+        let state = &mut *state;
+        state.frames += 1;
+        while let Ok((key, outcome)) = self.rx.borrow_mut().try_recv() {
             state.loading.remove(&key);
-            match image {
-                Some(image) => {
+            match outcome {
+                Outcome::Picture(image) => {
+                    state.drawn.insert(key.clone(), state.frames);
                     state.ready.insert(key, Arc::new(image));
                 }
-                None => {
+                Outcome::None => {
                     state.missing.insert(key);
                 }
+                Outcome::Failed => {
+                    state.failed.insert(key, Instant::now());
+                }
+            }
+        }
+        if state.ready.len() > MAX_READY {
+            let mut by_age: Vec<(u64, String)> = state
+                .drawn
+                .iter()
+                .map(|(key, frame)| (*frame, key.clone()))
+                .collect();
+            by_age.sort();
+            for (_, key) in by_age.into_iter().take(state.ready.len() - MAX_READY / 2) {
+                state.ready.remove(&key);
+                state.drawn.remove(&key);
+                state.protocols.retain(|(drawn, _, _), _| *drawn != key);
             }
         }
         // After a resize the terminal may have let go of what it kept, so pictures go again.
@@ -338,10 +407,10 @@ impl Pictures {
     /// Places the frame's pictures that nothing covers; covered ones show their box.
     pub(crate) fn finish_frame(&self, buffer: &mut Buffer, roles: &ColorRoles) {
         let frame = std::mem::take(&mut *self.frame.borrow_mut());
-        let Some(picker) = self.picker.as_ref() else {
+        let Some(cell) = self.cell else {
             return;
         };
-        self.place_frame(frame, picker, buffer, roles);
+        self.place_frame(frame, cell, buffer, roles);
         // Held cells nothing placed (a sheet's picture cut by its edge) are blanks.
         blank(buffer.area, buffer);
     }
@@ -349,7 +418,7 @@ impl Pictures {
     fn place_frame(
         &self,
         frame: FrameQueue,
-        picker: &Picker,
+        cell: CellSize,
         buffer: &mut Buffer,
         roles: &ColorRoles,
     ) {
@@ -383,34 +452,19 @@ impl Pictures {
                 continue;
             };
             let protocol_key = (placement.key.clone(), area.width, area.height);
-            if !state.protocols.contains_key(&protocol_key) {
-                match picker.new_protocol(
-                    (*image).clone(),
-                    Size::new(area.width, area.height),
-                    Resize::Scale(Some(FilterType::Triangle)),
-                ) {
-                    Ok(protocol) => {
-                        state.protocols.insert(protocol_key.clone(), protocol);
-                    }
-                    Err(error) => {
-                        tracing::warn!(%error, "couldn't draw an addon picture");
-                        draw_box(&placement.name, area, buffer, roles, placement.size, false);
-                        continue;
-                    }
-                }
-            }
-            if let Some(protocol) = state.protocols.get(&protocol_key) {
-                let drawn = protocol.size();
-                let width = drawn.width.min(area.width);
-                let height = drawn.height.min(area.height);
-                let at = Rect::new(
-                    area.x + (area.width - width) / 2,
-                    area.y + (area.height - height) / 2,
-                    width,
-                    height,
-                );
-                Image::new(protocol).render(at, buffer);
-            }
+            let picture = state
+                .protocols
+                .entry(protocol_key)
+                .or_insert_with(|| kitty::Picture::new(&image, (area.width, area.height), cell));
+            let (width, height) = picture.cells();
+            let (width, height) = (width.min(area.width), height.min(area.height));
+            let at = Rect::new(
+                area.x + (area.width - width) / 2,
+                area.y + (area.height - height) / 2,
+                width,
+                height,
+            );
+            picture.render(at, buffer);
         }
     }
 
@@ -434,6 +488,8 @@ impl Pictures {
         };
         let mut state = self.state.borrow_mut();
         if state.ready.contains_key(&key) {
+            let frame = state.frames;
+            state.drawn.insert(key.clone(), frame);
             for y in area.top()..area.bottom() {
                 for x in area.left()..area.right() {
                     if let Some(cell) = buffer.cell_mut((x, y)) {
@@ -449,7 +505,14 @@ impl Pictures {
                 covers_before: self.frame.borrow().covers.len(),
             });
         }
-        let missing = state.missing.contains(&key);
+        if state
+            .failed
+            .get(&key)
+            .is_some_and(|at| at.elapsed() >= RETRY_AFTER)
+        {
+            state.failed.remove(&key);
+        }
+        let missing = state.missing.contains(&key) || state.failed.contains_key(&key);
         if !missing && state.loading.insert(key.clone()) {
             self.start(key, id.clone());
         }
@@ -467,9 +530,13 @@ impl Pictures {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
+        let report = Report {
+            tx,
+            key: Some(key.clone()),
+        };
         runtime.spawn(async move {
-            let image = load(&key, &id, &store, &limits, wago_key.as_deref(), flavor).await;
-            let _ = tx.send((key, image));
+            let outcome = load(&key, &id, &store, &limits, wago_key.as_deref(), flavor).await;
+            report.send(outcome);
         });
     }
 }
@@ -510,15 +577,22 @@ fn draw_box(
     match size {
         PictureSize::Row => {
             let palette = [roles.lemon, roles.amber, roles.green, roles.blue];
-            let mut hasher = DefaultHasher::new();
-            name.hash(&mut hasher);
+            // The same color for a name in every run and every build.
+            let hash = name.bytes().fold(0u32, |hash, byte| {
+                hash.wrapping_mul(31).wrapping_add(byte.into())
+            });
             let color = if loading {
                 roles.dim
             } else {
-                palette[(hasher.finish() % palette.len() as u64) as usize]
+                palette[hash as usize % palette.len()]
             };
-            let letters: String = letters.chars().take(usize::from(area.width)).collect();
-            buffer.set_string(area.x, area.y, &letters, Style::default().fg(color));
+            buffer.set_stringn(
+                area.x,
+                area.y,
+                &letters,
+                usize::from(area.width),
+                Style::default().fg(color),
+            );
         }
         PictureSize::Large => {
             // Square-ish in the middle of the area, not a wall of lines.
@@ -535,21 +609,23 @@ fn draw_box(
                     .border_style(Style::default().fg(roles.border))
                     .render(boxed, buffer);
             }
-            let letters: String = letters.chars().take(usize::from(boxed.width)).collect();
-            let x = boxed.x + boxed.width.saturating_sub(letters.chars().count() as u16) / 2;
+            let width = u16::try_from(Line::from(letters.as_str()).width()).unwrap_or(u16::MAX);
+            let width = width.min(boxed.width);
+            let x = boxed.x + (boxed.width - width) / 2;
             let y = boxed.y + boxed.height.saturating_sub(1) / 2;
             let style = if loading {
                 Style::default().fg(roles.dim)
             } else {
                 roles.muted
             };
-            buffer.set_string(x, y, &letters, style);
+            buffer.set_stringn(x, y, &letters, usize::from(width), style);
         }
     }
 }
 
-/// The picture of `id`: kept on disk, else asked of its source and downloaded. `None` when
-/// there is none, or it couldn't be had now.
+/// The picture of `id`: kept on disk, else asked of its source and downloaded. A picture
+/// kept from before stays when its source can't be read now: only an answer that says there
+/// is none takes it away.
 async fn load(
     key: &str,
     id: &PictureId,
@@ -557,45 +633,77 @@ async fn load(
     limits: &SourceLimits,
     wago_key: Option<&str>,
     flavor: GameFlavor,
-) -> Option<DynamicImage> {
+) -> Outcome {
     let kept = store.read(key, SystemTime::now());
     let old = match kept {
         Kept::Picture { bytes, stale } => {
-            let image = decode(&bytes);
-            if !stale && image.is_some() {
-                return image;
+            let image = decode(&bytes).map(smaller);
+            match image {
+                Some(image) if !stale => return Outcome::Picture(image),
+                image => image,
             }
-            image
         }
-        Kept::Missing => return None,
+        Kept::Missing => return Outcome::None,
         Kept::Nothing => None,
     };
     let source = id.source();
     let address = match find_address(id, store, limits, wago_key, flavor).await {
         Ok(address) => address,
         Err(error) => {
+            // A source that asked LemonUp to slow down is left alone for the rest of the run.
+            limits.note(source, &error);
             tracing::debug!(%key, %error, "couldn't look up an addon picture");
-            return old;
+            return old.map_or(Outcome::Failed, Outcome::Picture);
         }
     };
     let Some(address) = address else {
         if let Err(error) = store.write_missing(key) {
             tracing::debug!(%key, %error, "couldn't note a missing addon picture");
         }
-        return None;
+        return Outcome::None;
     };
     match download(&address, source, limits).await {
-        Some((image, png)) => {
+        Ok(Some((image, png))) => {
             if let Err(error) = store.write_picture(key, &png) {
                 tracing::debug!(%key, %error, "couldn't keep an addon picture");
             }
-            Some(image)
+            Outcome::Picture(image)
         }
-        None => old,
+        Ok(None) => old.map_or(Outcome::None, Outcome::Picture),
+        Err(error) => {
+            limits.note(source, &error);
+            tracing::debug!(%key, %error, "couldn't download an addon picture");
+            old.map_or(Outcome::Failed, Outcome::Picture)
+        }
     }
 }
 
-/// The address of `id`'s picture, `None` when its source has none.
+/// `image`, no bigger than LemonUp keeps pictures.
+fn smaller(image: DynamicImage) -> DynamicImage {
+    if image.width() > KEPT_PIXELS || image.height() > KEPT_PIXELS {
+        image.thumbnail(KEPT_PIXELS, KEPT_PIXELS)
+    } else {
+        image
+    }
+}
+
+/// A turn to ask `source`, once no other picture request to it runs. Refused when the
+/// source asked LemonUp to slow down, also while this one waited for its turn.
+async fn turn(
+    limits: &SourceLimits,
+    source: SourceKind,
+) -> Result<crate::source_limits::SourcePermit, SourceError> {
+    if let Some(error) = limits.skip(source) {
+        return Err(error);
+    }
+    let permit = limits.acquire(source).await;
+    match limits.skip(source) {
+        Some(error) => Err(error),
+        None => Ok(permit),
+    }
+}
+
+/// The address of `id`'s picture, `None` when its source says it has none.
 async fn find_address(
     id: &PictureId,
     store: &PictureStore,
@@ -617,13 +725,20 @@ async fn find_address(
             let Some(api_key) = wago_key else {
                 return Err(SourceError::from("no Wago.io key".to_string()));
             };
-            let _permit = limits.acquire(source).await;
+            let _turn = turn(limits, source).await?;
             crate::wago::fetch_picture(id, api_key, flavor).await
         }
         PictureId::Tukui(slug) => {
-            let _permit = limits.acquire(source).await;
-            let feed = get_bytes(crate::tukui::API_URL, source).await?;
-            Ok(tukui_logo(&feed, slug))
+            let feed = TUKUI_FEED
+                .get_or_try_init(|| async {
+                    let _turn = turn(limits, source).await?;
+                    let feed = get_bytes(crate::tukui::API_URL, source, MAX_LIST_BYTES).await?;
+                    // Read now, so a feed that can't be read is asked again next time.
+                    tukui_logo(&feed, "").map_err(SourceError::from)?;
+                    Ok::<_, SourceError>(Arc::new(feed))
+                })
+                .await?;
+            tukui_logo(feed, slug).map_err(SourceError::from)
         }
         PictureId::WowInterface(id) => {
             let pictures = wowi_list(store, limits).await?;
@@ -632,10 +747,17 @@ async fn find_address(
     }
 }
 
+/// TukUI's addon list, asked once a run at most.
+static TUKUI_FEED: OnceCell<Arc<Vec<u8>>> = OnceCell::const_new();
+
 static WOWI_PICTURES: OnceCell<Arc<HashMap<String, String>>> = OnceCell::const_new();
+/// When asking for WoWInterface's list last failed, so each of its addons doesn't download it
+/// again.
+static WOWI_FAILED: Mutex<Option<Instant>> = Mutex::new(None);
 
 /// WoWInterface's pictures of every addon, from its v3 file list (the only list with
-/// pictures), kept on disk for a day. Asked once a run at most.
+/// pictures), kept on disk for a day. Asked once a run at most. A list that can't be read is
+/// neither kept nor used: it would say every addon lost its picture.
 async fn wowi_list(
     store: &PictureStore,
     limits: &SourceLimits,
@@ -643,31 +765,62 @@ async fn wowi_list(
     WOWI_PICTURES
         .get_or_try_init(|| async {
             let file = store.file(WOWI_LIST_FILE);
-            let bytes = match std::fs::read(&file) {
-                Ok(bytes) if fresh(&file, WOWI_LIST_KEEP, SystemTime::now()) => bytes,
-                _ => {
-                    let _permit = limits.acquire(SourceKind::WowInterface).await;
-                    let bytes = get_bytes(
-                        crate::wowinterface::V3_FILE_LIST_URL,
-                        SourceKind::WowInterface,
-                    )
-                    .await?;
+            if fresh(&file, WOWI_LIST_KEEP, SystemTime::now())
+                && let Ok(bytes) = std::fs::read(&file)
+                && let Ok(pictures) = wowi_pictures(&bytes)
+            {
+                return Ok(Arc::new(pictures));
+            }
+            if WOWI_FAILED
+                .lock()
+                .ok()
+                .and_then(|failed| *failed)
+                .is_some_and(|at| at.elapsed() < RETRY_AFTER)
+            {
+                return Err(SourceError::from(
+                    "WoWInterface's file list couldn't be had a moment ago".to_string(),
+                ));
+            }
+            let source = SourceKind::WowInterface;
+            let asked = async {
+                let _turn = turn(limits, source).await?;
+                let bytes = get_bytes(
+                    crate::wowinterface::V3_FILE_LIST_URL,
+                    source,
+                    MAX_LIST_BYTES,
+                )
+                .await?;
+                // A big list: read it off the screen's thread.
+                tokio::task::spawn_blocking(move || {
+                    wowi_pictures(&bytes).map(|pictures| (pictures, bytes))
+                })
+                .await
+                .map_err(|error| SourceError::from(error.to_string()))?
+                .map_err(SourceError::from)
+            };
+            match asked.await {
+                Ok((pictures, bytes)) => {
                     if std::fs::create_dir_all(store.dir()).is_ok()
                         && let Err(error) = write_whole(&file, &bytes)
                     {
                         tracing::debug!(%error, "couldn't keep WoWInterface's file list");
                     }
-                    bytes
+                    Ok(Arc::new(pictures))
                 }
-            };
-            Ok(Arc::new(wowi_pictures(&bytes)))
+                Err(error) => {
+                    if let Ok(mut failed) = WOWI_FAILED.lock() {
+                        *failed = Some(Instant::now());
+                    }
+                    Err(error)
+                }
+            }
         })
         .await
         .cloned()
 }
 
-/// The body of a GET to a source, through its pause.
-async fn get_bytes(url: &str, source: SourceKind) -> Result<Vec<u8>, SourceError> {
+/// The body of a GET to a source, through its pause, refused past `max` bytes.
+async fn get_bytes(url: &str, source: SourceKind, max: usize) -> Result<Vec<u8>, SourceError> {
     crate::source_pause::guard(source)?;
     let client = crate::http::client_builder()
         .build()
@@ -677,54 +830,70 @@ async fn get_bytes(url: &str, source: SourceKind) -> Result<Vec<u8>, SourceError
         .send()
         .await
         .map_err(SourceError::from_reqwest)?;
-    let response = crate::http::ensure_success(response, source, SourceError::from_reqwest)?;
-    let bytes = response.bytes().await.map_err(SourceError::from_reqwest)?;
-    Ok(bytes.to_vec())
+    let mut response = crate::http::ensure_success(response, source, SourceError::from_reqwest)?;
+    let too_big = || SourceError::from(format!("{url} answered with more than {max} bytes"));
+    if response
+        .content_length()
+        .is_some_and(|length| length > max as u64)
+    {
+        return Err(too_big());
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(SourceError::from_reqwest)? {
+        bytes.extend_from_slice(&chunk);
+        if bytes.len() > max {
+            return Err(too_big());
+        }
+    }
+    Ok(bytes)
 }
 
 /// Downloads the picture at `address` and makes it small enough to keep: the picture, and
-/// the PNG to keep. `None` when it isn't a picture LemonUp can read.
+/// the PNG to keep. `Ok(None)` when it isn't a picture LemonUp can read.
 async fn download(
     address: &str,
     source: SourceKind,
     limits: &SourceLimits,
-) -> Option<(DynamicImage, Vec<u8>)> {
+) -> Result<Option<(DynamicImage, Vec<u8>)>, SourceError> {
     if !address.starts_with("https://") {
-        return None;
+        return Ok(None);
     }
-    let _permit = limits.acquire(source).await;
-    let client = crate::http::client_builder().build().ok()?;
-    let mut response = client
+    let _turn = turn(limits, source).await?;
+    crate::source_pause::guard(source)?;
+    let client = crate::http::client_builder()
+        .build()
+        .map_err(SourceError::from_reqwest)?;
+    let response = client
         .get(address)
         .send()
         .await
-        .ok()?
-        .error_for_status()
-        .ok()?;
+        .map_err(SourceError::from_reqwest)?;
+    let mut response = crate::http::ensure_success(response, source, SourceError::from_reqwest)?;
     if response
         .content_length()
         .is_some_and(|length| length > MAX_DOWNLOAD_BYTES as u64)
     {
-        return None;
+        return Ok(None);
     }
     let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.ok()? {
+    while let Some(chunk) = response.chunk().await.map_err(SourceError::from_reqwest)? {
         bytes.extend_from_slice(&chunk);
         if bytes.len() > MAX_DOWNLOAD_BYTES {
-            return None;
+            return Ok(None);
         }
     }
-    let image = decode(&bytes)?;
-    let image = if image.width() > KEPT_PIXELS || image.height() > KEPT_PIXELS {
-        image.thumbnail(KEPT_PIXELS, KEPT_PIXELS)
-    } else {
-        image
+    let Some(image) = decode(&bytes) else {
+        return Ok(None);
     };
+    let image = smaller(image);
     let mut png = Vec::new();
-    image
+    if image
         .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
-        .ok()?;
-    Some((image, png))
+        .is_err()
+    {
+        return Ok(None);
+    }
+    Ok(Some((image, png)))
 }
 
 /// A picture from PNG, JPEG, WebP or GIF bytes, within sane limits.
@@ -783,6 +952,24 @@ mod tests {
             PictureId::for_linked(SourceKind::Wago, None),
             PictureId::None
         );
+    }
+
+    #[tokio::test]
+    async fn a_source_that_asked_to_slow_down_gets_no_more_picture_requests() {
+        let limits = SourceLimits::new(2, 1, 1, 1, 1);
+        // One request waits for its turn while another is running.
+        let running = limits.acquire(SourceKind::Wago).await;
+        let waiting = turn(&limits, SourceKind::Wago);
+        // The running one is told to slow down, with no time to wait for.
+        limits.note(
+            SourceKind::Wago,
+            &SourceError::slow_down("429 Too Many Requests", None),
+        );
+        drop(running);
+        assert!(waiting.await.is_err());
+        assert!(turn(&limits, SourceKind::Wago).await.is_err());
+        // Other sources go on.
+        assert!(turn(&limits, SourceKind::Tukui).await.is_ok());
     }
 
     #[test]
@@ -855,6 +1042,99 @@ mod tests {
         assert_eq!(row(2), "   ╭────────────╮   ");
         assert_eq!(row(4), "   │     De     │   ");
         assert_eq!(row(7), "   ╰────────────╯   ");
+    }
+
+    #[test]
+    fn a_picture_that_couldnt_be_had_is_asked_for_again_later() {
+        let mut pictures = Pictures::new(std::path::Path::new("/nonexistent"));
+        pictures.assume_kitty();
+        let id = PictureId::Tukui("elvui".to_string());
+        let key = id.key().expect("key");
+        let place = |pictures: &Pictures| {
+            pictures.begin_frame((10, 2));
+            let mut buffer = Buffer::empty(Rect::new(0, 0, 10, 2));
+            let area = Rect::new(0, 0, 2, 1);
+            pictures.place(&id, "ElvUI", area, &mut buffer, &roles(), PictureSize::Row);
+        };
+        place(&pictures);
+        assert!(pictures.loading());
+        // The load failed (no connection): its initials show, and it isn't asked again yet.
+        pictures
+            .tx
+            .send((key.clone(), Outcome::Failed))
+            .expect("send");
+        place(&pictures);
+        assert!(!pictures.loading());
+        place(&pictures);
+        assert!(!pictures.loading());
+        // Once the wait is over it is asked for again, unlike a picture that isn't there.
+        let past = Instant::now()
+            .checked_sub(RETRY_AFTER)
+            .expect("an instant in the past");
+        pictures.state.borrow_mut().failed.insert(key.clone(), past);
+        place(&pictures);
+        assert!(pictures.loading());
+        pictures.tx.send((key, Outcome::None)).expect("send");
+        place(&pictures);
+        assert!(!pictures.loading());
+        pictures.state.borrow_mut().failed.clear();
+        place(&pictures);
+        assert!(!pictures.loading());
+    }
+
+    #[test]
+    fn a_load_that_ends_without_an_answer_still_ends() {
+        let pictures = Pictures::new(std::path::Path::new("/nonexistent"));
+        pictures
+            .state
+            .borrow_mut()
+            .loading
+            .insert("tukui-elvui".to_string());
+        // As when the load panics: its report is dropped unsent.
+        drop(Report {
+            tx: pictures.tx.clone(),
+            key: Some("tukui-elvui".to_string()),
+        });
+        pictures.begin_frame((10, 2));
+        assert!(!pictures.loading());
+        assert!(pictures.state.borrow().failed.contains_key("tukui-elvui"));
+    }
+
+    #[test]
+    fn pictures_drawn_longest_ago_leave_memory_first() {
+        let pictures = Pictures::new(std::path::Path::new("/nonexistent"));
+        {
+            let mut state = pictures.state.borrow_mut();
+            for index in 0..=MAX_READY {
+                let key = format!("wago-{index}");
+                state.drawn.insert(key.clone(), index as u64);
+                state
+                    .ready
+                    .insert(key, Arc::new(DynamicImage::new_rgba8(1, 1)));
+            }
+        }
+        pictures.begin_frame((10, 2));
+        let state = pictures.state.borrow();
+        assert_eq!(state.ready.len(), MAX_READY / 2);
+        assert!(state.ready.contains_key(&format!("wago-{MAX_READY}")));
+        assert!(!state.ready.contains_key("wago-0"));
+    }
+
+    #[test]
+    fn wide_initials_stay_in_their_place() {
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 10, 1));
+        buffer.set_string(3, 0, "Name", Style::default());
+        draw_box(
+            "漢字 アドオン",
+            Rect::new(0, 0, 2, 1),
+            &mut buffer,
+            &roles(),
+            PictureSize::Row,
+            false,
+        );
+        assert_eq!(buffer[(0, 0)].symbol(), "漢");
+        assert_eq!(buffer[(2, 0)].symbol(), " ");
+        assert_eq!(buffer[(3, 0)].symbol(), "N");
     }
 
     #[test]
