@@ -126,9 +126,12 @@ const IDLE_TICK_RATE: StdDuration = StdDuration::from_millis(250);
 /// How long the terminal's own progress bar stays as a job left it.
 const TERMINAL_BAR_HOLD: StdDuration = StdDuration::from_millis(500);
 const ANIMATED_TICK_RATE: StdDuration = StdDuration::from_millis(100);
-/// How long a cut version holds at its start and its end before it moves
-/// on: about two seconds of animated ticks.
-const MARQUEE_HOLD_TICKS: usize =
+/// How long a cut version waits before it starts to scroll: one second of
+/// animated ticks.
+const MARQUEE_START_TICKS: usize =
+    (StdDuration::from_secs(1).as_millis() / ANIMATED_TICK_RATE.as_millis()) as usize;
+/// How long its end holds before it jumps back: two seconds, time to read it.
+const MARQUEE_END_TICKS: usize =
     (StdDuration::from_secs(2).as_millis() / ANIMATED_TICK_RATE.as_millis()) as usize;
 const BACKUP_SPAM_GUARD_WINDOW: Duration = Duration::seconds(10);
 /// How long a done or note message stays on the status line.
@@ -19116,8 +19119,8 @@ pick = "A Pick from TukUI."
                 app.has_active_animation(),
                 "a scrolling version keeps the tick animated"
             );
-            // Holds for 2 seconds of animated ticks.
-            tick(&mut app, crate::app::MARQUEE_HOLD_TICKS - 1);
+            // Holds for 1 second of animated ticks.
+            tick(&mut app, crate::app::MARQUEE_START_TICKS - 1);
             assert_eq!(version_shown(&mut app, 0), "v1.6.0-foreve\u{2026}");
             // Then one character per tick.
             tick(&mut app, 1);
@@ -19129,12 +19132,12 @@ pick = "A Pick from TukUI."
             tick(&mut app, last - 2);
             assert_eq!(version_shown(&mut app, 0), window(last));
             assert!(window(last).ends_with("extra-long"));
-            tick(&mut app, crate::app::MARQUEE_HOLD_TICKS - 1);
+            tick(&mut app, crate::app::MARQUEE_END_TICKS - 1);
             assert_eq!(version_shown(&mut app, 0), window(last));
             // Then jumps back to the start and goes again.
             tick(&mut app, 1);
             assert_eq!(version_shown(&mut app, 0), "v1.6.0-foreve\u{2026}");
-            tick(&mut app, crate::app::MARQUEE_HOLD_TICKS);
+            tick(&mut app, crate::app::MARQUEE_START_TICKS);
             assert_eq!(version_shown(&mut app, 0), window(1));
         }
 
@@ -19182,7 +19185,7 @@ pick = "A Pick from TukUI."
 
             // It scrolls by characters, and no frame is wider than the column.
             let mut frames = vec![cut];
-            for _ in 0..crate::app::MARQUEE_HOLD_TICKS + WIDE.chars().count() {
+            for _ in 0..crate::app::MARQUEE_START_TICKS + WIDE.chars().count() {
                 tick(&mut app, 1);
                 let (frame, width) = wide_version_shown(&mut app);
                 assert!(width <= cut_width, "{frame:?} takes {width} cells");
@@ -19198,10 +19201,21 @@ pick = "A Pick from TukUI."
         }
 
         #[test]
+        fn the_selected_rows_cut_version_starts_to_scroll_after_one_second() {
+            let mut app = app_with_long_versions();
+            assert_eq!(version_shown(&mut app, 0), "v1.6.0-foreve\u{2026}");
+            // One second of animated ticks, at 100 ms each.
+            tick(&mut app, 9);
+            assert_eq!(version_shown(&mut app, 0), "v1.6.0-foreve\u{2026}");
+            tick(&mut app, 1);
+            assert_ne!(version_shown(&mut app, 0), "v1.6.0-foreve\u{2026}");
+        }
+
+        #[test]
         fn only_the_selected_row_scrolls() {
             let mut app = app_with_long_versions();
             app.search_pane.results[1].version = Some(LONG_VERSION.to_string());
-            tick(&mut app, crate::app::MARQUEE_HOLD_TICKS + 3);
+            tick(&mut app, crate::app::MARQUEE_START_TICKS + 3);
             assert_eq!(
                 version_shown(&mut app, 0),
                 LONG_VERSION.chars().skip(4).take(14).collect::<String>()
@@ -19213,7 +19227,7 @@ pick = "A Pick from TukUI."
         fn moving_the_selection_restarts_the_scroll() {
             let mut app = app_with_long_versions();
             app.search_pane.results[1].version = Some(LONG_VERSION.to_string());
-            tick(&mut app, crate::app::MARQUEE_HOLD_TICKS + 5);
+            tick(&mut app, crate::app::MARQUEE_START_TICKS + 5);
             assert_ne!(version_shown(&mut app, 0), "v1.6.0-foreve\u{2026}");
 
             app.apply(AppAction::SetSearchPaneState(app.search_pane.select_next()));
@@ -19221,7 +19235,7 @@ pick = "A Pick from TukUI."
             // The new row starts at its beginning; the old one is cut again.
             assert_eq!(version_shown(&mut app, 1), "v1.6.0-foreve\u{2026}");
             assert_eq!(version_shown(&mut app, 0), "v1.6.0-foreve\u{2026}");
-            tick(&mut app, crate::app::MARQUEE_HOLD_TICKS - 1);
+            tick(&mut app, crate::app::MARQUEE_START_TICKS - 1);
             assert_eq!(version_shown(&mut app, 1), "v1.6.0-foreve\u{2026}");
             tick(&mut app, 1);
             assert_ne!(version_shown(&mut app, 1), "v1.6.0-foreve\u{2026}");
@@ -19231,7 +19245,7 @@ pick = "A Pick from TukUI."
         fn reduce_motion_keeps_the_version_cut() {
             let mut app = app_with_long_versions();
             app.ui_theme.reduce_motion = true;
-            for ticks in [0, crate::app::MARQUEE_HOLD_TICKS, 5, 40] {
+            for ticks in [0, crate::app::MARQUEE_START_TICKS, 5, 40] {
                 tick(&mut app, ticks);
                 assert_eq!(version_shown(&mut app, 0), "v1.6.0-foreve\u{2026}");
             }
@@ -19242,7 +19256,7 @@ pick = "A Pick from TukUI."
         fn a_version_that_fits_never_scrolls_or_asks_for_animation() {
             let mut app = app_for_tests(ShellMode::Dashboard);
             open_install_results(&mut app);
-            tick(&mut app, crate::app::MARQUEE_HOLD_TICKS + 3);
+            tick(&mut app, crate::app::MARQUEE_START_TICKS + 3);
             assert_eq!(version_shown(&mut app, 0), "1.0.0");
             assert!(!app.has_active_animation());
             // Wide enough to show all of it: nothing is cut, nothing scrolls.

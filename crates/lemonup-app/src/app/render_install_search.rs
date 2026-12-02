@@ -1424,8 +1424,13 @@ impl App {
         // The scroll moves by characters. Each frame is fitted by cells, so
         // a double-width character is never cut in half.
         let steps = marquee_steps(version, width);
-        let offset =
-            lemonup_core::marquee::marquee_offset(steps + width, width, ticks, MARQUEE_HOLD_TICKS);
+        let offset = lemonup_core::marquee::marquee_offset(
+            steps + width,
+            width,
+            ticks,
+            MARQUEE_START_TICKS,
+            MARQUEE_END_TICKS,
+        );
         if offset == 0 {
             cut
         } else {
