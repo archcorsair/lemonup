@@ -837,10 +837,8 @@ impl App {
                 game,
                 index == selected,
                 name_width,
-            )]);
-            if index == selected {
-                body.focus_last();
-            }
+            )])
+            .list_row(index, index == selected);
         }
         let add_selected = selected == games.len();
         let mut add_style = Style::default().fg(roles.text);
@@ -853,10 +851,8 @@ impl App {
                 Style::default().fg(roles.lemon),
             ),
             Span::styled("Add another game…", add_style),
-        ])]);
-        if add_selected {
-            body.focus_last();
-        }
+        ])])
+        .list_row(games.len(), add_selected);
         body.footer(footer);
         body
     }

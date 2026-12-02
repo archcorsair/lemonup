@@ -1770,6 +1770,19 @@ impl App {
         body.trim_trailing_gap();
         body.footer(self.find_results_footer(results))
             .footer_at_bottom();
+        // The action is the list's last row: the footer's second line.
+        if let Some(position) = self.find_list_position(results, FindFocus::Action) {
+            body.footer_row(1, position);
+        }
+    }
+
+    /// Where `focus` is in the order the arrow keys go through the results.
+    /// `None` for a row the cursor skips.
+    fn find_list_position(&self, results: &FindResults, focus: FindFocus) -> Option<usize> {
+        results
+            .focusables(self.find_offers_search())
+            .iter()
+            .position(|each| *each == focus)
     }
 
     /// "Check failed": the sources that failed without leaving an addon
@@ -1879,8 +1892,8 @@ impl App {
             3
         };
         body.text(hanging(vec![Line::from(spans)], width, indent));
-        if cursor {
-            body.focus_last();
+        if let Some(position) = self.find_list_position(results, FindFocus::Result(index)) {
+            body.list_row(position, cursor);
         }
         notes.extend(entry.notes.iter().cloned());
         if result.label == FindLabel::Partial && selectable {
@@ -1934,8 +1947,8 @@ impl App {
             width,
             2,
         ));
-        if cursor {
-            body.focus_last();
+        if let Some(position) = self.find_list_position(results, FindFocus::Result(index)) {
+            body.list_row(position, cursor);
         }
         let lines = result
             .candidates
