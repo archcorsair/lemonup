@@ -6,11 +6,12 @@
 //! Switches (env vars, read once at start):
 //! - `LEMONUP_THUMBS`: `off`, or a comma list of `details`, `preview`, `rows`
 //!   (default: all three).
-//! - `LEMONUP_THUMB_PLACEHOLDER`: `tile` (initials on a color, default) or `box`
-//!   (an outlined box with the initials).
+//! - `LEMONUP_THUMB_PLACEHOLDER`: `box` (an outlined box with the initials, default)
+//!   or `tile` (initials on a color).
 //! - `LEMONUP_THUMB_GITHUB`: `avatar` (owner's avatar, default) or `none`.
 //! - `LEMONUP_THUMB_PROTOCOL`: force `kitty`, `sixel`, `iterm2` or `halfblocks`.
-//! - `LEMONUP_THUMB_DETAILS_ROWS`: rows the Details image takes (default 9).
+//! - `LEMONUP_THUMB_DETAILS_ROWS`: rows the Details image takes (default 6).
+//! - `LEMONUP_THUMB_ICON_PAD`: clear pixels around a row's picture (default 2).
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -105,6 +106,9 @@ pub(crate) struct Thumbs {
     pub(crate) preview: bool,
     pub(crate) rows: bool,
     pub(crate) details_rows: u16,
+    /// Clear pixels kept around a row's picture, so pictures on rows next to
+    /// each other don't touch (`LEMONUP_THUMB_ICON_PAD`, default 2).
+    icon_pad: u32,
     placeholder: PlaceholderStyle,
     github_avatars: bool,
     forced_protocol: Option<ProtocolType>,
@@ -133,8 +137,8 @@ impl Thumbs {
         let off = places.trim() == "off";
         let has = |name: &str| !off && places.split(',').any(|part| part.trim() == name);
         let placeholder = match std::env::var("LEMONUP_THUMB_PLACEHOLDER").as_deref() {
-            Ok("box") => PlaceholderStyle::Box,
-            _ => PlaceholderStyle::Tile,
+            Ok("tile") => PlaceholderStyle::Tile,
+            _ => PlaceholderStyle::Box,
         };
         let forced_protocol = match std::env::var("LEMONUP_THUMB_PROTOCOL").as_deref() {
             Ok("kitty") => Some(ProtocolType::Kitty),
@@ -146,13 +150,17 @@ impl Thumbs {
         let details_rows = std::env::var("LEMONUP_THUMB_DETAILS_ROWS")
             .ok()
             .and_then(|value| value.parse().ok())
-            .unwrap_or(9);
+            .unwrap_or(6);
         let (tx, rx) = mpsc::unbounded_channel();
         Self {
             details: has("details"),
             preview: has("preview"),
             rows: has("rows"),
             details_rows,
+            icon_pad: std::env::var("LEMONUP_THUMB_ICON_PAD")
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(2),
             placeholder,
             github_avatars: std::env::var("LEMONUP_THUMB_GITHUB").as_deref() != Ok("none"),
             forced_protocol,
@@ -241,7 +249,11 @@ impl Thumbs {
                 let protocol_key = (key.clone(), area.width, area.height);
                 if !state.protocols.contains_key(&protocol_key)
                     && let Ok(protocol) = picker.new_protocol(
-                        (*image).clone(),
+                        if icon {
+                            padded(&image, picker, area, self.icon_pad)
+                        } else {
+                            (*image).clone()
+                        },
                         Size::new(area.width, area.height),
                         Resize::Scale(Some(FilterType::Triangle)),
                     )
@@ -349,6 +361,25 @@ impl Thumbs {
             }
         }
     }
+}
+
+/// `image` fitted inside `area`'s pixels less `pad` on every side, on a clear
+/// canvas the size of `area`.
+fn padded(image: &DynamicImage, picker: &Picker, area: Rect, pad: u32) -> DynamicImage {
+    let font = picker.font_size();
+    let width = u32::from(area.width) * u32::from(font.width);
+    let height = u32::from(area.height) * u32::from(font.height);
+    let inner_width = width.saturating_sub(pad * 2).max(1);
+    let inner_height = height.saturating_sub(pad * 2).max(1);
+    let fitted = image.resize(inner_width, inner_height, FilterType::Triangle);
+    let mut canvas = DynamicImage::new_rgba8(width, height);
+    image::imageops::overlay(
+        &mut canvas,
+        &fitted,
+        i64::from((width - fitted.width()) / 2),
+        i64::from((height - fitted.height()) / 2),
+    );
+    canvas
 }
 
 /// "DB" for Deadly Boss Mods, "EW" for ElvUI_WindTools, "WA" for WeakAuras,
