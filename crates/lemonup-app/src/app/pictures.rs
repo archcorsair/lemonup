@@ -291,6 +291,12 @@ impl Pictures {
         self.state.borrow_mut().ready.insert(key, Arc::new(image));
     }
 
+    /// The Wago.io key and game the pictures are asked for.
+    #[cfg(test)]
+    pub(crate) fn source(&self) -> (Option<&str>, GameFlavor) {
+        (self.wago_key.as_deref(), self.flavor)
+    }
+
     pub(crate) fn support(&self) -> Support {
         self.support
     }

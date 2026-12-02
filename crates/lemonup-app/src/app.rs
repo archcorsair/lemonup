@@ -7922,8 +7922,16 @@ impl App {
         self.note_question_shown(Instant::now());
         self.search_marquee_live.set(false);
         self.newer_lemonup.badge_drawn.set(false);
-        let flavor = self.search_flavor();
-        self.pictures.set_source(self.wago_api_key.clone(), flavor);
+        if self.shell_mode == ShellMode::Dashboard {
+            self.pictures
+                .set_source(self.wago_api_key.clone(), self.search_flavor());
+        } else {
+            // Setup's only pictures are its preview's, and the Wago.io key typed in setup
+            // isn't saved until the end.
+            let key =
+                (self.onboarding.draft.wago_api_key.clone()).or_else(|| self.wago_api_key.clone());
+            self.pictures.set_source(key, render_setup::PREVIEW_FLAVOR);
+        }
         let area = frame.area();
         self.pictures.begin_frame((area.width, area.height));
         if self.shell_mode == ShellMode::Dashboard {
@@ -17458,8 +17466,10 @@ pick = "A Pick from TukUI."
             crate::onboarding::PreferenceField::AddonPictures
         );
 
-        // Chosen, it shows the addon list as it will look: LemonUp's own picture (its box
-        // while it loads), and addons without one by their initials.
+        // Chosen, it shows the addon list as it will look: LemonUp's own picture, then ElvUI
+        // and Dungeon Journal, each by its initials until its picture arrives. Dungeon
+        // Journal's comes from Wago.io, asked with the key typed in setup, for Forever.
+        app.onboarding.draft.wago_api_key = Some("typed-in-setup".to_string());
         let text = render_rows(&mut app, 80, 24).join("\n");
         assert!(text.contains("‹ On ›"), "{text}");
         assert!(
@@ -17467,17 +17477,21 @@ pick = "A Pick from TukUI."
             "{text}"
         );
         assert!(text.contains("LU LemonUp"), "{text}");
-        assert!(text.contains("DB Deadly Boss Mods"), "{text}");
-        assert!(text.contains("WA WeakAuras"), "{text}");
+        assert!(text.contains("EU ElvUI"), "{text}");
+        assert!(text.contains("DJ Dungeon Journal"), "{text}");
         assert!(text.contains("shows its initials."), "{text}");
+        assert_eq!(
+            app.pictures.source(),
+            (Some("typed-in-setup"), lemonup_core::GameFlavor::Forever)
+        );
 
         // Off: names only, and the answer is saved.
         press(&mut app, KeyCode::Right);
         assert!(!app.onboarding.draft.addon_pictures);
         let text = render_rows(&mut app, 80, 24).join("\n");
         assert!(text.contains("‹ Off ›"), "{text}");
-        assert!(text.contains("  Deadly Boss Mods"), "{text}");
-        assert!(!text.contains("DB Deadly Boss Mods"), "{text}");
+        assert!(text.contains("  Dungeon Journal"), "{text}");
+        assert!(!text.contains("DJ Dungeon Journal"), "{text}");
         assert!(text.contains("the list shows names only"), "{text}");
         press(&mut app, KeyCode::Enter);
         assert_eq!(app.shell_mode, ShellMode::Dashboard);
@@ -26433,7 +26447,7 @@ pick = "A Pick from TukUI."
                 let joined = render_rows(&mut app, 80, 24).join("\n");
                 assert!(joined.contains("Also set up WoW Forever"), "{joined}");
                 assert!(joined.contains("will look like this"), "{joined}");
-                assert!(joined.contains("WeakAuras"), "{joined}");
+                assert!(joined.contains("Dungeon Journal"), "{joined}");
                 assert!(
                     joined.contains("shows its initials.") || joined.contains("names only"),
                     "{joined}"

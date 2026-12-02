@@ -20,13 +20,20 @@ const BOTTOM_ROWS: u16 = 3;
 const BOX_WIDTH: usize = 96;
 /// Rows above the page's body: those above the page, then a blank, the title and a blank.
 const ABOVE_BODY_ROWS: u16 = ABOVE_PAGE_ROWS + 3;
-/// The addons in the pictures preview: LemonUp's own picture, then two shown by their
-/// initials, as addons without a picture are.
-const PREVIEW_ADDONS: [(&str, PictureId); 3] = [
-    ("LemonUp", PictureId::Sample),
-    ("Deadly Boss Mods", PictureId::None),
-    ("WeakAuras", PictureId::None),
-];
+/// The game the preview's pictures are asked for: Dungeon Journal is a Forever addon.
+pub(super) const PREVIEW_FLAVOR: GameFlavor = GameFlavor::Forever;
+
+/// The addons in the pictures preview: LemonUp's own picture, shipped with it, then two
+/// addons whose pictures come from their source like any other, ElvUI's from TukUI and
+/// Dungeon Journal's from Wago.io. Until one arrives (or offline, or without a Wago.io key)
+/// it shows its initials, as an addon without a picture does.
+fn preview_addons() -> [(&'static str, PictureId); 3] {
+    [
+        ("LemonUp", PictureId::Sample),
+        ("ElvUI", PictureId::Tukui("elvui".to_string())),
+        ("Dungeon Journal", PictureId::Wago("BKpE3yGE".to_string())),
+    ]
+}
 
 impl App {
     pub(super) fn draw_setup_frame(&mut self, frame: &mut Frame<'_>) {
@@ -68,7 +75,7 @@ impl App {
         }
         let area = frame.area();
         let x = area.x + u16::try_from(INDENT.len() + 2).unwrap_or(5);
-        for (offset, (name, id)) in PREVIEW_ADDONS.iter().enumerate() {
+        for (offset, (name, id)) in preview_addons().iter().enumerate() {
             let y = area.y + ABOVE_BODY_ROWS + first + offset as u16;
             if y + BOTTOM_ROWS >= area.bottom() || x + 2 > area.right() {
                 return;
@@ -639,7 +646,7 @@ impl App {
             "Your addon list will look like this:",
             roles.muted,
         ))];
-        for (name, _) in PREVIEW_ADDONS {
+        for (name, _) in preview_addons() {
             // Two cells for the picture and a blank, as in the addon list.
             lines.push(Line::from(vec![
                 Span::raw(if on { "     " } else { "  " }),
