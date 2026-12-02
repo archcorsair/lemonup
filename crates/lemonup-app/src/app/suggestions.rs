@@ -19,7 +19,7 @@ use ratatui::buffer::Buffer;
 use ratatui::widgets::Widget;
 
 use super::render_install_search::search_table_widths;
-use super::sheet::render_stateful;
+use super::sheet::{SheetHit, SheetTarget, render_stateful};
 use super::*;
 use crate::source_error::SourceErrorKind;
 
@@ -666,9 +666,11 @@ impl App {
 
     /// The suggestions under the box: the column headings, the sections, and while the
     /// sources haven't answered, the spinner in the room under the Picks.
-    pub(super) fn render_suggestions_list(&self, area: Rect, buffer: &mut Buffer) {
+    pub(super) fn render_suggestions_list(&self, area: Rect, buffer: &mut Buffer) -> Vec<SheetHit> {
+        // Where each suggestion is drawn, for the mouse.
+        let mut hits = Vec::new();
         if area.height == 0 {
-            return;
+            return hits;
         }
         let pane = &self.search_pane;
         let loading = pane
@@ -707,7 +709,7 @@ impl App {
             area.height.saturating_sub(2),
         );
         if body.height == 0 {
-            return;
+            return hits;
         }
         // The spinner takes the room under the Picks while the sources are
         // asked: the whole list when the game has no Picks.
@@ -781,6 +783,7 @@ impl App {
                     let Some(result) = pane.results.get(*index) else {
                         continue;
                     };
+                    hits.push(SheetHit::new(row_area, SheetTarget::Row(*index)));
                     let selected = focused && pane.selected_result == Some(*index);
                     let row =
                         self.search_result_row(result, selected, show_author, false, version_width);
@@ -821,6 +824,7 @@ impl App {
                 .alignment(Alignment::Center)
                 .render(Rect::new(room.x, line_y, room.width, 1), buffer);
         }
+        hits
     }
 }
 

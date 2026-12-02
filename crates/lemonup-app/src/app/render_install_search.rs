@@ -4,7 +4,8 @@ use ratatui::widgets::Widget;
 use super::direct_install::DirectInstallProvider;
 use super::install_marks::{RunRow, RunState};
 use super::sheet::{
-    SheetBody, SheetRoom, render_stateful, text_height, wrap_lines, wrap_lines_hanging,
+    SheetBody, SheetHit, SheetRoom, SheetTarget, render_stateful, text_height, wrap_lines,
+    wrap_lines_hanging,
 };
 use super::*;
 use crate::github::GithubTokenSource;
@@ -277,6 +278,7 @@ impl App {
             body.footer(vec![line]).footer_at_bottom();
         }
         body.widget(3, |area, buffer| self.render_search_input(area, buffer))
+            .target_last(SheetTarget::SearchBox)
             .text(vec![self.search_hint_line()])
             .gap(1);
 
@@ -333,8 +335,8 @@ impl App {
                 .saturating_add(text_height(&preview, width))
                 .saturating_add(selected_rows);
             let height = max_height.saturating_sub(fixed).max(5);
-            body.widget(height, |area, buffer| {
-                self.render_suggestions_list(area, buffer);
+            body.list_widget(height, |area, buffer| {
+                self.render_suggestions_list(area, buffer)
             })
             .focus_last();
             if !preview.is_empty() {
@@ -362,7 +364,7 @@ impl App {
         } else {
             room.max(needed.min(5))
         };
-        body.widget(results_height, |area, buffer| {
+        body.list_widget(results_height, |area, buffer| {
             self.render_search_results_list(area, buffer)
         })
         .focus_last();
@@ -1347,7 +1349,11 @@ impl App {
         ]
     }
 
-    pub(super) fn render_search_results_list(&self, area: Rect, buffer: &mut Buffer) {
+    pub(super) fn render_search_results_list(
+        &self,
+        area: Rect,
+        buffer: &mut Buffer,
+    ) -> Vec<SheetHit> {
         let pane = &self.search_pane;
         let result_count = pane.results.len();
         let focused = pane.results_focused();
@@ -1423,6 +1429,16 @@ impl App {
             .column_spacing(2);
         let mut state = TableState::default();
         render_stateful(table, table_area, buffer, &mut state);
+        // The rows start under the header and the rule.
+        let hits = (window_start..window_end)
+            .zip(table_area.y + 2..table_area.bottom())
+            .map(|(index, y)| {
+                SheetHit::new(
+                    Rect::new(table_area.x, y, table_area.width, 1),
+                    SheetTarget::Row(index),
+                )
+            })
+            .collect();
         // A rule under the header, the same as the one above the preview.
         if table_area.height > 1 {
             buffer.set_string(
@@ -1448,6 +1464,7 @@ impl App {
                 buffer,
             );
         }
+        hits
     }
 
     /// The Version column's width for every result, so it keeps its width

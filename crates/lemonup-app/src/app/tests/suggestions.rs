@@ -1119,3 +1119,46 @@ fn opening_install_again_comes_back_on_the_row_you_left() {
         left
     );
 }
+
+#[test]
+fn the_mouse_moves_through_the_lists_and_a_second_click_selects() {
+    for (width, height) in [(80, 24), (138, 36)] {
+        let mut app = suggestions_app();
+        open_install(&mut app);
+        loaded(&mut app, usual_answer());
+        super::sheet_mouse::every_row_takes_a_click(&mut app, width, height, "suggestions");
+    }
+
+    let mut app = suggestions_app();
+    open_install(&mut app);
+    loaded(&mut app, usual_answer());
+    let _ = render_rows(&mut app, 80, 24);
+    let area = |app: &App, index: usize| {
+        app.sheet_targets
+            .borrow()
+            .hits
+            .iter()
+            .find(|hit| hit.target == crate::app::sheet::SheetTarget::Row(index))
+            .map(|hit| hit.area)
+            .expect("row in sight")
+    };
+    let click = |app: &mut App, at: Rect| {
+        let messages = app.messages_for_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: at.x,
+            row: at.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        for message in messages {
+            apply_all(app, message);
+        }
+        let _ = render_rows(app, 80, 24);
+    };
+    let at = area(&app, 1);
+    click(&mut app, at);
+    assert_eq!(app.search_pane.focus, SearchFocus::Results);
+    assert_eq!(app.search_pane.selected_result, Some(1));
+    click(&mut app, at);
+    let id = app.search_pane.results[1].id.clone();
+    assert!(app.search_pane.is_marked(&id), "{id}");
+}

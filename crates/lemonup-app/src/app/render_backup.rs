@@ -44,10 +44,8 @@ impl App {
             body.text(vec![self.backup_heading_line(offset.is_none())]);
             for (index, entry) in backups.iter().enumerate() {
                 let is_selected = index == selected;
-                body.text(vec![self.backup_row_line(entry, is_selected, now, offset)]);
-                if is_selected {
-                    body.focus_last();
-                }
+                body.text(vec![self.backup_row_line(entry, is_selected, now, offset)])
+                    .list_row(index, is_selected);
             }
             body.gap(1).text(vec![self.backup_folder_line(width)]);
         }
