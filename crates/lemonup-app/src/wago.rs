@@ -200,8 +200,13 @@ impl WagoAddonSummary {
 
         Self {
             id: raw.id,
+            // Kept as Wago.io sends it: the parent folder is chosen by it. Where it is shown,
+            // it goes through `shown_source_name`.
             display_name: raw.display_name,
-            summary: raw.summary,
+            // Wago.io sends summaries with HTML entities (`&amp;`); they are only shown.
+            summary: raw
+                .summary
+                .map(|summary| lemonup_core::domain::decode_html_entities(&summary)),
             owner: raw.owner,
             authors: raw.authors.unwrap_or_default(),
             website_url: raw.website_url,
@@ -238,7 +243,7 @@ impl From<WagoAddonSummary> for WagoSearchResult {
             .and_then(|release| release.label.clone());
         Self {
             id: value.id,
-            display_name: value.display_name,
+            display_name: lemonup_core::domain::shown_source_name(&value.display_name),
             summary: value.summary,
             owner: value.owner,
             authors: value.authors,
@@ -580,7 +585,7 @@ pub(crate) async fn prepare_wago_update(
             );
         let summary = WagoUpdateSummary {
             addon_id: resolved.addon.id.clone(),
-            addon_name: resolved.addon.display_name.clone(),
+            addon_name: lemonup_core::domain::shown_source_name(&resolved.addon.display_name),
             parent_folder: tracked.folder.clone(),
             installed_folders: tracked
                 .owned_folders
@@ -742,7 +747,7 @@ fn install_downloaded_wago_addon(
         if dry_run {
             return Ok(WagoInstallSummary {
                 addon_id: addon.id.clone(),
-                addon_name: addon.display_name.clone(),
+                addon_name: lemonup_core::domain::shown_source_name(&addon.display_name),
                 parent_folder,
                 installed_folders: extracted.folders,
                 stability,
@@ -769,7 +774,7 @@ fn install_downloaded_wago_addon(
 
         Ok(WagoInstallSummary {
             addon_id: addon.id.clone(),
-            addon_name: addon.display_name.clone(),
+            addon_name: lemonup_core::domain::shown_source_name(&addon.display_name),
             parent_folder,
             installed_folders: extracted.folders,
             stability,
@@ -814,7 +819,7 @@ fn inspect_downloaded_wago_addon(
 
         Ok(WagoInstallInspection {
             addon_id: addon.id.clone(),
-            addon_name: addon.display_name.clone(),
+            addon_name: lemonup_core::domain::shown_source_name(&addon.display_name),
             parent_folder,
             installed_folders: extracted.folders,
             stability,
@@ -887,7 +892,7 @@ fn update_downloaded_wago_addon(
         if dry_run || held {
             return Ok(WagoUpdateSummary {
                 addon_id: addon.id.clone(),
-                addon_name: addon.display_name.clone(),
+                addon_name: lemonup_core::domain::shown_source_name(&addon.display_name),
                 parent_folder: tracked.folder.clone(),
                 installed_folders: extracted.folders,
                 stability,
@@ -921,7 +926,7 @@ fn update_downloaded_wago_addon(
 
         Ok(WagoUpdateSummary {
             addon_id: addon.id.clone(),
-            addon_name: addon.display_name.clone(),
+            addon_name: lemonup_core::domain::shown_source_name(&addon.display_name),
             parent_folder: tracked.folder.clone(),
             installed_folders: extracted.folders,
             stability,
@@ -1613,6 +1618,21 @@ mod tests {
         assert!(parse_popular(b"{\"error\":\"no\"}").is_err());
     }
 
+    #[test]
+    fn wago_names_and_summaries_show_without_html_codes() {
+        let popular = parse_popular(
+            br#"[{"id":"BW1","display_name":"BigWigs (Boss Timers &amp; Tools)",
+                  "summary":"Bars for Health|Rage &amp; more"}]"#,
+        )
+        .expect("popular");
+        assert_eq!(popular[0].display_name, "BigWigs (Boss Timers & Tools)");
+        // A summary is only decoded: text that looks like a color code stays.
+        assert_eq!(
+            popular[0].summary.as_deref(),
+            Some("Bars for Health|Rage & more")
+        );
+    }
+
     #[tokio::test]
     async fn the_popular_list_is_kept_a_day() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1894,7 +1914,7 @@ mod tests {
         let mut addon = sample_addon();
         addon.display_name = " |cffffd100Details!|r Damage Meter &amp; More ".to_string();
 
-        install_downloaded_wago_addon(
+        let summary = install_downloaded_wago_addon(
             &mut database,
             &addon_dir,
             &addon,
@@ -1904,6 +1924,8 @@ mod tests {
             &[],
         )
         .expect("install addon");
+        // The result names the addon without HTML or color codes.
+        assert_eq!(summary.addon_name, "Details! Damage Meter & More");
 
         let installed = database
             .get_addon_by_folder("Details")

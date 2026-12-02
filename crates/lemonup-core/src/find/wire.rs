@@ -154,7 +154,7 @@ pub fn parse_wago_match(bytes: &[u8]) -> Result<WagoAnswer, String> {
             });
             Some(WagoMatch {
                 id: raw.id.into_string(),
-                name: raw.name,
+                name: crate::domain::source_name(&raw.name).unwrap_or(raw.name),
                 website_url: raw.website_url,
                 author: raw.authors.and_then(|authors| authors.into_iter().next()),
                 modules,
@@ -221,7 +221,8 @@ pub fn parse_wowi_filelist(bytes: &[u8]) -> Result<Vec<WowiFile>, String> {
         .filter_map(|raw| {
             Some(WowiFile {
                 id: raw.id.into_string(),
-                title: raw.title,
+                // WoWInterface titles carry HTML entities (`&amp;`); keep them decoded.
+                title: crate::domain::source_name(&raw.title).unwrap_or(raw.title),
                 version: text(raw.version)?,
                 author: raw.author,
                 downloads: count(raw.downloads),
@@ -269,6 +270,25 @@ mod tests {
       {"id":"Null","name":"No folders","modules":null},
       {"id":"Empty","name":"Empty folders","modules":{}}
     ]}"#;
+
+    #[test]
+    fn wowinterface_titles_show_without_html_codes() {
+        let files = parse_wowi_filelist(
+            br#"[{"id":"25328","title":"Carbonite All in One (Retail &amp; Classic)","version":"1"}]"#,
+        )
+        .expect("file list");
+        assert_eq!(files[0].title, "Carbonite All in One (Retail & Classic)");
+    }
+
+    #[test]
+    fn wago_match_names_show_without_html_codes() {
+        let answer = parse_wago_match(
+            br#"{"addons":[{"id":"BW1","name":"BigWigs (Boss Timers &amp; Tools)",
+                 "modules":{"BigWigs":{"hash":"00"}}}]}"#,
+        )
+        .expect("parse");
+        assert_eq!(answer.matches[0].name, "BigWigs (Boss Timers & Tools)");
+    }
 
     #[test]
     fn a_wago_answer_becomes_matches_and_counts_what_it_cannot_read() {
