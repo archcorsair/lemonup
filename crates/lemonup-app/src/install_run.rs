@@ -652,10 +652,12 @@ fn spawn_prepare(
             // The engine stops listening only when it gave up on the run; the task still ends.
             let _ = started_tx.send(index);
             let prepared = prepared.await;
-            // Before the permit goes back, so an addon waiting for it knows.
+            // Before the permit goes back, so an addon waiting for it knows. The halts first:
+            // an addon skipped because the limits paused its source must already find the
+            // source limited in this run, or it would say so in place of the one that was told.
             if let Err(error) = &prepared {
-                limits.note(source, error);
                 halts.note(source, error);
+                limits.note(source, error);
             }
             drop(permit);
             (index, Turn::Prepared(prepared))
@@ -1423,6 +1425,61 @@ mod tests {
             ),
             "{finished:?}"
         );
+    }
+
+    /// On more than one thread, an addon can find its source paused the moment the pause is
+    /// written. By then the run must already know the source asked one of its addons to slow
+    /// down, so that addon is left untried.
+    #[test]
+    fn a_source_is_limited_in_the_run_before_its_pause_can_skip_an_addon() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .build()
+            .expect("runtime");
+        let limits = SourceLimits::standard();
+        let halts = Halts::default();
+        let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel::<usize>();
+        let (answer_tx, answer_rx) = tokio::sync::oneshot::channel::<()>();
+        let mut join_set = tokio::task::JoinSet::new();
+        {
+            let _context = runtime.enter();
+            spawn_prepare(
+                &mut join_set,
+                &limits,
+                &halts,
+                &started_tx,
+                0,
+                SourceKind::GitHub,
+                async move {
+                    answer_rx.await.expect("the answer");
+                    Err(SourceError::slow_down("slow down", None))
+                },
+            );
+        }
+        assert_eq!(started_rx.blocking_recv(), Some(0));
+
+        // The pause cannot be written while this is held, so the task stops right at it.
+        let writing = limits.hold_pauses();
+        answer_tx.send(()).expect("the task waits");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !halts.limited_here(SourceKind::GitHub) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            halts.limited_here(SourceKind::GitHub),
+            "the source was paused before the run knew it was limited"
+        );
+        drop(writing);
+
+        let joined = runtime.block_on(join_set.join_next());
+        assert!(
+            matches!(
+                &joined,
+                Some(Ok((0, Turn::Prepared(Err(error))))) if error.kind == SourceErrorKind::SlowDown
+            ),
+            "the task ends with what the source said"
+        );
+        assert!(limits.skip(SourceKind::GitHub).is_some());
     }
 
     /// WoWInterface and TukUI addons are asked for without a key, each from its own source.

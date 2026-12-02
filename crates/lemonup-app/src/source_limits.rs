@@ -124,6 +124,15 @@ impl SourceLimits {
             *until = Some(retry_at);
         }
     }
+
+    /// Holds off every pause of this run while the guard lives, for a test of what is known
+    /// before a pause is written.
+    #[cfg(test)]
+    pub(crate) fn hold_pauses(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<SourceKind, Option<OffsetDateTime>>> {
+        self.paused.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 #[cfg(test)]
