@@ -583,11 +583,19 @@ impl App {
                     && self
                         .search_state_lines(width.saturating_sub(SELECTED_RAIL_WIDTH).max(1))
                         .is_none();
+                // The key stands out as a pill, lit as the key line lights a
+                // key; no-break spaces keep it whole when the hint wraps.
                 let hint = wrap_lines(
-                    &[Line::from(Span::styled(
-                        "Space on a row selects it. Select several to install them together.",
-                        roles.muted,
-                    ))],
+                    &[Line::from(vec![
+                        Span::styled("Select multiple addons to install with ", roles.muted),
+                        Span::styled(
+                            "\u{a0}space\u{a0}",
+                            Style::default()
+                                .fg(roles.background)
+                                .bg(roles.lemon)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                    ])],
                     u16::try_from(room).unwrap_or(u16::MAX),
                 );
                 // Whole or not at all.

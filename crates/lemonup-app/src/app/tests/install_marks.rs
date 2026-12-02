@@ -723,7 +723,28 @@ fn the_selected_column_holds_its_place_from_the_start() {
     let before = render_rows(&mut app, 140, 30);
     let text = before.join("\n");
     assert!(text.contains("│ Selected (0)"), "{text}");
-    assert!(text.contains("Space on a row"), "{text}");
+    assert!(text.contains("Select multiple addons"), "{text}");
+    // Its key reads as a key: "space" on a lemon pill, kept whole.
+    {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut terminal = Terminal::new(TestBackend::new(140, 30)).expect("terminal");
+        terminal.draw(|frame| app.draw(frame)).expect("draw");
+        let buffer = terminal.backend().buffer().clone();
+        let pill = (0..buffer.area.height)
+            .find_map(|y| {
+                let line: String = (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol().to_string())
+                    .collect();
+                line.find("\u{a0}space\u{a0}").map(|byte| {
+                    let x = u16::try_from(line[..byte].chars().count()).expect("x");
+                    (x, y)
+                })
+            })
+            .unwrap_or_else(|| panic!("{text}"));
+        for x in pill.0..pill.0 + 7 {
+            assert_eq!(buffer[(x, pill.1)].bg, app.ui_theme.roles.lemon);
+        }
+    }
     // Selecting one fills it in, and the results' columns stay where they were.
     let result_column = |rows: &[String]| {
         rows.iter()
@@ -735,7 +756,7 @@ fn the_selected_column_holds_its_place_from_the_start() {
     let after = render_rows(&mut app, 140, 30);
     let text = after.join("\n");
     assert!(text.contains("│ Selected (1)"), "{text}");
-    assert!(!text.contains("Space on a row"), "{text}");
+    assert!(!text.contains("Select multiple addons"), "{text}");
     assert_eq!(result_column(&after), column);
     // The narrow sheet keeps its line, shown only once something is selected.
     app.search_pane.marks = Default::default();
@@ -746,7 +767,7 @@ fn the_selected_column_holds_its_place_from_the_start() {
     let hint = |app: &mut App| {
         render_rows(app, 140, 30)
             .join("\n")
-            .contains("Space on a row")
+            .contains("Select multiple addons")
     };
     assert!(hint(&mut app));
     app.search_pane.key_box = Some(Default::default());
