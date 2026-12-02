@@ -1,3 +1,3 @@
 mod sqlite;
 
-pub use sqlite::StateDatabase;
+pub use sqlite::{StateChanges, StateDatabase};

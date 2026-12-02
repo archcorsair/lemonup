@@ -98,11 +98,25 @@ impl StateDatabase {
     /// migrated, so one from before schema version 4 lists its addons without source names, and
     /// one from before version 5 without release tags.
     pub fn read_addons(path: &Path) -> Result<Vec<AddonRecord>> {
+        Ok(Self::read_addons_waiting(path, BUSY_TIMEOUT)?.unwrap_or_default())
+    }
+
+    /// Reads the addons as [`Self::read_addons`] does, for a list that is already showing
+    /// them: `None` while the file is missing or has no addons yet (being created or replaced),
+    /// never an empty list it didn't read, and it waits at most `wait` for another writer.
+    pub fn read_addons_for_refresh(
+        path: &Path,
+        wait: Duration,
+    ) -> Result<Option<Vec<AddonRecord>>> {
+        Self::read_addons_waiting(path, wait)
+    }
+
+    fn read_addons_waiting(path: &Path, wait: Duration) -> Result<Option<Vec<AddonRecord>>> {
         if !path.is_file() {
-            return Ok(Vec::new());
+            return Ok(None);
         }
         let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        connection.busy_timeout(BUSY_TIMEOUT)?;
+        connection.busy_timeout(wait)?;
         let column_or_null = |name: &'static str| -> Result<&'static str> {
             let present = connection.query_row(
                 "SELECT COUNT(*) FROM pragma_table_info('addons') WHERE name = ?1",
@@ -114,11 +128,11 @@ impl StateDatabase {
         let source_name = column_or_null("source_name")?;
         let release_tag = column_or_null("release_tag")?;
         match Self::select_addons(&connection, source_name, release_tag) {
-            Ok(addons) => Ok(addons),
+            Ok(addons) => Ok(Some(addons)),
             Err(LemonupError::Sqlite(rusqlite::Error::SqliteFailure(_, Some(message))))
                 if message.contains("no such table") =>
             {
-                Ok(Vec::new())
+                Ok(None)
             }
             Err(error) => Err(error),
         }
@@ -929,6 +943,65 @@ impl StateDatabase {
     }
 }
 
+/// Notices when the state database changes on disk: another LemonUp's commit (a CLI command
+/// next to the TUI, say), or this one's own. It only looks at the size and modification time
+/// of the database file and its write-ahead log, so it never opens the database and holds no
+/// file open: another LemonUp can still remove or replace it, on Windows too. A commit that
+/// leaves both the same size within one tick of the file system's clock (or that Windows
+/// hasn't timed yet) shows up late: at the next change, and at the latest when that LemonUp
+/// closes the database, as the last connection to close removes the log.
+#[derive(Debug)]
+pub struct StateChanges {
+    path: PathBuf,
+    seen: Option<StateStamp>,
+}
+
+/// The size and modification time of the state database file and its write-ahead log at one
+/// moment. Every commit grows or rewrites the log, and a checkpoint rewrites the file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StateStamp {
+    database: (u64, std::time::SystemTime),
+    wal: Option<(u64, std::time::SystemTime)>,
+}
+
+impl StateChanges {
+    /// Starts watching the database at `path`. What is there now counts as seen.
+    pub fn watch(path: &Path) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            seen: Self::stamp(path),
+        }
+    }
+
+    /// The database's stamp when it changed since the stamp last passed to [`Self::saw`] (or
+    /// since [`Self::watch`]); `None` when nothing changed, and while the database file is
+    /// missing or can't be looked at, so a database being replaced never reads as empty. Pass
+    /// it to [`Self::saw`] once the change has been read, so a failed read is asked again.
+    pub fn changed(&self) -> Option<StateStamp> {
+        let stamp = Self::stamp(&self.path)?;
+        (self.seen.as_ref() != Some(&stamp)).then_some(stamp)
+    }
+
+    /// Marks the database as read up to `stamp`, from [`Self::changed`].
+    pub fn saw(&mut self, stamp: StateStamp) {
+        self.seen = Some(stamp);
+    }
+
+    fn stamp(path: &Path) -> Option<StateStamp> {
+        let size_and_time = |path: &Path| {
+            let metadata = fs::metadata(path).ok()?;
+            Some((metadata.len(), metadata.modified().ok()?))
+        };
+        let database = size_and_time(path)?;
+        let mut wal = path.as_os_str().to_os_string();
+        wal.push("-wal");
+        Some(StateStamp {
+            database,
+            wal: size_and_time(Path::new(&wal)),
+        })
+    }
+}
+
 fn merge_scanned_addon(
     scanned_addon: &ScannedAddon,
     existing: Option<&AddonRecord>,
@@ -1406,7 +1479,7 @@ mod tests {
     use crate::domain::{AddonRecord, OwnedFolder, SourceKind};
     use crate::scan::ScannedAddon;
 
-    use super::StateDatabase;
+    use super::{StateChanges, StateDatabase};
     use crate::domain::{AddonKind, GameFlavor};
 
     #[test]
@@ -1452,6 +1525,66 @@ mod tests {
             .bind_addon_dir(temp.path())
             .expect("bind waits for the lock");
         release.join().expect("blocker thread");
+    }
+
+    #[test]
+    fn state_changes_reports_another_connections_change_until_it_is_read() {
+        let temp = tempdir().expect("tempdir");
+        let path = temp.path().join("state.sqlite");
+        // No database yet: nothing to report, and nothing created.
+        let mut changes = StateChanges::watch(&path);
+        assert_eq!(changes.changed(), None);
+        assert!(!path.exists());
+
+        let other = StateDatabase::open(&path).expect("open db");
+        let created = changes.changed().expect("the new database");
+        changes.saw(created);
+        assert_eq!(changes.changed(), None);
+
+        other
+            .upsert_addon(&AddonRecord::new("Bagnon", "Bagnon", SourceKind::Wago))
+            .expect("write");
+        let stamp = changes.changed().expect("a change");
+        // Until it is marked as read, the change is reported again.
+        assert_eq!(changes.changed(), Some(stamp.clone()));
+        changes.saw(stamp);
+        assert_eq!(changes.changed(), None);
+
+        // A database that is gone (being replaced, say) never reports a change.
+        drop(other);
+        fs::remove_file(&path).expect("remove");
+        assert_eq!(changes.changed(), None);
+    }
+
+    #[test]
+    fn read_addons_for_refresh_never_reads_a_database_being_made_as_empty() {
+        let temp = tempdir().expect("tempdir");
+        let path = temp.path().join("state.sqlite");
+        let wait = std::time::Duration::from_millis(100);
+        assert!(
+            StateDatabase::read_addons_for_refresh(&path, wait)
+                .expect("read")
+                .is_none()
+        );
+
+        // A file whose tables aren't made yet.
+        rusqlite::Connection::open(&path)
+            .expect("create")
+            .execute_batch("CREATE TABLE lemonup_meta (key TEXT, value TEXT);")
+            .expect("half made");
+        assert!(
+            StateDatabase::read_addons_for_refresh(&path, wait)
+                .expect("read")
+                .is_none()
+        );
+        assert!(StateDatabase::read_addons(&path).expect("read").is_empty());
+
+        fs::remove_file(&path).expect("remove");
+        StateDatabase::open(&path).expect("open db");
+        assert_eq!(
+            StateDatabase::read_addons_for_refresh(&path, wait).expect("read"),
+            Some(Vec::new())
+        );
     }
 
     #[test]

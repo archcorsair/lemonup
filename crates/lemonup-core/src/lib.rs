@@ -43,7 +43,7 @@ pub use scan::{
     scan_addons_dir_report, scan_addons_dir_with_tracked, select_toc_file,
 };
 pub use shared::{OtherGamesCheck, SharedFields, SharedSettings, SharedSettingsStore};
-pub use storage::StateDatabase;
+pub use storage::{StateChanges, StateDatabase};
 pub use toc_edit::{TocField, TocFieldValues, TocValueSource};
 pub use transfer::{
     DEFAULT_TRANSFER_FILE_NAME, ImportAnalysis, TransferAddon, TransferFile, TransferSourceKind,

@@ -38,6 +38,9 @@ pub enum AppAction {
     SkipHeldUpdates,
     SetHeldQuestionOffset(u16),
     AdvanceMotionTick,
+    /// Reloads the addon list when another LemonUp (a CLI command, say) changed the state
+    /// database since the last look.
+    ReloadIfStateChanged,
     SetFooterKeyPulse(Option<FooterKeyPulse>),
     SetInspectOverlay(bool),
     /// Scrolls the open sheet to this body row.
