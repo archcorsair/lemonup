@@ -183,8 +183,8 @@ pub(super) enum HelpWhen {
     /// The Install result the cursor is on can be installed: it is not a
     /// CurseForge-only addon or one whose repository is already linked.
     InstallableResult,
-    /// The Install result the cursor is on can be selected: it can be
-    /// installed and is not installed and linked already.
+    /// The Install result the cursor is on can be selected: a Wago.io
+    /// result, linked or not, or a known addon that can be installed.
     MarkableResult,
 }
 
@@ -667,6 +667,7 @@ static SETTINGS_HELP: HelpPage = HelpPage {
                      row such as \"Change game folder…\"",
                     K_ENTER,
                 ),
+                HelpRow::key("space", "switch on or off", &[ch(' ')]),
                 HelpRow::key("PgUp PgDn", "scroll", K_PAGE),
                 HelpRow::key("Home End  or  gg G", "top, bottom", K_ENDS_VIM),
             ],

@@ -63,6 +63,19 @@ const SELECTED_RAIL_WIDTH: u16 = 28;
 /// The narrowest sheet that shows the rail; narrower ones show a line.
 const SELECTED_RAIL_MIN_SHEET_WIDTH: u16 = 90;
 
+/// After the name of a selected addon you already have: it installs again
+/// over your copy.
+const REINSTALL_LABEL: &str = "(reinstall)";
+
+/// The preview line for a result you have a copy of that isn't linked:
+/// what enter does, or what selecting it does (`selecting`).
+fn not_linked_copy_line(selecting: Option<&str>) -> String {
+    match selecting {
+        None => "You have a copy that isn't linked. Enter replaces it with this one.".to_string(),
+        Some(when) => format!("You have a copy that isn't linked. {when}, this one replaces it."),
+    }
+}
+
 /// How many terminal cells `text` takes.
 fn cells(text: &str) -> usize {
     Span::raw(text).width()
@@ -368,11 +381,31 @@ impl App {
         if !self.selected_addons_show() {
             return None;
         }
-        let names: Vec<&str> = pane
+        // Addons you already have say they reinstall.
+        let labels: Vec<&str> = pane
             .marks
             .items()
             .iter()
-            .map(|addon| addon.name())
+            .map(|addon| {
+                if self.marked_reinstall(addon) {
+                    REINSTALL_LABEL
+                } else {
+                    ""
+                }
+            })
+            .collect();
+        let names: Vec<String> = pane
+            .marks
+            .items()
+            .iter()
+            .zip(&labels)
+            .map(|(addon, label)| {
+                if label.is_empty() {
+                    addon.name().to_string()
+                } else {
+                    format!("{} {label}", addon.name())
+                }
+            })
             .collect();
         let label = format!("Selected ({}): ", names.len());
         let room = usize::from(width).saturating_sub(cells(&label) + 2);
@@ -390,19 +423,26 @@ impl App {
         } else {
             for (index, name) in names.iter().enumerate() {
                 let next = if shown.is_empty() {
-                    (*name).to_string()
+                    name.clone()
                 } else {
                     format!("{shown}, {name}")
                 };
                 if cells(&next) + cells(&more(names.len() - index - 1)) > room {
                     if shown.is_empty() {
-                        // Even the first name is too long: cut it short.
+                        // Even the first name is too long: cut it short,
+                        // keeping its reinstall label.
                         let tail = more(names.len() - 1);
+                        let label = if labels[0].is_empty() {
+                            String::new()
+                        } else {
+                            format!(" {}", labels[0])
+                        };
                         shown = cut_with_ellipsis(
-                            name,
-                            room.saturating_sub(cells(&tail)),
+                            pane.marks.items()[0].name(),
+                            room.saturating_sub(cells(&tail) + cells(&label)),
                             self.ui_theme.symbols.ellipsis,
                         );
+                        shown.push_str(&label);
                         shown.push_str(&tail);
                     } else {
                         shown.push_str(&more(names.len() - index));
@@ -455,9 +495,13 @@ impl App {
             .flatten()
             .map(|result| result.id.as_str());
         for addon in &items[..shown] {
+            // Addons you already have say they reinstall, after the name.
+            let label = self
+                .marked_reinstall(addon)
+                .then(|| format!(" {REINSTALL_LABEL}"));
             let name = cut_with_ellipsis(
                 addon.name(),
-                room.saturating_sub(2),
+                room.saturating_sub(2 + label.as_deref().map_or(0, cells)),
                 self.ui_theme.symbols.ellipsis,
             );
             let name = if cursor_id == Some(addon.id()) {
@@ -465,7 +509,11 @@ impl App {
             } else {
                 Span::raw(name)
             };
-            lines.push(Line::from(vec![Span::styled("● ", lemon), name]));
+            let mut spans = vec![Span::styled("● ", lemon), name];
+            if let Some(label) = label {
+                spans.push(Span::styled(label, self.ui_theme.roles.muted));
+            }
+            lines.push(Line::from(spans));
         }
         if shown < items.len() {
             lines.push(Line::from(Span::styled(
@@ -926,17 +974,34 @@ impl App {
                     "Needs your answer".to_string(),
                     Style::default().fg(roles.lemon),
                 ),
+                // An addon you already have says it reinstalls, from the start.
+                RunState::Waiting if row.reinstall => ("○", muted, "Reinstall".to_string(), muted),
                 RunState::Waiting => ("○", muted, String::new(), muted),
                 RunState::Installing => (
                     self.spinner_frame(),
                     Style::default().fg(roles.lemon),
-                    format!("Installing{}", symbols.ellipsis),
+                    format!(
+                        "{}{}",
+                        if row.reinstall {
+                            "Reinstalling"
+                        } else {
+                            "Installing"
+                        },
+                        symbols.ellipsis
+                    ),
                     Style::default().fg(roles.lemon),
                 ),
                 RunState::Installed(warning) => (
                     symbols.done,
                     Style::default().fg(roles.green),
-                    warning.clone().unwrap_or_else(|| "Installed".to_string()),
+                    warning.clone().unwrap_or_else(|| {
+                        if row.reinstall {
+                            "Reinstalled"
+                        } else {
+                            "Installed"
+                        }
+                        .to_string()
+                    }),
                     if warning.is_some() {
                         Style::default().fg(roles.amber)
                     } else {
@@ -1428,8 +1493,10 @@ impl App {
             .or_else(|| result.authors.first().map(String::as_str))
             .unwrap_or("");
         // The cursor's bar, then the dot of a marked row, or a check for
-        // an addon you already have. A not linked copy can be marked,
-        // and then the dot wins; its preview says you have a copy.
+        // an addon you already have. Wago.io addons you have, linked or
+        // not, can be marked, and then the dot wins; the Selected rail or
+        // line says which ones reinstall, and the preview says you have
+        // a copy.
         let marked = pane.is_marked(&result.id);
         let installed = match pane.known_entry(result) {
             Some(addon) => self.linked_known_addon(addon),
@@ -1523,8 +1590,13 @@ impl App {
         // The scroll moves by characters. Each frame is fitted by cells, so
         // a double-width character is never cut in half.
         let steps = marquee_steps(version, width);
-        let offset =
-            lemonup_core::marquee::marquee_offset(steps + width, width, ticks, MARQUEE_HOLD_TICKS);
+        let offset = lemonup_core::marquee::marquee_offset(
+            steps + width,
+            width,
+            ticks,
+            MARQUEE_START_TICKS,
+            MARQUEE_END_TICKS,
+        );
         if offset == 0 {
             cut
         } else {
@@ -1585,18 +1657,38 @@ impl App {
         if let Some(summary) = result.summary.as_deref().filter(|text| !text.is_empty()) {
             lines.push(Line::from(summary.to_string()));
         }
-        match self.installed_copy(result) {
-            Some(InstalledCopy { linked: true }) => lines.push(Line::from(Span::styled(
-                "You already have this one. Enter reinstalls it over your copy.",
-                muted,
-            ))),
-            Some(InstalledCopy { linked: false }) => lines.push(Line::from(Span::styled(
-                "You have a copy that isn't linked. Enter replaces it with this one.",
-                muted,
-            ))),
-            None => {}
+        // With addons selected, enter installs those, so the line says what
+        // selecting this one does instead.
+        let selecting = self.selecting_says(result);
+        let text = match self.installed_copy(result) {
+            Some(InstalledCopy { linked: true }) => Some(format!(
+                "You already have this one. {}",
+                selecting.map_or_else(
+                    || "Enter reinstalls it over your copy.".to_string(),
+                    |when| format!("{when}, it reinstalls over your copy."),
+                )
+            )),
+            Some(InstalledCopy { linked: false }) => Some(not_linked_copy_line(selecting)),
+            None => None,
+        };
+        if let Some(text) = text {
+            lines.push(Line::from(Span::styled(text, muted)));
         }
         lines
+    }
+
+    /// With addons selected, enter installs those, so a preview says what
+    /// selecting `result` does: "Selected" when it is, "If you select it"
+    /// when it isn't. None when nothing is selected and enter acts on it.
+    fn selecting_says(&self, result: &WagoSearchResult) -> Option<&'static str> {
+        let pane = &self.search_pane;
+        if pane.marks.is_empty() {
+            None
+        } else if pane.is_marked(&result.id) {
+            Some("Selected")
+        } else {
+            Some("If you select it")
+        }
     }
 
     /// Whether a result is already in the addon list: linked to it on
@@ -1634,8 +1726,13 @@ impl App {
         }
         lines.push(Line::from(Span::styled(link, muted)));
         if !self.linked_known_addon(addon) && self.not_linked_named(&addon.name) {
+            // With addons selected, enter installs those.
+            let selecting = self
+                .search_pane
+                .selected_result()
+                .and_then(|result| self.selecting_says(result));
             lines.push(Line::from(Span::styled(
-                "You have a copy that isn't linked. Enter replaces it with this one.",
+                not_linked_copy_line(selecting),
                 muted,
             )));
         }
