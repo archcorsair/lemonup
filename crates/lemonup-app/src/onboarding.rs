@@ -3,6 +3,9 @@
 //! Step 1 searches on its own first. What it finds is listed by game
 //! version with an addon count; when it finds nothing it offers plain
 //! choices, one of them a folder box that takes any folder of the game.
+//!
+//! Once the game is set up, "Set up another game?" lists the other games
+//! the search found, when no game uses them yet.
 
 use std::path::{Path, PathBuf};
 
@@ -51,8 +54,7 @@ impl OnboardingStep {
     }
 }
 
-/// The rows step 3 shows: settings worded as the Settings sheet words them,
-/// and, when two games were found, whether to set up the other.
+/// The rows step 3 shows: settings worded as the Settings sheet words them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreferenceField {
     Theme,
@@ -60,9 +62,6 @@ pub enum PreferenceField {
     AddonPictures,
     BackupWtf,
     BackupRetention,
-    /// "Also set up <other game>". Shown only when the other game was found
-    /// and no game uses it yet.
-    AlsoSetUp,
 }
 
 impl PreferenceField {
@@ -75,7 +74,6 @@ impl PreferenceField {
             Self::AddonPictures => "Addon icons",
             Self::BackupWtf => "Back up my game settings before updates",
             Self::BackupRetention => "Backups to keep",
-            Self::AlsoSetUp => "Also set up my other game",
         }
     }
 }
@@ -108,6 +106,39 @@ impl FoundState {
     /// The selected install; `None` on "Somewhere else…".
     pub fn selected_install(&self) -> Option<&FoundInstall> {
         self.installs.get(self.selected)
+    }
+}
+
+/// "Set up another game?": the other games the search found that no game
+/// uses yet, shown once Setup has set up the first one. Nothing is marked
+/// until the person marks it: a game set up by accident has to be removed
+/// again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MoreGamesState {
+    pub installs: Vec<FoundInstall>,
+    /// Whether each install is marked, in the order of `installs`.
+    pub marked: Vec<bool>,
+    pub selected: usize,
+}
+
+impl MoreGamesState {
+    /// The AddOns folders of the marked games, in the order shown.
+    pub fn marked_dirs(&self) -> Vec<PathBuf> {
+        self.installs
+            .iter()
+            .zip(&self.marked)
+            .filter(|(_, marked)| **marked)
+            .map(|(install, _)| install.addons_dir.clone())
+            .collect()
+    }
+
+    pub fn marked_count(&self) -> usize {
+        self.marked.iter().filter(|marked| **marked).count()
+    }
+
+    /// Whether the row the cursor is on is marked.
+    pub fn selected_is_marked(&self) -> bool {
+        self.marked.get(self.selected).copied().unwrap_or(false)
     }
 }
 
@@ -179,13 +210,9 @@ pub struct OnboardingState {
     /// The Wago.io key box on step 2; its text is the draft's key.
     pub key_box: TextInput,
     pub preference: PreferenceField,
-    /// The AddOns folder of the other game, when step 3 offers to set it up
-    /// too: Setup found both Retail and WoW Forever and no game uses the
-    /// other one yet.
-    pub other_game: Option<PathBuf>,
-    /// "Also set up" is on. It starts off: it creates a second game, which
-    /// someone who only plays one should not have to undo.
-    pub set_up_other_game: bool,
+    /// "Set up another game?" is showing: the first game is set up, and
+    /// these are the other games found.
+    pub more_games: Option<MoreGamesState>,
     /// "Quit setup?" is open.
     pub quit_question: bool,
     /// Why the last save failed, shown on step 3.
@@ -206,8 +233,7 @@ impl std::fmt::Debug for OnboardingState {
             .field("folder_box", &self.folder_box)
             .field("key_box", &"<hidden>")
             .field("preference", &self.preference)
-            .field("other_game", &self.other_game)
-            .field("set_up_other_game", &self.set_up_other_game)
+            .field("more_games", &self.more_games)
             .field("quit_question", &self.quit_question)
             .field("problem", &self.problem)
             .field("checked_usual_places", &self.checked_usual_places)
@@ -235,8 +261,7 @@ impl OnboardingState {
             folder_box: TextInput::default(),
             key_box,
             preference: PreferenceField::Theme,
-            other_game: None,
-            set_up_other_game: false,
+            more_games: None,
             quit_question: false,
             problem: None,
             checked_usual_places: false,
@@ -346,24 +371,58 @@ impl OnboardingState {
         next
     }
 
-    /// Uses `addons_dir` for the game and moves on to step 2. Step 3 offers
-    /// no other game until `with_other_game` says so.
+    /// Uses `addons_dir` for the game and moves on to step 2.
     pub fn choose_install(&self, addons_dir: &Path) -> Self {
-        let mut next = self.with_other_game(None);
+        let mut next = self.clone();
         next.draft.addon_dir = Some(addons_dir.to_path_buf());
         next.step = OnboardingStep::Wago;
         next.key_box = TextInput::new(next.draft.wago_api_key.clone().unwrap_or_default());
         next
     }
 
-    /// Step 3 offers to set up the game at `other_game` too (off until the
-    /// person turns it on), or offers nothing when it is `None`.
-    pub fn with_other_game(&self, other_game: Option<PathBuf>) -> Self {
+    /// Shows "Set up another game?" with `installs`, none of them marked.
+    /// With no installs there is nothing to ask.
+    pub fn offer_more_games(&self, installs: Vec<FoundInstall>) -> Self {
         let mut next = self.clone();
-        next.other_game = other_game;
-        next.set_up_other_game = false;
-        if next.other_game.is_none() && next.preference == PreferenceField::AlsoSetUp {
-            next.preference = PreferenceField::Theme;
+        next.more_games = (!installs.is_empty()).then(|| MoreGamesState {
+            marked: vec![false; installs.len()],
+            installs,
+            selected: 0,
+        });
+        next
+    }
+
+    /// Leaves "Set up another game?".
+    pub fn close_more_games(&self) -> Self {
+        let mut next = self.clone();
+        next.more_games = None;
+        next
+    }
+
+    /// The cursor of "Set up another game?" moves down (`forward`) or up,
+    /// wrapping.
+    pub fn move_more_game(&self, forward: bool) -> Self {
+        let mut next = self.clone();
+        if let Some(more) = &mut next.more_games {
+            let count = more.installs.len();
+            if count > 0 {
+                more.selected = if forward {
+                    (more.selected + 1) % count
+                } else {
+                    more.selected.checked_sub(1).unwrap_or(count - 1)
+                };
+            }
+        }
+        next
+    }
+
+    /// Marks the game the cursor is on, or takes its mark away.
+    pub fn toggle_more_game(&self) -> Self {
+        let mut next = self.clone();
+        if let Some(more) = &mut next.more_games
+            && let Some(marked) = more.marked.get_mut(more.selected)
+        {
+            *marked = !*marked;
         }
         next
     }
@@ -432,9 +491,6 @@ impl OnboardingState {
         if pictures {
             fields.insert(1, PreferenceField::AddonPictures);
         }
-        if self.other_game.is_some() {
-            fields.push(PreferenceField::AlsoSetUp);
-        }
         fields
     }
 
@@ -467,7 +523,6 @@ impl OnboardingState {
                 next.draft.addon_pictures = !next.draft.addon_pictures;
             }
             PreferenceField::BackupWtf => next.draft.backup_wtf = !next.draft.backup_wtf,
-            PreferenceField::AlsoSetUp => next.set_up_other_game = !next.set_up_other_game,
             PreferenceField::BackupRetention => {
                 let current = i32::from(next.draft.backup_retention);
                 next.draft.backup_retention =
@@ -627,34 +682,57 @@ mod tests {
     }
 
     #[test]
-    fn also_set_up_is_a_row_only_with_another_game_and_starts_off() {
+    fn the_last_step_has_only_settings_rows() {
         let state = OnboardingState::new();
         assert_eq!(state.preference_fields(false), PreferenceField::SETTINGS);
         let last = state
             .move_preference(true, false)
             .move_preference(true, false);
+        assert_eq!(last.preference, PreferenceField::BackupRetention);
         assert_eq!(
             last.move_preference(true, false).preference,
-            last.preference
+            PreferenceField::BackupRetention
         );
+    }
 
-        let offered = state.with_other_game(Some(PathBuf::from("/r/_forever_/Interface/AddOns")));
-        assert!(!offered.set_up_other_game);
+    #[test]
+    fn set_up_another_game_starts_with_nothing_marked_and_marks_what_is_chosen() {
+        let state = OnboardingState::new();
+        assert_eq!(state.offer_more_games(Vec::new()).more_games, None);
+
+        let offered = state.offer_more_games(vec![
+            install("/r/_forever_/Interface/AddOns", 0),
+            install("/r/_classic_/Interface/AddOns", 4),
+            install("/r/_classic_era_/Interface/AddOns", 9),
+        ]);
+        let more = offered.more_games.as_ref().expect("offered");
+        assert_eq!(more.selected, 0);
+        assert_eq!(more.marked_count(), 0);
+        assert!(more.marked_dirs().is_empty());
+
+        // The cursor wraps, and space marks only the row it is on.
+        let last = offered.move_more_game(false);
+        assert_eq!(last.more_games.as_ref().expect("offered").selected, 2);
+        let marked = last
+            .toggle_more_game()
+            .move_more_game(true)
+            .toggle_more_game();
+        let more = marked.more_games.as_ref().expect("offered");
+        assert_eq!(more.selected, 0);
+        assert!(more.selected_is_marked());
         assert_eq!(
-            offered.preference_fields(false).last(),
-            Some(&PreferenceField::AlsoSetUp)
+            more.marked_dirs(),
+            [
+                PathBuf::from("/r/_forever_/Interface/AddOns"),
+                PathBuf::from("/r/_classic_era_/Interface/AddOns"),
+            ]
         );
-        let mut on = offered;
-        on.preference = PreferenceField::AlsoSetUp;
-        let on = on.change_preference(1);
-        assert!(on.set_up_other_game);
-        assert!(!on.change_preference(-1).set_up_other_game);
-        // Offering nothing again takes the row, the cursor and the choice away.
-        let gone = on.with_other_game(None);
-        assert_eq!(gone.preference, PreferenceField::Theme);
-        assert!(!gone.set_up_other_game);
-        // Choosing another install forgets the old offer.
-        let chosen = on.choose_install(std::path::Path::new("/r/_retail_/Interface/AddOns"));
-        assert_eq!(chosen.other_game, None);
+        // Space again takes the mark away.
+        let unmarked = marked.toggle_more_game();
+        assert_eq!(
+            unmarked.more_games.as_ref().expect("offered").marked_dirs(),
+            [PathBuf::from("/r/_classic_era_/Interface/AddOns")]
+        );
+        assert_eq!(marked.close_more_games().more_games, None);
     }
 }

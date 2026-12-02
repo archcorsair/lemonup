@@ -89,6 +89,10 @@ pub(crate) enum GamesAction {
     /// Sets up the install at this AddOns folder as a new game, then
     /// switches to it.
     Create(PathBuf),
+    /// Leaves "Set up another game?": sets up the installs at these AddOns
+    /// folders as games (none when it was skipped) and shows the addon
+    /// list of the game Setup set up first.
+    SetUpMore(Vec<PathBuf>),
     StartCheck(String),
     CheckFinished {
         profile: String,
@@ -411,6 +415,7 @@ impl App {
             }
             GamesAction::StartAdd => self.start_adding_game(),
             GamesAction::Create(addon_dir) => self.create_game(&addon_dir),
+            GamesAction::SetUpMore(addon_dirs) => self.set_up_more_games(&addon_dirs),
             GamesAction::StartCheck(profile) => {
                 let Ok(paths) = self.roots.paths(&profile) else {
                     return;
@@ -654,78 +659,188 @@ impl App {
         }
     }
 
-    /// The other game Setup's last step offers to set up with the one at
-    /// `chosen`: the Retail or WoW Forever install the search found next to
-    /// it, when no game uses it yet and this game may use it. Never when
-    /// Setup is only adding a game, which picks one game already.
-    pub(super) fn other_game_to_offer(&self, chosen: &Path) -> Option<PathBuf> {
+    /// The other games Setup offers once the one at `chosen` is set up: the
+    /// installs its search found, in the order it listed them, that no game
+    /// uses yet and this game may use. None when Setup is only adding a
+    /// game, which picks one game already.
+    pub(super) fn more_games_to_offer(&self, chosen: &Path) -> Vec<FoundInstall> {
         if self.games.adding {
-            return None;
+            return Vec::new();
         }
         let OnboardingPhase::Found(found) = &self.onboarding.phase else {
-            return None;
+            return Vec::new();
         };
-        let wanted = match GameFlavor::detect_from_path(chosen)? {
-            GameFlavor::Retail => GameFlavor::Forever,
-            GameFlavor::Forever => GameFlavor::Retail,
-            GameFlavor::ClassicEra
-            | GameFlavor::Tbc
-            | GameFlavor::Wrath
-            | GameFlavor::Cata
-            | GameFlavor::Mists => return None,
+        // Games that can't be listed are not games "not set up yet": nothing is offered.
+        let Ok(profiles) = list_profiles(&self.roots) else {
+            return Vec::new();
         };
-        let set_up = self.set_up_addon_dirs();
+        if profiles.iter().any(|profile| profile.problem.is_some()) {
+            return Vec::new();
+        }
         found
             .installs
             .iter()
-            .map(|install| &install.addons_dir)
-            .find(|dir| {
-                GameFlavor::detect_from_path(dir) == Some(wanted)
-                    && !lemonup_core::paths::same_addons_folder(dir, chosen)
+            .filter(|install| {
+                let dir = &install.addons_dir;
+                !lemonup_core::paths::same_addons_folder(dir, chosen)
                     && !self.is_guarded_path(dir)
-                    && !set_up
+                    && !profiles
                         .iter()
+                        .filter_map(|profile| profile.addon_dir.as_deref())
                         .any(|used| lemonup_core::paths::same_addons_folder(used, dir))
             })
             .cloned()
+            .collect()
     }
 
-    /// After the first game's setup was saved: sets up the other game too
-    /// when step 3's "Also set up" was on, so it takes the shared settings
-    /// chosen in Setup. The first game stays as it is if this fails; the
-    /// screen says what happened either way.
-    pub(super) fn set_up_other_game_after_save(&mut self) {
-        let Some(addon_dir) = self
-            .onboarding
-            .other_game
-            .clone()
-            .filter(|_| self.onboarding.set_up_other_game && !self.games.adding)
+    /// Whether Setup's search found a game besides the one chosen that this
+    /// game may use, so finishing may ask "Set up another game?" first. It
+    /// reads nothing from disk, so a game already set up counts too: the key
+    /// line only promises the addon list when nothing can come before it.
+    pub(super) fn setup_found_more_games(&self) -> bool {
+        if self.games.adding {
+            return false;
+        }
+        let (OnboardingPhase::Found(found), Some(chosen)) =
+            (&self.onboarding.phase, &self.onboarding.draft.addon_dir)
         else {
-            return;
+            return false;
         };
-        // Once: a later save from this screen must not set it up again.
-        self.onboarding = self.onboarding.with_other_game(None);
-        let name = GameFlavor::detect_from_path(&addon_dir)
-            .map(game_name)
-            .unwrap_or("your other game");
-        let created = self.create_new_addons_dir(&addon_dir).and_then(|()| {
-            create_numbered_profile(&self.roots, &addon_dir).map_err(|error| error.to_string())
-        });
-        let status: (StatusKind, String) = match created {
-            Ok(_) => {
-                self.reload_games();
+        found.installs.iter().any(|install| {
+            !lemonup_core::paths::same_addons_folder(&install.addons_dir, chosen)
+                && !self.is_guarded_path(&install.addons_dir)
+        })
+    }
+
+    /// Whether step 1 may say the other games can be set up right after this
+    /// one: only on a first setup with no other game set up yet, and another
+    /// game found that this game may use. It reads nothing from disk; when in
+    /// doubt it is false, and step 1 only says the others can be added later.
+    pub(super) fn setup_asks_about_the_other_games(
+        &self,
+        found: &crate::onboarding::FoundState,
+    ) -> bool {
+        if self.setup_is_rerun()
+            || self
+                .games
+                .games
+                .iter()
+                .any(|game| game.profile != self.runtime.profile_name)
+        {
+            return false;
+        }
+        let others = found
+            .installs
+            .iter()
+            .enumerate()
+            .filter(|(index, install)| {
+                *index != found.selected && !self.is_guarded_path(&install.addons_dir)
+            })
+            .count();
+        // On "Somewhere else…" the folder typed may be one of the games found.
+        others > usize::from(found.selected_install().is_none())
+    }
+
+    /// After the first game's setup was saved: asks "Set up another game?"
+    /// about `installs`, the other games found that no game uses yet. The
+    /// first game's addon list is read once the question is answered.
+    pub(super) fn ask_about_more_games(&mut self, installs: Vec<FoundInstall>) {
+        if installs.is_empty() {
+            return;
+        }
+        self.onboarding = self.onboarding.offer_more_games(installs);
+        self.shell_mode = ShellMode::Onboarding;
+    }
+
+    /// Reads the addon list of the game Setup just saved at `addon_dir`.
+    pub(super) fn start_setup_scan(&mut self, addon_dir: &Path) {
+        if tokio::runtime::Handle::try_current().is_ok() {
+            self.apply(AppAction::StartAddonScan(addon_dir.to_path_buf()));
+        } else {
+            self.scan_state = ScanState::Pending;
+            self.status_line = self.dashboard_status_for(
+                StatusKind::Done,
+                self.dashboard.detail_mode,
+                &format!(
+                    "saved onboarding config {} | scan queued",
+                    addon_dir.display()
+                ),
+            );
+        }
+    }
+
+    /// Leaves "Set up another game?" for the first game's addon list, after
+    /// setting up the games at `addon_dirs` (none when it was skipped). They
+    /// take the shared settings Setup just saved. The first game stays as it
+    /// is whatever happens here; the status line names the games added and
+    /// any that couldn't be.
+    fn set_up_more_games(&mut self, addon_dirs: &[PathBuf]) {
+        if self.onboarding.more_games.is_none() {
+            return;
+        }
+        self.onboarding = self.onboarding.close_more_games();
+        self.shell_mode = ShellMode::Dashboard;
+        // The first game's list was waiting for this answer. Its scan reports after
+        // the line below, so a warning from it is the one that stays.
+        if let Some(first) = self.effective_addon_dir.clone() {
+            self.start_setup_scan(&first);
+        }
+        if addon_dirs.is_empty() {
+            return;
+        }
+        let mut added = Vec::new();
+        let mut failed = Vec::new();
+        for addon_dir in addon_dirs {
+            let name = GameFlavor::detect_from_path(addon_dir)
+                .map(game_name)
+                .unwrap_or("a game");
+            let created = self.create_new_addons_dir(addon_dir).and_then(|()| {
+                create_numbered_profile(&self.roots, addon_dir).map_err(|error| error.to_string())
+            });
+            match created {
+                Ok(_) => added.push(name),
+                Err(error) => failed.push((name, error)),
+            }
+        }
+        if !added.is_empty() {
+            self.reload_games();
+        }
+        // Up to two names fit the status line at 80 columns beside the list's position;
+        // more are counted.
+        let also = match added.as_slice() {
+            [] => None,
+            [_] | [_, _] => Some(format!("Also set up {}.", list_names(&added))),
+            more => Some(format!("Also set up {} games.", more.len())),
+        };
+        let status: (StatusKind, String) = match failed.as_slice() {
+            [] => (
+                StatusKind::Done,
+                format!("{} Press p to switch.", also.unwrap_or_default()),
+            ),
+            // What failed and what to do come first, the reasons last: the end of a long
+            // line is cut.
+            failed => {
+                let names = failed.iter().map(|(name, _)| *name).collect::<Vec<_>>();
+                // One name fits beside the list's position at 80 columns; more are counted.
+                let head = match names.as_slice() {
+                    [name] => format!("LemonUp couldn't set up {name} (add it later with p)."),
+                    more => format!(
+                        "LemonUp couldn't set up {} games (add them later with p).",
+                        more.len()
+                    ),
+                };
+                let reasons = failed
+                    .iter()
+                    .map(|(name, error)| format!("{name}: {}", as_sentence(error)));
                 (
-                    StatusKind::Done,
-                    format!("Also set up {name}. Press p to switch between your games."),
+                    StatusKind::Problem,
+                    std::iter::once(head)
+                        .chain(also)
+                        .chain(reasons)
+                        .collect::<Vec<_>>()
+                        .join(" "),
                 )
             }
-            // The error comes last: a long one is cut, the advice is not.
-            Err(error) => (
-                StatusKind::Problem,
-                format!(
-                    "Your game is ready. LemonUp couldn't set up {name} (add it later with p): {error}"
-                ),
-            ),
         };
         let status = self.dashboard_status_for(status.0, self.dashboard.detail_mode, &status.1);
         self.apply(AppAction::SetStatus(status));
@@ -948,6 +1063,25 @@ impl App {
             ],
         };
         Line::from(fit_spans(spans, usize::from(width)))
+    }
+}
+
+/// `text` ending as a sentence does, so another can follow it.
+fn as_sentence(text: &str) -> String {
+    let text = text.trim_end();
+    if text.ends_with(['.', '!', '?']) {
+        text.to_string()
+    } else {
+        format!("{text}.")
+    }
+}
+
+/// "Retail", "Retail and Classic Era", "Retail, MoP Classic and Classic Era".
+fn list_names(names: &[&str]) -> String {
+    match names {
+        [] => String::new(),
+        [only] => (*only).to_string(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
     }
 }
 

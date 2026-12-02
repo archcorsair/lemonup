@@ -969,6 +969,31 @@ impl App {
     fn onboarding_key_table(&self) -> Vec<KeyHint> {
         use FooterHintId as Id;
         let choose = || KeyHint::key(Id::Nav, "↑/↓", "choose", UP_DOWN);
+        // "Set up another game?": enter says what it will do with the marks.
+        if let Some(more) = &self.onboarding.more_games {
+            let marked = more.marked_count();
+            let enter = match marked {
+                0 => KeyHint::key(Id::Next, "enter", "show my addons", ENTER),
+                1 => KeyHint::key(Id::Next, "enter", "set up 1 game", ENTER).short("set up"),
+                _ => KeyHint::key(Id::Next, "enter", format!("set up {marked} games"), ENTER)
+                    .short("set up"),
+            };
+            return vec![
+                choose(),
+                KeyHint::key(
+                    Id::Toggle,
+                    "space",
+                    if more.selected_is_marked() {
+                        "unselect"
+                    } else {
+                        "select"
+                    },
+                    SPACE,
+                ),
+                enter.main(),
+                KeyHint::key(Id::Cancel, "esc", "skip", ESC),
+            ];
+        }
         match self.onboarding.step {
             OnboardingStep::FindGame => match &self.onboarding.phase {
                 phase if phase.is_searching() => vec![
@@ -1003,9 +1028,14 @@ impl App {
             OnboardingStep::Preferences => vec![
                 choose(),
                 KeyHint::key(Id::Change, "←/→", "change", CHANGE),
-                KeyHint::key(Id::Next, "enter", "finish and show my addons", ENTER)
-                    .short("finish")
-                    .main(),
+                // With other games found, "Set up another game?" may come first.
+                if self.setup_found_more_games() {
+                    KeyHint::key(Id::Next, "enter", "finish", ENTER).main()
+                } else {
+                    KeyHint::key(Id::Next, "enter", "finish and show my addons", ENTER)
+                        .short("finish")
+                        .main()
+                },
                 KeyHint::key(Id::Back, "esc", "back", ESC),
             ],
         }
