@@ -146,6 +146,11 @@ pub enum AppAction {
         query: String,
         api_key: String,
     },
+    /// Asks Wago.io (with a key) and WoWInterface for Install's suggestions for `flavor`.
+    StartSuggestions {
+        flavor: lemonup_core::GameFlavor,
+        api_key: Option<String>,
+    },
     StartWagoInstall {
         addon_dir: PathBuf,
         api_key: String,

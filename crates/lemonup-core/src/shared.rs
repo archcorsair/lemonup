@@ -125,6 +125,8 @@ pub struct SharedFields {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub check_lemonup_updates: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub show_addon_suggestions: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub terminal_progress: Option<bool>,
 }
 
@@ -150,6 +152,7 @@ impl SharedFields {
             check_interval_secs: Some(settings.check_interval_secs),
             check_other_games: Some(settings.check_other_games),
             check_lemonup_updates: Some(settings.check_lemonup_updates),
+            show_addon_suggestions: Some(settings.show_addon_suggestions),
             terminal_progress: Some(settings.terminal_progress),
         }
     }
@@ -177,6 +180,10 @@ impl SharedFields {
             &mut self.check_lemonup_updates,
             &other.check_lemonup_updates,
         );
+        fill(
+            &mut self.show_addon_suggestions,
+            &other.show_addon_suggestions,
+        );
         fill(&mut self.terminal_progress, &other.terminal_progress);
     }
 
@@ -203,6 +210,10 @@ impl SharedFields {
             check_lemonup_updates: changed(
                 &self.check_lemonup_updates,
                 &written.check_lemonup_updates,
+            ),
+            show_addon_suggestions: changed(
+                &self.show_addon_suggestions,
+                &written.show_addon_suggestions,
             ),
             terminal_progress: changed(&self.terminal_progress, &written.terminal_progress),
         }
@@ -240,6 +251,9 @@ impl SharedFields {
         if let Some(value) = self.check_lemonup_updates {
             settings.check_lemonup_updates = value;
         }
+        if let Some(value) = self.show_addon_suggestions {
+            settings.show_addon_suggestions = value;
+        }
         if let Some(value) = self.terminal_progress {
             settings.terminal_progress = value;
         }
@@ -271,6 +285,7 @@ impl fmt::Debug for SharedFields {
             .field("check_interval_secs", &self.check_interval_secs)
             .field("check_other_games", &self.check_other_games)
             .field("check_lemonup_updates", &self.check_lemonup_updates)
+            .field("show_addon_suggestions", &self.show_addon_suggestions)
             .field("terminal_progress", &self.terminal_progress)
             .finish()
     }
@@ -294,6 +309,8 @@ pub struct SharedSettings {
     pub check_other_games: OtherGamesCheck,
     /// The TUI looks on GitHub once a day for a newer LemonUp.
     pub check_lemonup_updates: bool,
+    /// Install shows popular addons and Picks before anything is typed.
+    pub show_addon_suggestions: bool,
     /// Progress shows in the terminal's own progress bar, on terminals that draw one.
     pub terminal_progress: bool,
     /// The profile the TUI opened last; plain `lemonup` opens it again.
@@ -328,6 +345,7 @@ impl SharedSettings {
             check_interval_secs: config.check_interval_secs,
             check_other_games: config.check_other_games,
             check_lemonup_updates: config.check_lemonup_updates,
+            show_addon_suggestions: config.show_addon_suggestions,
             terminal_progress: config.terminal_progress,
             last_used_profile: None,
             profile_copies: BTreeMap::new(),
@@ -373,6 +391,9 @@ impl SharedSettings {
         if changed(|seen, config| seen.check_lemonup_updates != config.check_lemonup_updates) {
             self.check_lemonup_updates = config.check_lemonup_updates;
         }
+        if changed(|seen, config| seen.show_addon_suggestions != config.show_addon_suggestions) {
+            self.show_addon_suggestions = config.show_addon_suggestions;
+        }
         if changed(|seen, config| seen.terminal_progress != config.terminal_progress) {
             self.terminal_progress = config.terminal_progress;
         }
@@ -390,6 +411,7 @@ impl SharedSettings {
         config.check_interval_secs = self.check_interval_secs;
         config.check_other_games = self.check_other_games;
         config.check_lemonup_updates = self.check_lemonup_updates;
+        config.show_addon_suggestions = self.show_addon_suggestions;
         config.terminal_progress = self.terminal_progress;
     }
 }
@@ -422,6 +444,7 @@ impl fmt::Debug for SharedSettings {
             .field("check_interval_secs", &self.check_interval_secs)
             .field("check_other_games", &self.check_other_games)
             .field("check_lemonup_updates", &self.check_lemonup_updates)
+            .field("show_addon_suggestions", &self.show_addon_suggestions)
             .field("terminal_progress", &self.terminal_progress)
             .field("last_used_profile", &self.last_used_profile)
             .field("profile_copies", &self.profile_copies)
@@ -1061,6 +1084,7 @@ mod tests {
         config.check_interval_secs = 900;
         config.check_other_games = OtherGamesCheck::ThreeHours;
         config.check_lemonup_updates = false;
+        config.show_addon_suggestions = false;
         config.terminal_progress = false;
         config.addon_dir = Some("/games/_retail_/Interface/AddOns".into());
         config.backup_retention = 9;
@@ -1098,6 +1122,7 @@ mod tests {
         assert_eq!(settings.check_interval_secs, 900);
         assert_eq!(settings.check_other_games, OtherGamesCheck::ThreeHours);
         assert!(!settings.check_lemonup_updates);
+        assert!(!settings.show_addon_suggestions);
         assert!(!settings.terminal_progress);
         assert!(store.read().expect("reread") == Some(expected));
         // The default profile's config is left exactly as it was.
@@ -1352,6 +1377,19 @@ mod tests {
             toml::from_str::<SharedSettings>("schema_version = 1\nterminal_progress = false\n")
                 .expect("shared.toml");
         assert!(!off.terminal_progress);
+    }
+
+    /// Files written before 2.10 have no `show_addon_suggestions`; it reads as on.
+    #[test]
+    fn files_from_before_addon_suggestions_read_them_as_on() {
+        let shared = toml::from_str::<SharedSettings>("schema_version = 1\ntheme = \"light\"\n")
+            .expect("shared.toml");
+        assert!(shared.show_addon_suggestions);
+        let config =
+            toml::from_str::<AppConfig>("schema_version = 1\ntheme = \"light\"\n").expect("config");
+        assert!(config.show_addon_suggestions);
+        let fields = toml::from_str::<SharedFields>("theme = \"light\"\n").expect("fields");
+        assert_eq!(fields.show_addon_suggestions, None);
     }
 
     /// Files written before 2.8 have no `check_lemonup_updates`; it reads as on.
@@ -1631,6 +1669,7 @@ mod tests {
         assert_eq!(loaded.theme, ThemeMode::Terminal);
         assert_eq!(loaded.check_other_games, OtherGamesCheck::ThreeHours);
         assert!(!loaded.check_lemonup_updates);
+        assert!(!loaded.show_addon_suggestions);
         // Its own values stay its own.
         assert_eq!(loaded.addon_dir, own.addon_dir);
         assert_eq!(loaded.backup_retention, 2);

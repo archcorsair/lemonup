@@ -161,15 +161,33 @@ pub(super) fn classify_search_input(input: &str) -> SearchInputIntent {
     SearchInputIntent::InvalidUrl(host_error.unwrap_or_else(|| UNSUPPORTED_URL_MESSAGE.to_string()))
 }
 
-/// The request a pasted link to a known addon's repository gives. `None`
-/// for a CurseForge-only entry, which has nothing to install.
+/// The request a pasted link to a known addon gives: its GitHub
+/// repository, WoWInterface page or TukUI name. `None` for a CurseForge-only
+/// entry, which has nothing to install, and for a Wago.io entry, which
+/// installs as a Wago.io row.
 pub(super) fn known_direct_request(addon: &KnownAddon) -> Option<DirectInstallRequest> {
-    let KnownSource::GitHub { owner, repo, .. } = &addon.source else {
-        return None;
-    };
-    match classify_search_input(&format!("https://github.com/{owner}/{repo}")) {
-        SearchInputIntent::Direct(request) => Some(request),
-        _ => None,
+    match &addon.source {
+        KnownSource::GitHub { owner, repo, .. } => {
+            match classify_search_input(&format!("https://github.com/{owner}/{repo}")) {
+                SearchInputIntent::Direct(request) => Some(request),
+                _ => None,
+            }
+        }
+        KnownSource::WowInterface { id } => Some(DirectInstallRequest {
+            provider: DirectInstallProvider::Wowinterface,
+            target: id.to_string(),
+            display: addon.name.clone(),
+        }),
+        KnownSource::Tukui { slug } => {
+            crate::tukui::parse_tukui_target(slug)
+                .ok()
+                .map(|target| DirectInstallRequest {
+                    provider: DirectInstallProvider::Tukui,
+                    target,
+                    display: addon.name.clone(),
+                })
+        }
+        KnownSource::Wago { .. } | KnownSource::CurseForgeOnly => None,
     }
 }
 
@@ -506,7 +524,10 @@ impl App {
             )),
         ];
         let pane = self.search_pane.close_key_box().clear_install_state();
+        // The key lets the suggestions ask Wago.io for its list.
+        let (pane, start) = self.with_suggestions_for_new_key(pane, key.clone());
         actions.extend(self.search_submit_actions(pane, Some(key)));
+        actions.extend(start);
         actions
     }
 }

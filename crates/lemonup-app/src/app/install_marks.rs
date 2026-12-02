@@ -31,6 +31,14 @@ pub(crate) struct MarkedAddon {
 }
 
 impl MarkedAddon {
+    /// Where it installs from: its known addon's source, else Wago.io.
+    pub(crate) fn source(&self) -> &'static str {
+        self.known
+            .as_ref()
+            .and_then(known_direct_request)
+            .map_or("Wago.io", |request| request.provider.label())
+    }
+
     pub(crate) fn id(&self) -> &str {
         &self.result.id
     }
@@ -179,12 +187,7 @@ impl InstallBatch {
                 .map(|addon| RunRow {
                     id: addon.id().to_string(),
                     name: addon.name().to_string(),
-                    // Known addons install from GitHub, the rest from Wago.io.
-                    source: if addon.known.is_some() {
-                        "GitHub"
-                    } else {
-                        "Wago.io"
-                    },
+                    source: addon.source(),
                     reinstall: reinstalls.iter().any(|id| id == addon.id()),
                     state: RunState::Waiting,
                 })
@@ -563,13 +566,12 @@ impl App {
         let Some(batch) = pane.batch.as_mut() else {
             return pane;
         };
-        // Known addons install from GitHub, the rest from Wago.io.
-        let from_github = batch.current().is_some_and(|addon| addon.known.is_some());
+        let source = batch.current().map(MarkedAddon::source);
         batch.failed(advice);
         match failure_reach(error.kind) {
             FailureReach::ThisOne => {}
             FailureReach::SameSource => {
-                batch.drop_queued(|addon| addon.known.is_some() == from_github);
+                batch.drop_queued(|addon| Some(addon.source()) == source);
             }
             FailureReach::All => batch.stop(),
         }

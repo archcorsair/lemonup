@@ -333,6 +333,16 @@ pub(crate) async fn fetch_tukui_packages(
     Ok(tukui_packages_for(addons, flavor))
 }
 
+/// The canonical TukUI packages that support `flavor`, from the feed LemonUp keeps, for
+/// Install's suggestions.
+pub(crate) async fn tukui_suggestions(
+    flavor: GameFlavor,
+) -> Result<Vec<lemonup_core::find::TukuiPackage>, SourceError> {
+    let client = build_tukui_client()?;
+    let addons = fetch_tukui_addons(&client, false).await?;
+    Ok(tukui_packages_for(addons, flavor))
+}
+
 fn tukui_packages_for(
     addons: Vec<TukuiAddon>,
     flavor: GameFlavor,

@@ -361,6 +361,11 @@ pub struct WowiFile {
     pub version: String,
     pub author: Option<String>,
     pub folders: Vec<WowiFolder>,
+    /// Downloads of all time, and of the last month, when the list says.
+    pub downloads: Option<u64>,
+    pub downloads_monthly: Option<u64>,
+    /// WoWInterface lists it as a library.
+    pub library: bool,
 }
 
 /// One TukUI package (ElvUI or Tukui) that supports this game version.

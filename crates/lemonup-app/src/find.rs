@@ -26,6 +26,9 @@ const WAGO_MATCH_URL: &str = "https://addons.wago.io/api/external/addons/_match"
 const WOWI_FILELIST_URL: &str = "https://api.mmoui.com/v4/game/WOW/filelist.json";
 /// How long the WoWInterface file list is reused before it is downloaded again.
 pub(crate) const WOWI_CACHE_TTL: Duration = Duration::from_secs(60 * 60);
+/// How old a cached WoWInterface file list Install's suggestions still use. Find keeps to
+/// [`WOWI_CACHE_TTL`].
+pub(crate) const WOWI_SUGGESTIONS_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 const WOWI_CACHE_FILE: &str = "wowinterface-filelist.json";
 /// The WoWInterface file list lists thousands of files (7405 in November 2026). A list shorter
 /// than this is a broken answer: it is a failure and is never cached, so it can't hide every
@@ -271,6 +274,33 @@ async fn fetch_wowi_files(
     Ok(find::wowi_files_for_flavor(files, flavor))
 }
 
+/// Install's WoWInterface suggestions for `flavor`: the most downloaded addons of the last
+/// month, and the files whose ids are in `pick_ids`, for the Picks' versions and authors. A
+/// cached file list up to [`WOWI_SUGGESTIONS_MAX_AGE`] old is used.
+pub(crate) async fn wowi_suggestions(
+    cache_dir: &Path,
+    flavor: GameFlavor,
+    pick_ids: &[String],
+) -> Result<crate::app::WowiSuggestions, SourceError> {
+    let files = load_wowi_files_within(
+        &cache_dir.join(WOWI_CACHE_FILE),
+        SystemTime::now(),
+        WOWI_SUGGESTIONS_MAX_AGE,
+        download_wowi_filelist,
+    )
+    .await?;
+    let picks = files
+        .iter()
+        .filter(|file| pick_ids.contains(&file.id))
+        .cloned()
+        .collect();
+    let popular = lemonup_core::discovery::popular_wowi(
+        &find::wowi_files_for_flavor(files, flavor),
+        lemonup_core::discovery::WOWI_POPULAR_COUNT,
+    );
+    Ok(crate::app::WowiSuggestions { popular, picks })
+}
+
 async fn download_wowi_filelist() -> Result<Vec<u8>, SourceError> {
     crate::source_pause::guard(SourceKind::WowInterface)?;
     let client = build_client()?;
@@ -303,7 +333,21 @@ where
     F: FnOnce() -> Fut,
     Fut: Future<Output = Result<Vec<u8>, SourceError>>,
 {
-    if let Some(bytes) = fresh_cache(cache_file, now)
+    load_wowi_files_within(cache_file, now, WOWI_CACHE_TTL, download).await
+}
+
+/// [`load_wowi_files`], taking a cached copy younger than `max_age`.
+pub(crate) async fn load_wowi_files_within<F, Fut>(
+    cache_file: &Path,
+    now: SystemTime,
+    max_age: Duration,
+    download: F,
+) -> Result<Vec<WowiFile>, SourceError>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<Vec<u8>, SourceError>>,
+{
+    if let Some(bytes) = fresh_cache(cache_file, now, max_age)
         && let Ok(files) = read_wowi_list(&bytes)
     {
         return Ok(files);
@@ -329,16 +373,17 @@ fn read_wowi_list(bytes: &[u8]) -> Result<Vec<WowiFile>, String> {
     Ok(files)
 }
 
-fn fresh_cache(path: &Path, now: SystemTime) -> Option<Vec<u8>> {
+/// The cached file at `path` when it is younger than `max_age` at `now`.
+pub(crate) fn fresh_cache(path: &Path, now: SystemTime, max_age: Duration) -> Option<Vec<u8>> {
     let modified = fs::metadata(path).ok()?.modified().ok()?;
     let age = now.duration_since(modified).ok()?;
-    if age >= WOWI_CACHE_TTL {
+    if age >= max_age {
         return None;
     }
     fs::read(path).ok()
 }
 
-fn write_cache(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_cache(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }

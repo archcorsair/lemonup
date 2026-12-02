@@ -1,6 +1,7 @@
 pub mod binding;
 pub mod config;
 pub mod curseforge;
+pub mod discovery;
 pub mod domain;
 pub mod error;
 pub mod events;
