@@ -205,6 +205,33 @@ fn with_the_setting_off_install_shows_the_examples_and_asks_nothing() {
     assert!(!text.contains("Picks"), "{text}");
 }
 
+/// The links the examples show can be typed just as they are shown.
+#[test]
+fn every_link_the_examples_show_installs_when_typed_as_shown() {
+    use crate::app::direct_install::{SearchInputIntent, classify_search_input};
+    let mut app = suggestions_app();
+    app.config_pane.draft.show_addon_suggestions = false;
+    open_install(&mut app);
+    let links: Vec<String> = app
+        .search_empty_state_lines()
+        .iter()
+        .filter_map(|line| line.spans.last())
+        .map(|span| span.content.to_string())
+        .filter(|text| text.contains('/'))
+        .collect();
+    assert_eq!(links.len(), 3, "{links:?}");
+    for link in links {
+        let typed = classify_search_input(&link);
+        assert!(
+            matches!(
+                typed,
+                SearchInputIntent::Direct(_) | SearchInputIntent::WagoUrl(_)
+            ),
+            "{link}: {typed:?}"
+        );
+    }
+}
+
 #[test]
 fn install_shows_the_picks_at_once_and_a_spinner_while_the_sources_answer() {
     let mut app = suggestions_app();

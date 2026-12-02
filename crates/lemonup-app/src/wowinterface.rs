@@ -127,16 +127,17 @@ pub(crate) fn parse_wowinterface_target(value: &str) -> Result<String, String> {
         return Err("WoWInterface addon target contains forbidden characters".to_string());
     }
 
-    let url = Url::parse(trimmed)
+    let link = crate::http::with_https(trimmed, "wowinterface.com");
+    let url = Url::parse(&link)
         .map_err(|_| "WoWInterface install currently requires a full addon page URL".to_string())?;
     let host = url
         .host_str()
         .ok_or_else(|| "WoWInterface URL is missing a host".to_string())?;
-    if !host.ends_with("wowinterface.com") {
+    if !crate::http::host_is(host, "wowinterface.com") {
         return Err("WoWInterface URL must point to wowinterface.com".to_string());
     }
 
-    parse_wowinterface_id_from_url(trimmed)
+    parse_wowinterface_id_from_url(&link)
 }
 
 pub(crate) async fn install_wowinterface_addon(
@@ -660,7 +661,7 @@ fn parse_wowinterface_id_from_url(value: &str) -> Result<String, String> {
     let host = url
         .host_str()
         .ok_or_else(|| "WoWInterface URL is missing a host".to_string())?;
-    if !host.ends_with("wowinterface.com") {
+    if !crate::http::host_is(host, "wowinterface.com") {
         return Err("WoWInterface URL must point to wowinterface.com".to_string());
     }
     let rendered = format!(
@@ -965,6 +966,22 @@ mod tests {
                 .expect("id"),
             "12345"
         );
+        // Without `https://`.
+        for link in [
+            "wowinterface.com/downloads/info4802-Pawn.html",
+            "www.wowinterface.com/downloads/info4802-Pawn.html",
+        ] {
+            assert_eq!(
+                parse_wowinterface_target(link).expect("url"),
+                "4802",
+                "{link}"
+            );
+        }
+        assert!(parse_wowinterface_target("example.com/downloads/info4802-Pawn.html").is_err());
+        // A site whose name only ends like WoWInterface's is another site.
+        let lookalike = "https://notwowinterface.com/downloads/info4802-Pawn.html";
+        assert!(parse_wowinterface_target(lookalike).is_err());
+        assert!(parse_wowinterface_id_from_url(lookalike).is_err());
         assert!(parse_wowinterface_target("12345").is_err());
         assert!(parse_wowinterface_target("https://example.com/info12345.html").is_err());
     }
