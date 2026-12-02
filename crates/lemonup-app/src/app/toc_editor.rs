@@ -551,10 +551,11 @@ impl App {
             body.gap(1);
         }
         for (index, field) in TocField::ALL.into_iter().enumerate() {
-            body.text(vec![self.toc_field_line(item, field, index, width)]);
-            if index == self.toc_pane.selected.min(TocField::ALL.len() - 1) {
-                body.focus_last();
-            }
+            body.text(vec![self.toc_field_line(item, field, index, width)])
+                .list_row(
+                    index,
+                    index == self.toc_pane.selected.min(TocField::ALL.len() - 1),
+                );
             if field == TocField::Category {
                 // Room for a full list, whether or not one is showing.
                 let mut lines = self.toc_suggestion_lines(width);

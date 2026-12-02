@@ -82,6 +82,7 @@ pub(crate) mod render_install_search;
 mod render_setup;
 mod render_shared;
 mod sheet;
+mod sheet_mouse;
 mod status;
 mod suggestions;
 pub(crate) mod text_input;
@@ -107,7 +108,7 @@ use self::render_shared::{
     format_download_count, summarize_owned_folders, truncate_middle_text, truncate_text,
     visible_search_result_window,
 };
-pub(crate) use self::sheet::{SheetMove, SheetScroll};
+pub(crate) use self::sheet::{SheetMove, SheetScroll, SheetTargets};
 pub(crate) use self::status::{StatusKind, StatusMessage, StatusOffer};
 pub(crate) use self::suggestions::WowiSuggestions;
 use self::toc_editor::run_toc_apply;
@@ -3569,6 +3570,10 @@ pub struct App {
     last_frame_width: Option<u16>,
     /// The open sheet as last drawn, so keys can scroll it.
     sheet_scroll: std::cell::Cell<SheetScroll>,
+    /// Where the open sheet drew its list rows, so a click finds them.
+    sheet_targets: std::cell::RefCell<SheetTargets>,
+    /// The last click on a sheet's list row and when, to spot a double click.
+    last_sheet_click: std::cell::Cell<Option<(Instant, OverlayKind, usize)>>,
     /// Set while drawing: a cut version on the Install sheet's selected row
     /// is scrolling, so the tick stays at the animated rate.
     search_marquee_live: std::cell::Cell<bool>,
@@ -3778,6 +3783,8 @@ impl App {
             go_top_pending: std::cell::Cell::new(false),
             last_frame_width: None,
             sheet_scroll: std::cell::Cell::new(SheetScroll::default()),
+            sheet_targets: std::cell::RefCell::default(),
+            last_sheet_click: std::cell::Cell::new(None),
             search_marquee_live: std::cell::Cell::new(false),
             source_pauses: std::cell::RefCell::default(),
             docked_scroll: std::cell::RefCell::default(),
@@ -4396,13 +4403,17 @@ impl App {
             return self.messages_for_key(KeyEvent::from(code));
         }
 
-        // An open sheet takes the wheel; the list behind docked Details
-        // still takes the mouse, and clicks in the panel fall outside the
-        // list area and do nothing.
+        // An open sheet takes the mouse; the list behind docked Details
+        // still takes it, and clicks in the panel fall outside the list area
+        // and do nothing.
         if self.shell_ui.overlay.active.is_some() && !self.details_docked() {
             let (down, line) = match mouse.kind {
                 MouseEventKind::ScrollDown => (KeyCode::Down, SheetMove::LineDown),
                 MouseEventKind::ScrollUp => (KeyCode::Up, SheetMove::LineUp),
+                // A click on a row of the sheet's list moves its cursor there.
+                MouseEventKind::Down(MouseButton::Left) => {
+                    return self.sheet_click_messages(mouse.column, mouse.row);
+                }
                 _ => return vec![],
             };
             // Where the sheet has a cursor list the wheel moves the cursor,
@@ -4457,12 +4468,15 @@ impl App {
             OverlayKind::Find => self.find_messages_for_key(key),
             OverlayKind::TocEdit if self.toc_pane.edit.is_some() => Some(vec![]),
             OverlayKind::TocEdit => self.toc_edit_messages_for_key(key),
-            // Only a cursor in the results moves; with the box focused the
-            // arrow would change focus, so the sheet scrolls instead.
+            // The cursor moves through the results, and down from the box
+            // takes it there, as the arrows do. Anything else the arrows do
+            // in the box is not for the wheel, so the sheet scrolls instead.
             OverlayKind::Search => self.search_messages_for_key(key).filter(|messages| {
                 matches!(
                     messages.as_slice(),
-                    [AppMessage::SearchResultNext | AppMessage::SearchResultPrevious]
+                    [AppMessage::SearchResultNext
+                        | AppMessage::SearchResultPrevious
+                        | AppMessage::SearchFocusResults]
                 )
             }),
             _ => None,
@@ -10550,6 +10564,7 @@ mod tests {
     mod find_sheet;
     mod install_marks;
     mod newer_lemonup;
+    mod sheet_mouse;
     mod source_pauses;
     mod suggestions;
     mod terminal_bar;
@@ -10692,6 +10707,8 @@ mod tests {
             go_top_pending: std::cell::Cell::new(false),
             last_frame_width: None,
             sheet_scroll: std::cell::Cell::new(SheetScroll::default()),
+            sheet_targets: std::cell::RefCell::default(),
+            last_sheet_click: std::cell::Cell::new(None),
             search_marquee_live: std::cell::Cell::new(false),
             source_pauses: std::cell::RefCell::default(),
             docked_scroll: std::cell::RefCell::default(),
@@ -25050,7 +25067,7 @@ pick = "A Pick from TukUI."
         }
 
         #[test]
-        fn the_wheel_moves_through_install_results_only_with_the_cursor_there() {
+        fn the_wheel_moves_through_install_results_from_the_box_too() {
             let mut app = app_for_tests(ShellMode::Dashboard);
             app.apply(AppAction::SetDetailMode(DetailMode::Search));
             apply_all(
@@ -25065,22 +25082,22 @@ pick = "A Pick from TukUI."
             let _ = render_rows(&mut app, 80, 24);
             assert_eq!(app.shell_ui.overlay.active, Some(OverlayKind::Search));
 
-            // The box has focus: the wheel scrolls the sheet, as before.
+            // The box has focus: down the wheel goes into the results, as
+            // the down arrow does. Up has nowhere to go and scrolls the sheet.
             assert_eq!(app.search_pane.focus, SearchFocus::Box);
             assert_eq!(
                 app.messages_for_mouse(mouse(MouseEventKind::ScrollDown, 10, 10)),
-                vec![AppMessage::SheetScroll(SheetMove::LineDown)]
+                app.messages_for_key(KeyEvent::from(KeyCode::Down)),
             );
             assert_eq!(
                 app.messages_for_mouse(mouse(MouseEventKind::ScrollUp, 10, 10)),
                 vec![AppMessage::SheetScroll(SheetMove::LineUp)]
             );
             wheel(&mut app, MouseEventKind::ScrollDown);
-            assert_eq!(app.search_pane.focus, SearchFocus::Box);
-
-            // The cursor is in the results: the wheel moves it.
-            press_key(&mut app, KeyCode::Down);
+            assert_eq!(app.search_pane.focus, SearchFocus::Results);
             assert_eq!(app.search_pane.selected_result, Some(0));
+
+            // In the results the wheel moves the cursor.
             assert_eq!(
                 app.messages_for_mouse(mouse(MouseEventKind::ScrollDown, 10, 10)),
                 vec![AppMessage::SearchResultNext]
@@ -25093,6 +25110,9 @@ pick = "A Pick from TukUI."
             assert_eq!(app.search_pane.selected_result, Some(1));
             wheel(&mut app, MouseEventKind::ScrollUp);
             assert_eq!(app.search_pane.selected_result, Some(0));
+            // Up from the first result goes back to the box, as the up arrow does.
+            wheel(&mut app, MouseEventKind::ScrollUp);
+            assert_eq!(app.search_pane.focus, SearchFocus::Box);
         }
 
         #[test]

@@ -99,10 +99,14 @@ impl App {
                 body.text(vec![self.config_game_folder_line(width)]);
             }
             for field in *fields {
-                body.text(vec![self.config_field_line(*field, width)]);
-                if self.config_pane.selected_field() == *field {
-                    body.focus_last();
-                }
+                // Rows go in the order the arrow keys take, which is the
+                // order of `ConfigField::ALL`.
+                let position = ConfigField::ALL
+                    .iter()
+                    .position(|each| each == field)
+                    .unwrap_or_default();
+                body.text(vec![self.config_field_line(*field, width)])
+                    .list_row(position, self.config_pane.selected_field() == *field);
             }
         }
         body.footer(footer);

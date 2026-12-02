@@ -12,6 +12,14 @@
 //! bottom. A sheet with several layouts picks one with `SheetRoom::pick`.
 //! The pick and the reserve hold while the sheet stays open at one window
 //! size, so the layout never flips between states.
+//!
+//! A sheet with a cursor list marks each of its rows (`SheetBody::list_row`,
+//! or `SheetBody::list_widget` for a list drawn as one widget). Drawing
+//! records where each row landed on screen, so the mouse works the same in
+//! every list: a click moves the cursor there and a double click does what
+//! enter does (see `sheet_mouse.rs`). A sheet whose cursor sits on a part that
+//! is not a list row fails a debug assertion, so a new list can't leave the
+//! mouse out.
 
 use std::cell::Cell;
 
@@ -43,20 +51,74 @@ pub(super) fn sheet_width(kind: OverlayKind) -> u16 {
     }
 }
 
-/// Draws one widget part of a sheet body into its rows.
-pub(super) type DrawPart<'a> = Box<dyn FnOnce(Rect, &mut Buffer) + 'a>;
+/// Draws one widget part of a sheet body into its rows, and says where it
+/// drew anything a click can land on.
+pub(super) type DrawPart<'a> = Box<dyn FnOnce(Rect, &mut Buffer) -> Vec<SheetHit> + 'a>;
+
+/// What a click in a sheet can land on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SheetTarget {
+    /// A row of the sheet's cursor list, by its place in the order the arrow
+    /// keys go through the list.
+    Row(usize),
+    /// Install's search box.
+    SearchBox,
+}
+
+/// Where a target was drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SheetHit {
+    pub(super) area: Rect,
+    pub(super) target: SheetTarget,
+}
+
+impl SheetHit {
+    pub(super) fn new(area: Rect, target: SheetTarget) -> Self {
+        Self { area, target }
+    }
+}
+
+/// The targets of the sheet as last drawn, in window cells.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SheetTargets {
+    pub(super) kind: Option<OverlayKind>,
+    pub(super) hits: Vec<SheetHit>,
+}
+
+impl SheetTargets {
+    /// The target at a cell of the window, if the sheet `kind` drew one there.
+    pub(super) fn at(&self, kind: OverlayKind, column: u16, row: u16) -> Option<SheetTarget> {
+        if self.kind != Some(kind) {
+            return None;
+        }
+        self.hits
+            .iter()
+            .find(|hit| {
+                hit.area
+                    .contains(ratatui::layout::Position::new(column, row))
+            })
+            .map(|hit| hit.target)
+    }
+}
 
 /// One piece of a sheet body, top to bottom.
 pub(super) enum SheetPart<'a> {
-    /// Text that wraps at the body width.
+    /// Text that wraps at the body width. With a target, a click anywhere
+    /// on its rows lands on it.
     Text {
         lines: Vec<Line<'static>>,
         alignment: Alignment,
+        target: Option<SheetTarget>,
     },
     /// Blank rows.
     Gap(u16),
-    /// Anything else, with a fixed height.
-    Widget { height: u16, draw: DrawPart<'a> },
+    /// Anything else, with a fixed height. `list` is a cursor list that says
+    /// where it drew its rows.
+    Widget {
+        height: u16,
+        draw: DrawPart<'a>,
+        list: bool,
+    },
 }
 
 /// The content of a sheet, and the part that holds the cursor.
@@ -73,6 +135,8 @@ pub(super) struct SheetBody<'a> {
     rail: Option<(u16, Vec<Line<'static>>)>,
     /// The tallest the body gets while the sheet is open, footer included.
     reserve: Option<u16>,
+    /// Footer lines a click can land on, by their index in `footer`.
+    footer_targets: Vec<(usize, SheetTarget)>,
 }
 
 impl<'a> SheetBody<'a> {
@@ -84,6 +148,7 @@ impl<'a> SheetBody<'a> {
             footer_at_bottom: false,
             rail: None,
             reserve: None,
+            footer_targets: Vec::new(),
         }
     }
 
@@ -121,7 +186,45 @@ impl<'a> SheetBody<'a> {
         self.parts.push(SheetPart::Text {
             lines,
             alignment: Alignment::Left,
+            target: None,
         });
+        self
+    }
+
+    /// The text part added last is row `position` of the sheet's cursor
+    /// list, and holds the cursor when `cursor` is true. A click on it moves
+    /// the cursor there.
+    pub(super) fn list_row(&mut self, position: usize, cursor: bool) -> &mut Self {
+        self.target_last(SheetTarget::Row(position));
+        if cursor {
+            self.focus_last();
+        }
+        self
+    }
+
+    /// A click anywhere on the part added last lands on `target`.
+    pub(super) fn target_last(&mut self, target: SheetTarget) -> &mut Self {
+        match self.parts.last_mut() {
+            Some(SheetPart::Text { target: slot, .. }) => *slot = Some(target),
+            Some(SheetPart::Widget { draw, .. }) => {
+                let inner = std::mem::replace(draw, Box::new(|_, _| Vec::new()));
+                *draw = Box::new(move |area, buffer| {
+                    let mut hits = inner(area, buffer);
+                    hits.push(SheetHit::new(area, target));
+                    hits
+                });
+            }
+            Some(SheetPart::Gap(_)) | None => {
+                debug_assert!(false, "a gap takes no target");
+            }
+        }
+        self
+    }
+
+    /// Footer line `line` (before wrapping) is row `position` of the cursor
+    /// list.
+    pub(super) fn footer_row(&mut self, line: usize, position: usize) -> &mut Self {
+        self.footer_targets.push((line, SheetTarget::Row(position)));
         self
     }
 
@@ -145,9 +248,41 @@ impl<'a> SheetBody<'a> {
     ) -> &mut Self {
         self.parts.push(SheetPart::Widget {
             height,
-            draw: Box::new(draw),
+            draw: Box::new(move |area, buffer| {
+                draw(area, buffer);
+                Vec::new()
+            }),
+            list: false,
         });
         self
+    }
+
+    /// A widget that draws a cursor list, and returns where it drew each of
+    /// its rows and anything else a click can land on.
+    pub(super) fn list_widget(
+        &mut self,
+        height: u16,
+        draw: impl FnOnce(Rect, &mut Buffer) -> Vec<SheetHit> + 'a,
+    ) -> &mut Self {
+        self.parts.push(SheetPart::Widget {
+            height,
+            draw: Box::new(draw),
+            list: true,
+        });
+        self
+    }
+
+    /// Whether the part `index` is a row of a cursor list, or a list.
+    fn is_list(&self, index: usize) -> bool {
+        matches!(
+            self.parts.get(index),
+            Some(
+                SheetPart::Text {
+                    target: Some(SheetTarget::Row(_)),
+                    ..
+                } | SheetPart::Widget { list: true, .. }
+            )
+        )
     }
 
     /// The part added last holds the cursor: the sheet scrolls to keep it in
@@ -594,6 +729,12 @@ impl App {
             picked: Cell::new(None),
         };
         let body = build(&room);
+        // A cursor on a part that isn't a list row would leave that list
+        // without the mouse.
+        debug_assert!(
+            body.focus.is_none_or(|index| body.is_list(index)),
+            "{kind:?}: the cursor is on a part that is not a list row"
+        );
         let reserve = kept.and_then(|kept| kept.reserve).or(body.reserve);
         let kept = SheetKept {
             window: size,
@@ -668,6 +809,8 @@ impl App {
         let canvas_area = Rect::new(0, 0, parts_width, total.max(1));
         let mut canvas = Buffer::empty(canvas_area);
         canvas.set_style(canvas_area, Style::default().bg(roles.sheet).fg(roles.text));
+        // Where the parts put their targets, on the canvas.
+        let mut canvas_hits = Vec::new();
         let mut y = 0u16;
         for (part, height) in body.parts.into_iter().zip(heights) {
             let area = Rect::new(0, y, parts_width, height);
@@ -676,13 +819,18 @@ impl App {
                 continue;
             }
             match part {
-                SheetPart::Text { lines, alignment } => {
+                SheetPart::Text {
+                    lines,
+                    alignment,
+                    target,
+                } => {
                     Paragraph::new(wrap_lines(&lines, parts_width))
                         .alignment(alignment)
-                        .render(area, &mut canvas)
+                        .render(area, &mut canvas);
+                    canvas_hits.extend(target.map(|target| SheetHit::new(area, target)));
                 }
                 SheetPart::Gap(_) => {}
-                SheetPart::Widget { draw, .. } => draw(area, &mut canvas),
+                SheetPart::Widget { draw, .. } => canvas_hits.extend(draw(area, &mut canvas)),
             }
         }
 
@@ -690,6 +838,30 @@ impl App {
         let hidden_below = total.saturating_sub(offset.saturating_add(viewport));
         let show_up = hidden_above > 0 && viewport > 2;
         let show_down = hidden_below > 0 && viewport > 1;
+
+        // The targets on screen: the canvas rows in view, less the rows the
+        // "more" lines cover.
+        let shown_top = offset + u16::from(show_up);
+        let shown_bottom = offset + viewport - u16::from(show_down);
+        let mut hits = canvas_hits
+            .into_iter()
+            .filter_map(|hit| {
+                let top = hit.area.top().max(shown_top);
+                let bottom = hit.area.bottom().min(shown_bottom);
+                let right = hit.area.right().min(parts_width);
+                (top < bottom && hit.area.left() < right).then(|| {
+                    SheetHit::new(
+                        Rect::new(
+                            geometry.body.x + hit.area.left(),
+                            geometry.body.y + (top - offset),
+                            right - hit.area.left(),
+                            bottom - top,
+                        ),
+                        hit.target,
+                    )
+                })
+            })
+            .collect::<Vec<_>>();
         let buffer = frame.buffer_mut();
         for row in 0..viewport {
             let source_y = offset + row;
@@ -719,7 +891,25 @@ impl App {
             Clear.render(area, buffer);
             buffer.set_style(area, Style::default().bg(roles.sheet).fg(roles.text));
             Paragraph::new(footer[..usize::from(footer_rows)].to_vec()).render(area, buffer);
+            for (line, target) in &body.footer_targets {
+                let Some(text) = body.footer.get(*line) else {
+                    continue;
+                };
+                let start = text_height(&body.footer[..*line], sheet_frame.body_width);
+                let rows = text_height(std::slice::from_ref(text), sheet_frame.body_width)
+                    .min(footer_rows.saturating_sub(start));
+                if rows > 0 {
+                    hits.push(SheetHit::new(
+                        Rect::new(area.x, area.y + start, area.width, rows),
+                        *target,
+                    ));
+                }
+            }
         }
+        self.sheet_targets.replace(SheetTargets {
+            kind: Some(kind),
+            hits,
+        });
         if let Some((_, lines)) = body.rail
             && rail_width > 1
         {
