@@ -929,46 +929,59 @@ impl StateDatabase {
     }
 }
 
-/// Notices when another connection to the state database commits a change, another LemonUp's
-/// (a CLI command next to the TUI, say) included. It only reads, and holds no lock between
-/// questions.
+/// Notices when the state database changes on disk: another LemonUp's commit (a CLI command
+/// next to the TUI, say), or this one's own. It only looks at the size and modification time
+/// of the database file and its write-ahead log, so it never opens the database and holds no
+/// file open: another LemonUp can still remove or replace it, on Windows too.
+#[derive(Debug)]
 pub struct StateChanges {
-    connection: Connection,
-    version: i64,
+    path: PathBuf,
+    seen: Option<StateStamp>,
+}
+
+/// The size and modification time of the state database file and its write-ahead log at one
+/// moment. Every commit grows or rewrites the log, and a checkpoint rewrites the file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StateStamp {
+    database: (u64, std::time::SystemTime),
+    wal: Option<(u64, std::time::SystemTime)>,
 }
 
 impl StateChanges {
-    /// Starts watching the database at `path`: `None` when it doesn't exist yet. Changes made
-    /// before this are not reported.
-    pub fn watch(path: &Path) -> Result<Option<Self>> {
-        if !path.is_file() {
-            return Ok(None);
+    /// Starts watching the database at `path`. What is there now counts as seen.
+    pub fn watch(path: &Path) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            seen: Self::stamp(path),
         }
-        let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        // Asked from the TUI's draw loop: never wait long on another writer.
-        connection.busy_timeout(Duration::from_millis(50))?;
-        let version = Self::data_version(&connection)?;
-        Ok(Some(Self {
-            connection,
-            version,
-        }))
     }
 
-    /// The database's version when another connection committed a change since the version
-    /// last passed to [`Self::saw`] (or since [`Self::watch`]), `None` when nothing changed.
-    /// Pass it to [`Self::saw`] once the change has been read, so a failed read is asked again.
-    pub fn changed(&self) -> Result<Option<i64>> {
-        let version = Self::data_version(&self.connection)?;
-        Ok((version != self.version).then_some(version))
+    /// The database's stamp when it changed since the stamp last passed to [`Self::saw`] (or
+    /// since [`Self::watch`]); `None` when nothing changed, and while the database file is
+    /// missing or can't be looked at, so a database being replaced never reads as empty. Pass
+    /// it to [`Self::saw`] once the change has been read, so a failed read is asked again.
+    pub fn changed(&self) -> Option<StateStamp> {
+        let stamp = Self::stamp(&self.path)?;
+        (self.seen.as_ref() != Some(&stamp)).then_some(stamp)
     }
 
-    /// Marks the changes up to `version`, from [`Self::changed`], as read.
-    pub fn saw(&mut self, version: i64) {
-        self.version = version;
+    /// Marks the database as read up to `stamp`, from [`Self::changed`].
+    pub fn saw(&mut self, stamp: StateStamp) {
+        self.seen = Some(stamp);
     }
 
-    fn data_version(connection: &Connection) -> Result<i64> {
-        Ok(connection.query_row("PRAGMA data_version", [], |row| row.get(0))?)
+    fn stamp(path: &Path) -> Option<StateStamp> {
+        let size_and_time = |path: &Path| {
+            let metadata = fs::metadata(path).ok()?;
+            Some((metadata.len(), metadata.modified().ok()?))
+        };
+        let database = size_and_time(path)?;
+        let mut wal = path.as_os_str().to_os_string();
+        wal.push("-wal");
+        Some(StateStamp {
+            database,
+            wal: size_and_time(Path::new(&wal)),
+        })
     }
 }
 
@@ -1501,22 +1514,29 @@ mod tests {
     fn state_changes_reports_another_connections_change_until_it_is_read() {
         let temp = tempdir().expect("tempdir");
         let path = temp.path().join("state.sqlite");
-        assert!(StateChanges::watch(&path).expect("watch").is_none());
+        // No database yet: nothing to report, and nothing created.
+        let mut changes = StateChanges::watch(&path);
+        assert_eq!(changes.changed(), None);
+        assert!(!path.exists());
 
         let other = StateDatabase::open(&path).expect("open db");
-        let mut changes = StateChanges::watch(&path)
-            .expect("watch")
-            .expect("database exists");
-        assert_eq!(changes.changed().expect("ask"), None);
+        let created = changes.changed().expect("the new database");
+        changes.saw(created);
+        assert_eq!(changes.changed(), None);
 
         other
             .upsert_addon(&AddonRecord::new("Bagnon", "Bagnon", SourceKind::Wago))
             .expect("write");
-        let version = changes.changed().expect("ask").expect("a change");
+        let stamp = changes.changed().expect("a change");
         // Until it is marked as read, the change is reported again.
-        assert_eq!(changes.changed().expect("ask again"), Some(version));
-        changes.saw(version);
-        assert_eq!(changes.changed().expect("ask once read"), None);
+        assert_eq!(changes.changed(), Some(stamp.clone()));
+        changes.saw(stamp);
+        assert_eq!(changes.changed(), None);
+
+        // A database that is gone (being replaced, say) never reports a change.
+        drop(other);
+        fs::remove_file(&path).expect("remove");
+        assert_eq!(changes.changed(), None);
     }
 
     #[test]

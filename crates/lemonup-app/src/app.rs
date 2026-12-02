@@ -3548,8 +3548,8 @@ pub struct App {
     /// An addon list is being loaded into this game.
     import_running: bool,
     /// Notices changes another LemonUp (a CLI command, say) makes to the state database, so
-    /// the list shows them. `None` until the database exists.
-    state_changes: Option<StateChanges>,
+    /// the list shows them.
+    state_changes: StateChanges,
     /// When the list next looks for those changes.
     next_state_check: Instant,
     /// When the key being handled was read from the terminal; `None` in tests.
@@ -3615,13 +3615,7 @@ impl App {
         let backup_store = backup_root(&data_dir);
         let database = StateDatabase::open(state_db_file.clone())?;
         let addons = database.list_addons()?;
-        // Without it the list only misses changes made elsewhere; the app still starts.
-        let state_changes = StateChanges::watch(&state_db_file)
-            .inspect_err(|error| {
-                tracing::warn!(%error, "could not watch the state database for changes");
-            })
-            .ok()
-            .flatten();
+        let state_changes = StateChanges::watch(&state_db_file);
         let config_present = matches!(config_state, ConfigLoad::Loaded(_));
         let wago_env_key = environment_wago_api_key(process_env);
         // A game that isn't set up yet starts from the settings all games share.
@@ -4035,34 +4029,18 @@ impl App {
             && self.active_question().is_none()
     }
 
-    /// Shows the addons as stored when another LemonUp changed them. A failed read keeps the
-    /// list as it is and is tried again at the next look.
+    /// Shows the addons as stored when the state database changed: another LemonUp's change,
+    /// or once after this one's own job, which already shows its result. A failed read keeps
+    /// the list as it is and is tried again at the next look.
     fn reload_if_state_changed(&mut self) {
-        let Some(changes) = &self.state_changes else {
-            // The database may exist by now; what changed before this is already in the list.
-            self.state_changes = StateChanges::watch(&self.state_db_file)
-                .inspect_err(|error| {
-                    tracing::warn!(%error, "could not watch the state database for changes");
-                })
-                .ok()
-                .flatten();
+        let Some(stamp) = self.state_changes.changed() else {
             return;
-        };
-        let version = match changes.changed() {
-            Ok(Some(version)) => version,
-            Ok(None) => return,
-            Err(error) => {
-                tracing::warn!(%error, "could not look for changes to the state database");
-                return;
-            }
         };
         match StateDatabase::read_addons(&self.state_db_file) {
             Ok(addons) => {
                 self.dashboard.forget_failures_superseded_by(&addons);
                 self.apply(AppAction::ReplaceDashboardAddons(addons));
-                if let Some(changes) = &mut self.state_changes {
-                    changes.saw(version);
-                }
+                self.state_changes.saw(stamp);
             }
             Err(error) => {
                 tracing::warn!(%error, "could not read the addons another LemonUp changed");
@@ -10800,7 +10778,9 @@ mod tests {
             toc_pane: TocEditPane::default(),
             toc_apply_running: false,
             import_running: false,
-            state_changes: None,
+            state_changes: StateChanges::watch(
+                &std::env::temp_dir().join("lemonup-test-state.sqlite"),
+            ),
             next_state_check: Instant::now() + STATE_CHANGE_CHECK_INTERVAL,
             key_read_at: None,
             question_shown: None,
@@ -18083,7 +18063,7 @@ pick = "A Pick from TukUI."
         let mut app = app_for_tests(ShellMode::Dashboard);
         app.state_db_file = temp.join("state.sqlite");
         StateDatabase::open(&app.state_db_file).expect("open db");
-        app.state_changes = StateChanges::watch(&app.state_db_file).expect("watch");
+        app.state_changes = StateChanges::watch(&app.state_db_file);
         app
     }
 
@@ -18161,7 +18141,7 @@ pick = "A Pick from TukUI."
         app.apply(AppAction::ReplaceDashboardAddons(
             StateDatabase::read_addons(&app.state_db_file).expect("read"),
         ));
-        app.state_changes = StateChanges::watch(&app.state_db_file).expect("watch");
+        app.state_changes = StateChanges::watch(&app.state_db_file);
         for folder in ["Checked", "Updated", "Untouched"] {
             app.dashboard
                 .check_failures
