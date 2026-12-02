@@ -221,7 +221,8 @@ pub fn parse_wowi_filelist(bytes: &[u8]) -> Result<Vec<WowiFile>, String> {
         .filter_map(|raw| {
             Some(WowiFile {
                 id: raw.id.into_string(),
-                title: raw.title,
+                // WoWInterface titles carry HTML entities (`&amp;`); keep them decoded.
+                title: crate::domain::source_name(&raw.title).unwrap_or(raw.title),
                 version: text(raw.version)?,
                 author: raw.author,
                 downloads: count(raw.downloads),
@@ -269,6 +270,15 @@ mod tests {
       {"id":"Null","name":"No folders","modules":null},
       {"id":"Empty","name":"Empty folders","modules":{}}
     ]}"#;
+
+    #[test]
+    fn wowinterface_titles_show_without_html_codes() {
+        let files = parse_wowi_filelist(
+            br#"[{"id":"25328","title":"Carbonite All in One (Retail &amp; Classic)","version":"1"}]"#,
+        )
+        .expect("file list");
+        assert_eq!(files[0].title, "Carbonite All in One (Retail & Classic)");
+    }
 
     #[test]
     fn a_wago_answer_becomes_matches_and_counts_what_it_cannot_read() {
