@@ -11094,6 +11094,35 @@ mod tests {
     }
 
     #[test]
+    fn the_key_line_ends_on_the_terminals_own_background() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut app = app_for_tests(ShellMode::Dashboard);
+        app.shell_ui.footer_pulse = Some(FooterKeyPulse {
+            hint: FooterHintId::Install,
+            expires_at_tick: app.shell_ui.motion.tick_count + 2,
+        });
+        for (width, height) in [(80, 24), (120, 36)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("terminal");
+            terminal.draw(|frame| app.draw(frame)).expect("draw");
+            let buffer = terminal.backend().buffer().clone();
+            let last = height - 1;
+            // The last cell is on the terminal's background, so terminals
+            // that paint the padding from the last row leave it plain.
+            assert_eq!(
+                buffer[(width - 1, last)].bg,
+                Color::Reset,
+                "{width}x{height}"
+            );
+            // The rest of the row keeps the theme, and the lit key its lemon.
+            assert_eq!(buffer[(0, last)].bg, app.ui_theme.roles.background);
+            let lit = (0..width)
+                .filter(|x| buffer[(*x, last)].bg == app.ui_theme.roles.lemon)
+                .count();
+            assert_eq!(lit, 1, "the i key lights up: {width}x{height}");
+        }
+    }
+
+    #[test]
     fn footer_pulse_expires_after_motion_ticks() {
         let mut app = app_for_tests(ShellMode::Dashboard);
         app.apply(AppAction::SetFooterKeyPulse(Some(FooterKeyPulse {

@@ -619,6 +619,7 @@ impl App {
             Paragraph::new(self.dashboard_key_line(area.width)),
             layout.keys,
         );
+        keep_last_row_out_of_the_padding(frame, layout.keys);
     }
 
     /// "LEMONUP" in the brand gradient, the logo below 110 columns.
@@ -1725,6 +1726,23 @@ impl App {
             x += width + separator.len();
         }
         None
+    }
+}
+
+/// Leaves the last cell of the key line on the terminal's own background.
+///
+/// The key line is the window's last row. Ghostty and terminals built on it
+/// can paint the window's padding with the colors of the row next to it, so a
+/// key that lights up in lemon would draw a lemon stripe down to the window's
+/// edge. They don't do that for a row with any cell on the terminal's own
+/// background, so this one cell keeps the padding plain.
+fn keep_last_row_out_of_the_padding(frame: &mut Frame<'_>, keys: Rect) {
+    if keys.width == 0 || keys.height == 0 {
+        return;
+    }
+    let corner = (keys.right() - 1, keys.bottom() - 1);
+    if let Some(cell) = frame.buffer_mut().cell_mut(corner) {
+        cell.set_bg(Color::Reset);
     }
 }
 
