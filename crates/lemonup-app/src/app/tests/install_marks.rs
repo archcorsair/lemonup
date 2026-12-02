@@ -723,7 +723,7 @@ fn the_selected_column_holds_its_place_from_the_start() {
     let before = render_rows(&mut app, 140, 30);
     let text = before.join("\n");
     assert!(text.contains("│ Selected (0)"), "{text}");
-    assert!(text.contains("Select multiple addons"), "{text}");
+    assert!(text.contains("Select multiple with"), "{text}");
     // Its key reads as a key: "space" on a lemon pill, kept whole.
     {
         use ratatui::{Terminal, backend::TestBackend};
@@ -756,7 +756,7 @@ fn the_selected_column_holds_its_place_from_the_start() {
     let after = render_rows(&mut app, 140, 30);
     let text = after.join("\n");
     assert!(text.contains("│ Selected (1)"), "{text}");
-    assert!(!text.contains("Select multiple addons"), "{text}");
+    assert!(!text.contains("Select multiple with"), "{text}");
     assert_eq!(result_column(&after), column);
     // The narrow sheet keeps its line, shown only once something is selected.
     app.search_pane.marks = Default::default();
@@ -767,7 +767,7 @@ fn the_selected_column_holds_its_place_from_the_start() {
     let hint = |app: &mut App| {
         render_rows(app, 140, 30)
             .join("\n")
-            .contains("Select multiple addons")
+            .contains("Select multiple with")
     };
     assert!(hint(&mut app));
     app.search_pane.key_box = Some(Default::default());

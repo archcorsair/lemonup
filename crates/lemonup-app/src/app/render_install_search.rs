@@ -589,7 +589,7 @@ impl App {
                 let room = u16::try_from(room).unwrap_or(u16::MAX);
                 let mut hint = wrap_lines(
                     &[Line::from(Span::styled(
-                        "Select multiple addons to install with",
+                        "Select multiple with",
                         roles.muted,
                     ))],
                     room,
