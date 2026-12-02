@@ -301,18 +301,22 @@ impl App {
             return body;
         }
         if let Some(request) = pane.pending_direct_install() {
-            let card = self.direct_install_card_lines(request);
+            // As tall as its lines once wrapped inside the border, so a long
+            // name never pushes the keys out of the card.
+            let card_width = width.min(68);
+            let card = wrap_lines(
+                &self.direct_install_card_lines(request),
+                card_width.saturating_sub(2).max(1),
+            );
             let height = u16::try_from(card.len()).unwrap_or(u16::MAX) + 2;
             body.widget(height, move |area, buffer| {
-                let card_width = area.width.min(68);
-                let card_area = Rect::new(area.x, area.y, card_width, area.height);
+                let card_area = Rect::new(area.x, area.y, card_width.min(area.width), area.height);
                 Paragraph::new(card)
                     .block(
                         Block::default()
                             .borders(Borders::ALL)
                             .border_style(Style::default().fg(self.ui_theme.roles.border)),
                     )
-                    .wrap(Wrap { trim: false })
                     .render(card_area, buffer);
             });
             return body;

@@ -766,6 +766,31 @@ fn the_selected_column_holds_its_place_from_the_start() {
 }
 
 #[test]
+fn a_long_name_keeps_the_install_question_whole_beside_the_selected_column() {
+    use crate::app::direct_install::{DirectInstallProvider, DirectInstallRequest};
+    let mut app = install_app();
+    let repo = "a-very-long-repository-name-for-an-addon"; // 40 characters
+    app.search_pane.install_state = SearchInstallState::ConfirmDirect {
+        request: DirectInstallRequest {
+            provider: DirectInstallProvider::Github,
+            target: format!("https://github.com/someone/{repo}"),
+            display: format!("someone/{repo}"),
+        },
+    };
+    // The column narrows the card, so its question wraps; the card grows
+    // to keep its keys.
+    let rows = render_rows(&mut app, 92, 30);
+    let text = rows.join("\n");
+    assert!(text.contains("│ Selected (0)"), "{text}");
+    // In the card, not only on the key line at the bottom.
+    assert!(
+        rows.iter()
+            .any(|row| row.trim_start().starts_with('│') && row.contains("not now")),
+        "{text}"
+    );
+}
+
+#[test]
 fn many_selected_addons_end_in_a_count_of_the_rest() {
     let mut app = install_app();
     let names: Vec<String> = (1..=40).map(|n| format!("Long Addon Name {n}")).collect();
