@@ -683,6 +683,36 @@ mod tests {
     }
 
     #[test]
+    fn the_install_commands_take_a_link_without_https() {
+        let cli = Cli::try_parse_from([
+            "lemonup",
+            "install-github",
+            "github.com/WeakAuras/WeakAuras2",
+        ])
+        .expect("parse install-github");
+        match cli.command.expect("subcommand") {
+            Commands::InstallGithub { addon, .. } => {
+                assert_eq!(addon, "https://github.com/WeakAuras/WeakAuras2");
+            }
+            other => panic!("expected install-github command, got {other:?}"),
+        }
+        assert_eq!(
+            parse_wowinterface_install_target(
+                "wowinterface.com/downloads/info25687-ElvUI_WindTools.html"
+            )
+            .expect("wowi link"),
+            "25687"
+        );
+        assert_eq!(
+            parse_tukui_install_target("tukui.org/elvui").expect("tukui link"),
+            "elvui"
+        );
+        // Another site is still refused.
+        assert!(parse_github_install_target("example.com/WeakAuras/WeakAuras2").is_err());
+        assert!(parse_github_install_target("github.com@example.com/a/b").is_err());
+    }
+
+    #[test]
     fn find_command_parses_and_yes_needs_link() {
         let cli = Cli::try_parse_from(["lemonup", "find"]).expect("find parses");
         assert!(matches!(

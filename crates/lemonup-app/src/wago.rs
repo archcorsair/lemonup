@@ -267,7 +267,7 @@ pub fn parse_wago_target(value: &str) -> Result<String, String> {
         let Some(host) = url.host_str() else {
             return Err("Wago URL is missing a host".to_string());
         };
-        if !host.ends_with("wago.io") {
+        if !crate::http::host_is(host, "wago.io") {
             return Err("Wago URL must point to wago.io".to_string());
         }
 
@@ -1717,6 +1717,9 @@ mod tests {
     fn parse_wago_target_rejects_non_wago_url() {
         assert!(parse_wago_target("https://example.com/addons/details").is_err());
         assert!(parse_wago_target("example.com/addons/details").is_err());
+        // A site whose name only ends like Wago.io's is another site.
+        assert!(parse_wago_target("https://notwago.io/addons/details").is_err());
+        assert!(parse_wago_target("notwago.io/addons/details").is_err());
         assert!(parse_wago_target("../details").is_err());
     }
 
