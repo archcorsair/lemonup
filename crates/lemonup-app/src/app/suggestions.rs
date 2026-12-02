@@ -461,6 +461,17 @@ impl SearchPaneState {
         }
     }
 
+    /// The suggestions to keep when the sheet opens again, with the row the
+    /// cursor is on now, so they come back on it.
+    pub(super) fn kept_suggestions(&self) -> Option<Box<Suggestions>> {
+        let mut kept = self.suggestions.clone()?;
+        if self.showing_suggestions && self.selected_result.is_some() {
+            kept.selected = self.selected_result;
+            kept.selected_id = self.selected_result().map(|result| result.id.clone());
+        }
+        Some(kept)
+    }
+
     /// The suggestions stop showing; the row the cursor was on is kept for
     /// their return.
     pub(super) fn remember_suggestions_row(&mut self) {
@@ -538,7 +549,7 @@ impl App {
         if let Some(current) = pane.suggestions.as_deref()
             && current.flavor == flavor
         {
-            if pane.showing_suggestions {
+            if pane.showing_suggestions && pane.selected_result.is_some() {
                 suggestions.selected = pane.selected_result;
                 suggestions.selected_id = pane.selected_result().map(|result| result.id.clone());
             } else {

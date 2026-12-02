@@ -2802,7 +2802,7 @@ impl SearchPaneState {
             self.clone()
         } else {
             Self {
-                suggestions: self.suggestions.clone(),
+                suggestions: self.kept_suggestions(),
                 ..Self::default()
             }
         };

@@ -1025,3 +1025,51 @@ fn asked_again_the_cursor_stays_on_the_row_it_is_on_now() {
         now
     );
 }
+
+#[test]
+fn asked_twice_while_loading_the_cursor_keeps_its_row() {
+    let mut app = suggestions_app();
+    app.known_addons = Vec::new();
+    open_install(&mut app);
+    loaded(&mut app, usual_answer());
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Down);
+    let now = app
+        .search_pane
+        .selected_result()
+        .map(|result| result.id.clone());
+    app.wago_api_key = Some("key-1".to_string());
+    assert_eq!(open_install(&mut app).len(), 1);
+    // Asked again before the first answer: no rows show, and the row is kept.
+    app.wago_api_key = Some("key-2".to_string());
+    assert_eq!(open_install(&mut app).len(), 1);
+    loaded(&mut app, usual_answer());
+    assert_eq!(
+        app.search_pane
+            .selected_result()
+            .map(|result| result.id.clone()),
+        now
+    );
+}
+
+#[test]
+fn opening_install_again_comes_back_on_the_row_you_left() {
+    let mut app = suggestions_app();
+    open_install(&mut app);
+    loaded(&mut app, usual_answer());
+    for _ in 0..3 {
+        press(&mut app, KeyCode::Down);
+    }
+    press(&mut app, KeyCode::Up);
+    let left = app
+        .search_pane
+        .selected_result()
+        .map(|result| result.id.clone());
+    assert!(open_install(&mut app).is_empty());
+    assert_eq!(
+        app.search_pane
+            .selected_result()
+            .map(|result| result.id.clone()),
+        left
+    );
+}
