@@ -130,9 +130,12 @@ const IDLE_TICK_RATE: StdDuration = StdDuration::from_millis(250);
 /// How long the terminal's own progress bar stays as a job left it.
 const TERMINAL_BAR_HOLD: StdDuration = StdDuration::from_millis(500);
 const ANIMATED_TICK_RATE: StdDuration = StdDuration::from_millis(100);
-/// How long a cut version holds at its start and its end before it moves
-/// on: about two seconds of animated ticks.
-const MARQUEE_HOLD_TICKS: usize =
+/// How long a cut version waits before it starts to scroll: one second of
+/// animated ticks.
+const MARQUEE_START_TICKS: usize =
+    (StdDuration::from_secs(1).as_millis() / ANIMATED_TICK_RATE.as_millis()) as usize;
+/// How long its end holds before it jumps back: two seconds, time to read it.
+const MARQUEE_END_TICKS: usize =
     (StdDuration::from_secs(2).as_millis() / ANIMATED_TICK_RATE.as_millis()) as usize;
 const BACKUP_SPAM_GUARD_WINDOW: Duration = Duration::seconds(10);
 /// How long a done or note message stays on the status line.
@@ -4886,6 +4889,17 @@ impl App {
                     .collect(),
                 ConfigRowKind::Text | ConfigRowKind::Toggle => {
                     vec![AppMessage::ConfigToggleSelected]
+                }
+            }),
+            // Space switches a setting that is on or off, as enter does. On
+            // any other row it does nothing: it never starts typing in a box
+            // or runs an action.
+            KeyCode::Char(' ') => Some({
+                let field = self.config_pane.selected_field();
+                if field.kind() == ConfigRowKind::Toggle && !self.look_setting_forced(field) {
+                    vec![AppMessage::ConfigToggleSelected]
+                } else {
+                    vec![]
                 }
             }),
             _ => None,
@@ -11014,6 +11028,48 @@ mod tests {
     }
 
     #[test]
+    fn in_ghostty_the_key_line_ends_on_the_terminals_own_background() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let bottom_row = |app: &mut App, width: u16, height: u16| {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("terminal");
+            terminal.draw(|frame| app.draw(frame)).expect("draw");
+            let buffer = terminal.backend().buffer().clone();
+            (0..width)
+                .map(|x| buffer[(x, height - 1)].bg)
+                .collect::<Vec<_>>()
+        };
+        for shell_mode in [ShellMode::Dashboard, ShellMode::Onboarding] {
+            let mut app = app_for_tests(shell_mode);
+            app.runtime.display.ghostty_padding = true;
+            app.shell_ui.footer_pulse = Some(FooterKeyPulse {
+                hint: if shell_mode == ShellMode::Dashboard {
+                    FooterHintId::Install
+                } else {
+                    FooterHintId::Cancel
+                },
+                expires_at_tick: app.shell_ui.motion.tick_count + 2,
+            });
+            let theme = app.ui_theme.roles.background;
+            let lemon = app.ui_theme.roles.lemon;
+            for (width, height) in [(80, 24), (120, 36)] {
+                let row = bottom_row(&mut app, width, height);
+                let at = format!("{shell_mode:?} {width}x{height}");
+                // The last cell is on the terminal's background, so Ghostty
+                // leaves the padding under the row plain.
+                assert_eq!(row[usize::from(width) - 1], Color::Reset, "{at}");
+                // The rest of the row keeps the theme, and the lit key its lemon.
+                assert_eq!(row[0], theme, "{at}");
+                assert!(row.contains(&lemon), "{at}: the key lights up");
+            }
+
+            // Other terminals keep the theme's background in every cell.
+            app.runtime.display.ghostty_padding = false;
+            let row = bottom_row(&mut app, 80, 24);
+            assert!(!row.contains(&Color::Reset), "{shell_mode:?}: {row:?}");
+        }
+    }
+
+    #[test]
     fn footer_pulse_expires_after_motion_ticks() {
         let mut app = app_for_tests(ShellMode::Dashboard);
         app.apply(AppAction::SetFooterKeyPulse(Some(FooterKeyPulse {
@@ -12899,6 +12955,49 @@ mod tests {
         assert_eq!(
             app.messages_for_key(KeyEvent::from(KeyCode::Enter)),
             vec![AppMessage::ConfigCommitEdit]
+        );
+    }
+
+    #[test]
+    fn space_switches_a_setting_that_is_on_or_off_and_nothing_else() {
+        let mut app = app_for_tests(ShellMode::Dashboard);
+        open_overlay(&mut app, DetailMode::Config, OverlayKind::Config);
+        let select = |app: &mut App, field: ConfigField| {
+            app.config_pane.selected_field = ConfigField::ALL
+                .iter()
+                .position(|candidate| *candidate == field)
+                .expect("field present");
+        };
+        let space = || KeyEvent::from(KeyCode::Char(' '));
+
+        select(&mut app, ConfigField::ShowLibs);
+        assert_eq!(
+            app.messages_for_key(space()),
+            vec![AppMessage::ConfigToggleSelected]
+        );
+        // A stepped value, a box to type in and an action row ignore it.
+        for field in [
+            ConfigField::AutoCheckInterval,
+            ConfigField::WagoApiKey,
+            ConfigField::ChangeGameFolder,
+        ] {
+            select(&mut app, field);
+            assert_eq!(app.messages_for_key(space()), vec![], "{field:?}");
+        }
+        // A setting the terminal decides can't be switched from here.
+        app.runtime.display.no_color = true;
+        select(&mut app, ConfigField::Theme);
+        assert_eq!(app.messages_for_key(space()), vec![]);
+        app.runtime.display.no_color = false;
+
+        // While a key is typed, space is a letter.
+        select(&mut app, ConfigField::WagoApiKey);
+        app.apply(AppAction::SetConfigPaneState(
+            app.config_pane.begin_editing(),
+        ));
+        assert_eq!(
+            app.messages_for_key(space()),
+            vec![AppMessage::ConfigInputChar(' ')]
         );
     }
 
@@ -19044,8 +19143,8 @@ pick = "A Pick from TukUI."
                 app.has_active_animation(),
                 "a scrolling version keeps the tick animated"
             );
-            // Holds for 2 seconds of animated ticks.
-            tick(&mut app, crate::app::MARQUEE_HOLD_TICKS - 1);
+            // Holds for 1 second of animated ticks.
+            tick(&mut app, crate::app::MARQUEE_START_TICKS - 1);
             assert_eq!(version_shown(&mut app, 0), "v1.6.0-foreve\u{2026}");
             // Then one character per tick.
             tick(&mut app, 1);
@@ -19057,12 +19156,12 @@ pick = "A Pick from TukUI."
             tick(&mut app, last - 2);
             assert_eq!(version_shown(&mut app, 0), window(last));
             assert!(window(last).ends_with("extra-long"));
-            tick(&mut app, crate::app::MARQUEE_HOLD_TICKS - 1);
+            tick(&mut app, crate::app::MARQUEE_END_TICKS - 1);
             assert_eq!(version_shown(&mut app, 0), window(last));
             // Then jumps back to the start and goes again.
             tick(&mut app, 1);
             assert_eq!(version_shown(&mut app, 0), "v1.6.0-foreve\u{2026}");
-            tick(&mut app, crate::app::MARQUEE_HOLD_TICKS);
+            tick(&mut app, crate::app::MARQUEE_START_TICKS);
             assert_eq!(version_shown(&mut app, 0), window(1));
         }
 
@@ -19110,7 +19209,7 @@ pick = "A Pick from TukUI."
 
             // It scrolls by characters, and no frame is wider than the column.
             let mut frames = vec![cut];
-            for _ in 0..crate::app::MARQUEE_HOLD_TICKS + WIDE.chars().count() {
+            for _ in 0..crate::app::MARQUEE_START_TICKS + WIDE.chars().count() {
                 tick(&mut app, 1);
                 let (frame, width) = wide_version_shown(&mut app);
                 assert!(width <= cut_width, "{frame:?} takes {width} cells");
@@ -19126,10 +19225,21 @@ pick = "A Pick from TukUI."
         }
 
         #[test]
+        fn the_selected_rows_cut_version_starts_to_scroll_after_one_second() {
+            let mut app = app_with_long_versions();
+            assert_eq!(version_shown(&mut app, 0), "v1.6.0-foreve\u{2026}");
+            // One second of animated ticks, at 100 ms each.
+            tick(&mut app, 9);
+            assert_eq!(version_shown(&mut app, 0), "v1.6.0-foreve\u{2026}");
+            tick(&mut app, 1);
+            assert_ne!(version_shown(&mut app, 0), "v1.6.0-foreve\u{2026}");
+        }
+
+        #[test]
         fn only_the_selected_row_scrolls() {
             let mut app = app_with_long_versions();
             app.search_pane.results[1].version = Some(LONG_VERSION.to_string());
-            tick(&mut app, crate::app::MARQUEE_HOLD_TICKS + 3);
+            tick(&mut app, crate::app::MARQUEE_START_TICKS + 3);
             assert_eq!(
                 version_shown(&mut app, 0),
                 LONG_VERSION.chars().skip(4).take(14).collect::<String>()
@@ -19141,7 +19251,7 @@ pick = "A Pick from TukUI."
         fn moving_the_selection_restarts_the_scroll() {
             let mut app = app_with_long_versions();
             app.search_pane.results[1].version = Some(LONG_VERSION.to_string());
-            tick(&mut app, crate::app::MARQUEE_HOLD_TICKS + 5);
+            tick(&mut app, crate::app::MARQUEE_START_TICKS + 5);
             assert_ne!(version_shown(&mut app, 0), "v1.6.0-foreve\u{2026}");
 
             app.apply(AppAction::SetSearchPaneState(app.search_pane.select_next()));
@@ -19149,7 +19259,7 @@ pick = "A Pick from TukUI."
             // The new row starts at its beginning; the old one is cut again.
             assert_eq!(version_shown(&mut app, 1), "v1.6.0-foreve\u{2026}");
             assert_eq!(version_shown(&mut app, 0), "v1.6.0-foreve\u{2026}");
-            tick(&mut app, crate::app::MARQUEE_HOLD_TICKS - 1);
+            tick(&mut app, crate::app::MARQUEE_START_TICKS - 1);
             assert_eq!(version_shown(&mut app, 1), "v1.6.0-foreve\u{2026}");
             tick(&mut app, 1);
             assert_ne!(version_shown(&mut app, 1), "v1.6.0-foreve\u{2026}");
@@ -19159,7 +19269,7 @@ pick = "A Pick from TukUI."
         fn reduce_motion_keeps_the_version_cut() {
             let mut app = app_with_long_versions();
             app.ui_theme.reduce_motion = true;
-            for ticks in [0, crate::app::MARQUEE_HOLD_TICKS, 5, 40] {
+            for ticks in [0, crate::app::MARQUEE_START_TICKS, 5, 40] {
                 tick(&mut app, ticks);
                 assert_eq!(version_shown(&mut app, 0), "v1.6.0-foreve\u{2026}");
             }
@@ -19170,7 +19280,7 @@ pick = "A Pick from TukUI."
         fn a_version_that_fits_never_scrolls_or_asks_for_animation() {
             let mut app = app_for_tests(ShellMode::Dashboard);
             open_install_results(&mut app);
-            tick(&mut app, crate::app::MARQUEE_HOLD_TICKS + 3);
+            tick(&mut app, crate::app::MARQUEE_START_TICKS + 3);
             assert_eq!(version_shown(&mut app, 0), "1.0.0");
             assert!(!app.has_active_animation());
             // Wide enough to show all of it: nothing is cut, nothing scrolls.
