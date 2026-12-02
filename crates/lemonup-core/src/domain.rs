@@ -255,9 +255,15 @@ pub fn source_name(raw: &str) -> Option<String> {
     (!name.is_empty()).then(|| name.to_string())
 }
 
+/// `raw`, a name an addon source gives, as LemonUp shows it: [`source_name`], or `raw` itself
+/// when nothing would be left.
+pub fn shown_source_name(raw: &str) -> String {
+    source_name(raw).unwrap_or_else(|| raw.to_string())
+}
+
 /// Decodes the HTML entities addon sites put in names (`&amp;`, `&lt;`, `&gt;`, `&quot;`,
 /// `&#39;`, `&apos;` and numeric `&#NN;` or `&#xNN;`). Anything else is kept as it is.
-fn decode_html_entities(raw: &str) -> String {
+pub fn decode_html_entities(raw: &str) -> String {
     let mut decoded = String::with_capacity(raw.len());
     let mut rest = raw;
     while let Some(start) = rest.find('&') {
