@@ -4,7 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::thread;
 
-use crate::client::{CLIENTS, GameDetection, detect_game, game_files_in};
+use crate::client::{CLIENTS, Client, GameDetection, detect_game, game_files_in};
 use crate::domain::GameFlavor;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -237,14 +237,8 @@ fn validate_install_layout(path: &Path) -> std::result::Result<(), String> {
         .collect::<Vec<_>>();
 
     // Same rule as flavor detection: the client folder is the AddOns dir's grandparent.
-    match detect_game(path) {
-        GameDetection::Supported(_) => {}
-        GameDetection::Unsupported { version, .. } => {
-            return Err(format!(
-                "LemonUp doesn't support game version {version} yet. Update LemonUp, then try again."
-            ));
-        }
-        GameDetection::NotAClient => return Err(NOT_A_GAME_FOLDER.to_string()),
+    if Client::of_addons_dir(path).is_none() {
+        return Err(NOT_A_GAME_FOLDER.to_string());
     }
     if !parts
         .iter()
@@ -256,6 +250,13 @@ fn validate_install_layout(path: &Path) -> std::result::Result<(), String> {
 
     if parts.len() < 3 {
         return Err("path is too short to be a WoW AddOns directory".to_string());
+    }
+
+    // The install is asked for its version only once the path has an AddOns folder's shape.
+    if let GameDetection::Unsupported { version, .. } = detect_game(path) {
+        return Err(format!(
+            "LemonUp doesn't support game version {version} yet. Update LemonUp, then try again."
+        ));
     }
 
     let wow_root =
@@ -747,6 +748,19 @@ mod tests {
         );
         assert_eq!(validate_addons_location(&addons), Err(error));
         assert!(resolve_install_addons_paths(&addons).is_empty());
+
+        // A folder there that is no AddOns folder is refused for that, not for the version.
+        let account = addons
+            .parent()
+            .and_then(Path::parent)
+            .expect("client folder")
+            .join("WTF")
+            .join("Account");
+        fs::create_dir_all(&account).expect("create WTF");
+        assert_eq!(
+            validate_addons_path(&account),
+            Err("path must contain Interface/AddOns".to_string())
+        );
     }
 
     #[test]

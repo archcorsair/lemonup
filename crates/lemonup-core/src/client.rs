@@ -159,8 +159,10 @@ fn installed_version(addons_dir: &Path, client: &Client) -> Option<InstalledVers
 /// The most of an info file LemonUp reads. Real ones are a few kilobytes.
 const INFO_FILE_LIMIT: u64 = 1024 * 1024;
 
-/// A small text file's content. `None` when it is missing, can't be read or is not a
-/// regular file. Bytes that are not UTF-8 are replaced, never an error.
+/// A small text file's content. `None` when it is missing, can't be read, is not a
+/// regular file or is larger than [`INFO_FILE_LIMIT`]: the start of a file that was cut
+/// off could end in half a line and name another product or version. Bytes that are not
+/// UTF-8 are replaced, never an error.
 fn read_small_file(path: &Path) -> Option<String> {
     if !fs::metadata(path).ok()?.is_file() {
         return None;
@@ -168,9 +170,12 @@ fn read_small_file(path: &Path) -> Option<String> {
     let mut bytes = Vec::new();
     fs::File::open(path)
         .ok()?
-        .take(INFO_FILE_LIMIT)
+        .take(INFO_FILE_LIMIT + 1)
         .read_to_end(&mut bytes)
         .ok()?;
+    if bytes.len() as u64 > INFO_FILE_LIMIT {
+        return None;
+    }
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
@@ -567,6 +572,41 @@ mod tests {
         fs::remove_dir(&build_info_path).expect("remove folder");
         fs::write(&build_info_path, [0xff, 0xfe, 0x00, 0x7c, 0x0a, 0xff]).expect("bytes");
         assert_eq!(detect_game(&addons), usual);
+    }
+
+    #[test]
+    fn an_info_file_over_the_limit_is_not_read() {
+        let limit = usize::try_from(super::INFO_FILE_LIMIT).expect("limit");
+        let header = "Branch!STRING:0|Active!DEC:1|Version!STRING:0|Product!STRING:0\n";
+        // Classic Era's row, placed so that the limit cuts its product to `wow_classic`.
+        let cut = "us|1|1.15.9.1|wow_classic";
+        let filler_row = "|1|12.1.7.1|wow\n";
+        let filler = "u".repeat(limit - header.len() - filler_row.len() - cut.len());
+        let table = format!("{header}{filler}{filler_row}{cut}_era\n");
+        assert_eq!(
+            &table[..limit],
+            format!("{header}{filler}{filler_row}{cut}")
+        );
+
+        let temp = tempdir().expect("tempdir");
+        let addons = install(temp.path(), "_classic_", Some("wow_classic"), &table);
+        // The folder's usual game, not Classic Era from half a line.
+        assert_eq!(
+            detect_game(&addons),
+            GameDetection::Supported(GameFlavor::Mists)
+        );
+
+        // A file of exactly the limit is read whole.
+        let row = "us|1|4.4.2.1|wow_classic\n";
+        let filler = "u".repeat(limit - header.len() - filler_row.len() - row.len());
+        let table = format!("{header}{filler}{filler_row}{row}");
+        assert_eq!(table.len(), limit);
+        let temp = tempdir().expect("tempdir");
+        let addons = install(temp.path(), "_classic_", Some("wow_classic"), &table);
+        assert_eq!(
+            detect_game(&addons),
+            GameDetection::Supported(GameFlavor::Cata)
+        );
     }
 
     #[test]

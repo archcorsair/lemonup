@@ -22,7 +22,9 @@ pub enum SourceKind {
 #[serde(rename_all = "snake_case")]
 pub enum GameFlavor {
     Retail,
-    /// Classic Era, with Season of Discovery and Hardcore (client 1.x before 1.60).
+    /// Classic Era, with Season of Discovery and Hardcore (client 1.x before 1.60). LemonUp
+    /// 2.10 and older wrote it as `classic`.
+    #[serde(alias = "classic")]
     ClassicEra,
     /// The Burning Crusade Classic, today the Anniversary realms (client 2.x).
     Tbc,
@@ -82,8 +84,12 @@ impl GameFlavor {
         }
     }
 
-    /// The game a [`GameFlavor::key`] names.
+    /// The game a [`GameFlavor::key`] names. `classic` is Classic Era as LemonUp 2.10 and
+    /// older wrote it; it is read, never written.
     pub fn from_key(key: &str) -> Option<Self> {
+        if key == "classic" {
+            return Some(Self::ClassicEra);
+        }
         Self::ALL.into_iter().find(|flavor| flavor.key() == key)
     }
 }
@@ -476,6 +482,28 @@ mod tests {
         }
         assert_eq!(GameFlavor::from_key("titan"), None);
         assert_eq!(GameFlavor::from_key("Retail"), None);
+    }
+
+    #[test]
+    fn classic_as_older_versions_wrote_it_reads_as_classic_era() {
+        assert_eq!(
+            GameFlavor::from_key("classic"),
+            Some(GameFlavor::ClassicEra)
+        );
+        assert_eq!(
+            serde_json::from_str::<GameFlavor>("\"classic\"").expect("old key"),
+            GameFlavor::ClassicEra
+        );
+        assert_eq!(
+            serde_json::from_str::<GameFlavor>("\"classic_era\"").expect("key"),
+            GameFlavor::ClassicEra
+        );
+        // It is never written.
+        assert_eq!(GameFlavor::ClassicEra.key(), "classic_era");
+        assert_eq!(
+            serde_json::to_string(&GameFlavor::ClassicEra).expect("json"),
+            "\"classic_era\""
+        );
     }
 
     #[test]

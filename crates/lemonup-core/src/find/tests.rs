@@ -706,6 +706,14 @@ fn wowinterface_files_for_a_classic_game_are_the_ones_that_list_its_interface() 
         file("forever", "16001"),
         file("retail", "120107"),
         file("every-classic", "11509 20506 30405 40402 50504"),
+        // Uploads for the original games, which ended one minor version lower.
+        file("old-vanilla", "11200"),
+        file("old-tbc", "20400"),
+        file("old-wrath", "30300"),
+        file("old-cata", "40300"),
+        file("old-mists", "50400"),
+        // The first build of each Classic game.
+        file("first-builds", "11300 20500 30400 40400 50500"),
     ];
     let ids = |flavor| {
         wowi_files_for_flavor(files.clone(), flavor)
@@ -714,11 +722,12 @@ fn wowinterface_files_for_a_classic_game_are_the_ones_that_list_its_interface() 
             .collect::<Vec<_>>()
     };
 
-    assert_eq!(ids(GameFlavor::ClassicEra), ["era", "every-classic"]);
-    assert_eq!(ids(GameFlavor::Tbc), ["tbc", "every-classic"]);
-    assert_eq!(ids(GameFlavor::Wrath), ["wrath", "every-classic"]);
-    assert_eq!(ids(GameFlavor::Cata), ["cata", "every-classic"]);
-    assert_eq!(ids(GameFlavor::Mists), ["mists", "every-classic"]);
+    let both = ["every-classic", "first-builds"];
+    assert_eq!(ids(GameFlavor::ClassicEra), [&["era"], &both[..]].concat());
+    assert_eq!(ids(GameFlavor::Tbc), [&["tbc"], &both[..]].concat());
+    assert_eq!(ids(GameFlavor::Wrath), [&["wrath"], &both[..]].concat());
+    assert_eq!(ids(GameFlavor::Cata), [&["cata"], &both[..]].concat());
+    assert_eq!(ids(GameFlavor::Mists), [&["mists"], &both[..]].concat());
 }
 
 fn exact_wago_pick(fixture: &Fixture) -> (FindInputs, Vec<AddonRecord>, FindReport) {

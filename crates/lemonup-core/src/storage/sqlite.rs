@@ -2888,6 +2888,37 @@ mod tests {
     }
 
     #[test]
+    fn a_classic_row_from_an_older_lemonup_is_classic_era_and_stays_linked() {
+        let temp = tempdir().expect("tempdir");
+        let database = StateDatabase::open(temp.path().join("state.sqlite")).expect("open db");
+        let mut addon = AddonRecord::new("Questie", "Questie", SourceKind::GitHub);
+        addon.source_url = Some("https://github.com/example/questie".to_string());
+        database.upsert_addon(&addon).expect("seed");
+        store_value(&database, "Questie", "flavor", "classic");
+
+        let stored = database
+            .get_addon_by_folder("Questie")
+            .expect("get")
+            .expect("row");
+        assert_eq!(stored.flavor, GameFlavor::ClassicEra);
+        assert_eq!(stored.source, SourceKind::GitHub);
+        assert_eq!(stored.unrecognized, None);
+        assert_eq!(database.list_addons().expect("list")[0], stored);
+
+        // The next write stores today's key.
+        database.upsert_addon(&stored).expect("write");
+        let written: String = database
+            .connection
+            .query_row(
+                "SELECT flavor FROM addons WHERE folder = 'Questie'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("flavor");
+        assert_eq!(written, "classic_era");
+    }
+
+    #[test]
     fn unknown_flavor_kind_and_ownership_load_without_breaking_the_list() {
         let temp = tempdir().expect("tempdir");
         let mut database = StateDatabase::open(temp.path().join("state.sqlite")).expect("open db");
