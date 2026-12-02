@@ -13,7 +13,8 @@ trap 'rm -rf "$work"' EXIT
 # Without -X it is a GET, or a POST when fields are given, as with the real gh.
 # A GET is logged to $GETS with its fields and answered from
 # $FIXTURES/<endpoint without query, / as _>.json, or fails like gh does when
-# that file is missing. A POST is logged to $CALLS and sends nothing.
+# that file is missing. A POST is logged to $CALLS and sends nothing; with
+# FAIL_POST set it then fails like a refused request.
 mkdir -p "$work/bin"
 cat > "$work/bin/gh" <<'EOF'
 #!/usr/bin/env bash
@@ -34,6 +35,10 @@ if [ -z "$method" ]; then
 fi
 if [ "$method" = POST ]; then
   echo "POST $endpoint$fields" >> "$CALLS"
+  if [ -n "${FAIL_POST:-}" ]; then
+    echo "gh: Resource not accessible by integration (HTTP 403)" >&2
+    exit 1
+  fi
   exit 0
 fi
 echo "GET $endpoint$fields" >> "$GETS"
@@ -50,10 +55,13 @@ failures=0
 case_dir=
 fixtures=
 
-# Starts a case: run 100 of workflow 7 on branch feat/x in
+# Starts a case: run 100 of workflow 7 (nix.yml) on branch feat/x in
 # archcorsair/lemonup, completed on its first attempt, with no newer run.
 new_case() {
   case_dir="$work/$1"
+  head_repo=archcorsair/lemonup
+  workflow_path=.github/workflows/nix.yml
+  fail_post=
   fixtures="$case_dir/fixtures"
   mkdir -p "$fixtures"
   : > "$case_dir/calls"
@@ -65,7 +73,7 @@ new_case() {
 run_state() { printf '%s' "$1" > "$fixtures/repos_archcorsair_lemonup_actions_runs_100.json"; }
 jobs() { printf '{"total_count": %s, "jobs": %s}' "${2:-0}" "$1" > "$fixtures/repos_archcorsair_lemonup_actions_runs_100_attempts_1_jobs.json"; }
 annotations() { printf '%s' "$2" > "$fixtures/repos_archcorsair_lemonup_check-runs_$1_annotations.json"; }
-runs() { printf '{"workflow_runs": %s}' "$1" > "$fixtures/repos_archcorsair_lemonup_actions_workflows_7_runs.json"; }
+runs() { printf '{"total_count": %s, "workflow_runs": %s}' "${2:-1}" "$1" > "$fixtures/repos_archcorsair_lemonup_actions_workflows_7_runs.json"; }
 
 shortage='[{"annotation_level": "failure", "message": "The job was not acquired by Runner of type hosted even after multiple attempts"}, {"annotation_level": "notice", "message": "Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times."}]'
 self_hosted='[{"annotation_level": "failure", "message": "The job was not acquired by Runner of type self-hosted even after multiple attempts"}]'
@@ -78,8 +86,8 @@ passed='{"id": 12, "name": "Nix (x86_64-linux)", "conclusion": "success", "runne
 # Runs the script for the current case. $1 overrides HEAD_BRANCH.
 run_script() {
   PATH="$work/bin:$PATH" FIXTURES="$fixtures" CALLS="$case_dir/calls" GETS="$case_dir/gets" \
-    REPO=archcorsair/lemonup RUN_ID=100 WORKFLOW_ID=7 \
-    HEAD_BRANCH="${1-feat/x}" HEAD_REPO=archcorsair/lemonup CREATED_AT=2026-12-02T09:46:55Z \
+    FAIL_POST="$fail_post" REPO=archcorsair/lemonup RUN_ID=100 WORKFLOW_ID=7 WORKFLOW_PATH="$workflow_path" \
+    HEAD_BRANCH="${1-feat/x}" HEAD_REPO="$head_repo" CREATED_AT=2026-12-02T09:46:55Z \
     bash "$script" > "$case_dir/out" 2>&1
 }
 
@@ -116,7 +124,17 @@ new_case two-jobs-without-runner
 jobs "[$(no_runner 11 'Nix (aarch64-darwin)'), $(no_runner 13 'Nix (x86_64-darwin)'), $passed]" 3
 annotations 11 "$shortage"
 annotations 13 "$shortage"
-run_script; expect "several jobs without a runner re-run only the failed jobs" 0 "POST repos/archcorsair/lemonup/actions/runs/100/rerun-failed-jobs" $?
+run_script; expect "several jobs without a runner re-run the whole run" 0 "POST repos/archcorsair/lemonup/actions/runs/100/rerun" $?
+
+new_case passed-skipped-neutral
+jobs "[$(no_runner 11 'Nix (aarch64-darwin)'), $passed, $(with_runner 14 'Lint' neutral), $(no_runner 15 'Publish' skipped)]" 4
+annotations 11 "$shortage"
+run_script; expect "jobs that passed, were skipped or ended neutral don't block the retry" 0 "POST repos/archcorsair/lemonup/actions/jobs/11/rerun" $?
+
+new_case no-conclusion
+jobs "[$(no_runner 11 'Nix (aarch64-darwin)'), {\"id\": 13, \"name\": \"Nix (x86_64-darwin)\", \"conclusion\": null, \"runner_name\": \"\"}]" 2
+annotations 11 "$shortage"
+run_script; expect "a job without a conclusion is not retried" 0 "" $? "ended as none (no-runner)"
 
 new_case query-fields
 jobs "[$(no_runner 11 'Nix (aarch64-darwin)')]" 1
@@ -127,6 +145,16 @@ if ! grep -qx "GET repos/archcorsair/lemonup/actions/workflows/7/runs branch=fea
   got=2
 fi
 expect "newer runs are looked up by branch and creation time, from any event" 0 "POST repos/archcorsair/lemonup/actions/jobs/11/rerun" $got
+
+new_case run-read-last
+jobs "[$(no_runner 11 'Nix (aarch64-darwin)')]" 1
+annotations 11 "$shortage"
+run_script; got=$?
+if [ "$(tail -n 1 "$case_dir/gets")" != "GET repos/archcorsair/lemonup/actions/runs/100" ]; then
+  echo "  gets were:"; sed 's/^/  | /' "$case_dir/gets"
+  got=2
+fi
+expect "the run's attempt is read last, just before the re-run" 0 "POST repos/archcorsair/lemonup/actions/jobs/11/rerun" $got
 
 new_case real-failure
 jobs "[$(with_runner 11 'Nix (aarch64-darwin)' failure)]" 1
@@ -175,14 +203,27 @@ new_case newer-run
 jobs "[$(no_runner 11 'Nix (aarch64-darwin)')]" 1
 annotations 11 "$shortage"
 runs '[{"id": 105, "head_repository": {"full_name": "archcorsair/lemonup"}},
-       {"id": 100, "head_repository": {"full_name": "archcorsair/lemonup"}}]'
+       {"id": 100, "head_repository": {"full_name": "archcorsair/lemonup"}}]' 2
 run_script; expect "a run replaced by a newer one is not retried" 0 "" $? "A newer run exists"
+
+new_case older-run
+jobs "[$(no_runner 11 'Nix (aarch64-darwin)')]" 1
+annotations 11 "$shortage"
+runs '[{"id": 100, "head_repository": {"full_name": "archcorsair/lemonup"}},
+       {"id": 99, "head_repository": {"full_name": "archcorsair/lemonup"}}]' 2
+run_script; expect "an older run of the same branch doesn't block the retry" 0 "POST repos/archcorsair/lemonup/actions/jobs/11/rerun" $?
+
+new_case too-many-runs
+jobs "[$(no_runner 11 'Nix (aarch64-darwin)')]" 1
+annotations 11 "$shortage"
+runs '[{"id": 100, "head_repository": {"full_name": "archcorsair/lemonup"}}]' 101
+run_script; expect "more than 100 runs since this one is not retried" 0 "" $? "More than 100 runs"
 
 new_case newer-run-from-fork
 jobs "[$(no_runner 11 'Nix (aarch64-darwin)')]" 1
 annotations 11 "$shortage"
 runs '[{"id": 105, "head_repository": {"full_name": "someone/lemonup"}},
-       {"id": 100, "head_repository": {"full_name": "archcorsair/lemonup"}}]'
+       {"id": 100, "head_repository": {"full_name": "archcorsair/lemonup"}}]' 2
 run_script; expect "a newer run of a fork's branch with the same name doesn't block the retry" 0 "POST repos/archcorsair/lemonup/actions/jobs/11/rerun" $?
 
 new_case rerun-since
@@ -206,6 +247,29 @@ new_case no-branch
 jobs "[$(no_runner 11 'Nix (aarch64-darwin)')]" 1
 annotations 11 "$shortage"
 run_script ""; expect "a run without a branch is not retried" 0 "" $? "has no branch"
+
+new_case no-head-repo
+jobs "[$(no_runner 11 'Nix (aarch64-darwin)')]" 1
+annotations 11 "$shortage"
+head_repo=
+run_script; expect "a run whose fork was deleted is not retried" 0 "" $? "repository is gone"
+
+new_case release-path
+jobs "[$(no_runner 11 'Build (aarch64-apple-darwin)')]" 1
+annotations 11 "$shortage"
+workflow_path=.github/workflows/release.yml
+run_script; expect "a Release run is retried like a Nix run" 0 "POST repos/archcorsair/lemonup/actions/jobs/11/rerun" $?
+
+new_case other-path-case
+jobs "[$(no_runner 11 'Nix (aarch64-darwin)')]" 1
+annotations 11 "$shortage"
+workflow_path=.github/workflows/Nix.yml
+run_script; expect "a workflow file whose name only differs in case is not retried" 0 "" $? "not from nix.yml or release.yml"
+
+new_case odd-job-id
+jobs '[{"id": "11x", "name": "Nix (aarch64-darwin)", "conclusion": "cancelled", "runner_name": ""}]' 1
+annotations 11x "$shortage"
+run_script; expect "a job id that isn't a number stops with an error" 1 "" $?
 
 new_case no-failed-jobs
 jobs "[$passed]" 1
@@ -231,7 +295,15 @@ annotations 11 "$shortage"
 printf ' ' > "$fixtures/repos_archcorsair_lemonup_actions_workflows_7_runs.json"
 run_script; expect "a blank answer for newer runs stops with an error, not a retry" 1 "" $?
 
+new_case blank-run
+jobs "[$(no_runner 11 'Nix (aarch64-darwin)')]" 1
+annotations 11 "$shortage"
+printf ' ' > "$fixtures/repos_archcorsair_lemonup_actions_runs_100.json"
+run_script; expect "a blank answer for the run stops with an error, not a retry" 1 "" $?
+
 new_case run-request-fails
+jobs "[$(no_runner 11 'Nix (aarch64-darwin)')]" 1
+annotations 11 "$shortage"
 rm "$fixtures/repos_archcorsair_lemonup_actions_runs_100.json"
 run_script; expect "a failed request for the run stops with an error" 1 "" $?
 
@@ -247,6 +319,12 @@ jobs "[$(no_runner 11 'Nix (aarch64-darwin)')]" 1
 annotations 11 "$shortage"
 rm "$fixtures/repos_archcorsair_lemonup_actions_workflows_7_runs.json"
 run_script; expect "a failed request for newer runs stops with an error" 1 "" $?
+
+new_case rerun-request-fails
+jobs "[$(no_runner 11 'Nix (aarch64-darwin)')]" 1
+annotations 11 "$shortage"
+fail_post=1
+run_script; expect "a refused re-run makes the step fail" 1 "POST repos/archcorsair/lemonup/actions/jobs/11/rerun" $?
 
 if [ "$failures" -gt 0 ]; then
   echo "$failures test(s) failed"

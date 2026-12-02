@@ -2,9 +2,9 @@
 set -euo pipefail
 
 # Called by .github/workflows/retry-runner-shortage.yml after a Nix or Release
-# run failed, with REPO, RUN_ID, WORKFLOW_ID, HEAD_BRANCH, HEAD_REPO and
-# CREATED_AT from that run. Re-runs it once, only when every job that didn't
-# pass is one GitHub never gave a hosted runner. Tested by
+# run failed, with REPO, RUN_ID, WORKFLOW_ID, WORKFLOW_PATH, HEAD_BRANCH,
+# HEAD_REPO and CREATED_AT from that run. Re-runs it once, only when every job
+# that didn't pass is one GitHub never gave a hosted runner. Tested by
 # retry-runner-shortage.test.sh.
 #
 # Branch and job names come from the run and may come from a fork, so they
@@ -21,17 +21,23 @@ count() {
   echo "$1"
 }
 
+# The workflow's `if:` compares the path without case; this compares it exactly.
+case "$WORKFLOW_PATH" in
+  .github/workflows/nix.yml | .github/workflows/release.yml) ;;
+  *)
+    echo "The run is not from nix.yml or release.yml, so it is not retried."
+    exit 0
+    ;;
+esac
+
 if [ -z "$HEAD_BRANCH" ]; then
   echo "The run has no branch, so it is not retried."
   exit 0
 fi
 
-# The run as it is now: a person may have re-run it since it failed.
-run=$(gh api "repos/$REPO/actions/runs/$RUN_ID")
-attempt=$(jq -r '.run_attempt' <<< "$run")
-status=$(jq -r '.status' <<< "$run")
-if [ "$attempt" != "1" ] || [ "$status" != "completed" ]; then
-  echo "Run $RUN_ID is on attempt $attempt ($status), so it is not retried."
+# A run from a fork that was deleted since has no head repository.
+if [ -z "$HEAD_REPO" ]; then
+  echo "The run's repository is gone, so it is not retried."
   exit 0
 fi
 
@@ -53,6 +59,7 @@ fi
 
 not_acquired=()
 while read -r job_id conclusion runner; do
+  job_id=$(count "$job_id")
   if [ "$conclusion" != "cancelled" ] || [ "$runner" != "no-runner" ]; then
     echo "Job $job_id ended as $conclusion ($runner), so the run is not retried."
     exit 0
@@ -71,9 +78,14 @@ done <<< "$rows"
 # A newer run of this workflow for the same branch, from any event, replaces
 # this one. Re-running the old one would put it back in the concurrency group
 # and could cancel the newer run. Only runs created since this one are
-# listed. Checked last to keep the gap before the re-run short.
+# listed.
 runs=$(gh api -X GET "repos/$REPO/actions/workflows/$WORKFLOW_ID/runs" \
   -f branch="$HEAD_BRANCH" -f created=">=$CREATED_AT" -F per_page=100)
+runs_total=$(count "$(jq '.total_count // (.workflow_runs | length)' <<< "$runs")")
+if [ "$runs_total" -gt 100 ]; then
+  echo "More than 100 runs since run $RUN_ID, so it is not retried."
+  exit 0
+fi
 newer=$(count "$(jq --argjson id "$RUN_ID" --arg repo "$HEAD_REPO" \
   '[.workflow_runs[] | select(.id > $id and (.head_repository.full_name // "") == $repo)] | length' <<< "$runs")")
 if [ "$newer" -gt 0 ]; then
@@ -81,13 +93,24 @@ if [ "$newer" -gt 0 ]; then
   exit 0
 fi
 
-# Re-running one job also re-runs the jobs that need it. Only one job per
-# attempt can be re-run on its own, so several go through "re-run failed
-# jobs", which leaves the jobs that passed alone.
+# The run as it is now, read last to keep the gap before the re-run short: a
+# person may have re-run it since it failed.
+run=$(gh api "repos/$REPO/actions/runs/$RUN_ID")
+attempt=$(count "$(jq -r '.run_attempt' <<< "$run")")
+status=$(jq -r '.status' <<< "$run")
+if [ "$attempt" != "1" ] || [ "$status" != "completed" ]; then
+  echo "Run $RUN_ID is on attempt $attempt ($status), so it is not retried."
+  exit 0
+fi
+
+# Re-running one job also re-runs the jobs that need it. GitHub only promises
+# that "re-run failed jobs" covers failed jobs, and these were cancelled, so
+# several go through a re-run of the whole run. In Release nothing was
+# published, because publishing needs every build.
 if [ "${#not_acquired[@]}" -eq 1 ]; then
   echo "Re-running job ${not_acquired[0]}."
   gh api -X POST "repos/$REPO/actions/jobs/${not_acquired[0]}/rerun" --silent
 else
-  echo "Re-running the ${#not_acquired[@]} jobs of run $RUN_ID that never got a runner."
-  gh api -X POST "repos/$REPO/actions/runs/$RUN_ID/rerun-failed-jobs" --silent
+  echo "Re-running run $RUN_ID: ${#not_acquired[@]} of its jobs never got a runner."
+  gh api -X POST "repos/$REPO/actions/runs/$RUN_ID/rerun" --silent
 fi
