@@ -1169,8 +1169,11 @@ fn validate_download_url(value: &str) -> Result<Url, String> {
     let Some(host) = parsed.host_str() else {
         return Err("Wago download URL is missing a host".to_string());
     };
-    if !host.ends_with("wago.io") {
+    if !crate::http::host_is(host, "wago.io") {
         return Err("Wago download URL must stay on a wago.io host".to_string());
+    }
+    if parsed.scheme() != "https" {
+        return Err("Wago download URL must use https".to_string());
     }
     Ok(parsed)
 }
@@ -1452,7 +1455,7 @@ mod tests {
         addon_details_url, addon_search_url, determine_parent_folder, discover_extracted_folders,
         extract_zip_archive, inspect_downloaded_wago_addon, install_downloaded_wago_addon,
         load_popular, merge_search_results, parse_popular, parse_wago_target, release_version,
-        update_downloaded_wago_addon, versions_match,
+        update_downloaded_wago_addon, validate_download_url, versions_match,
     };
     use crate::source_error::SourceErrorKind;
     use lemonup_core::{AddonRecord, GameFlavor, OwnedFolder, SourceKind, StateDatabase};
@@ -1741,6 +1744,25 @@ mod tests {
         assert!(parse_wago_target("https://notwago.io/addons/details").is_err());
         assert!(parse_wago_target("notwago.io/addons/details").is_err());
         assert!(parse_wago_target("../details").is_err());
+    }
+
+    #[test]
+    fn a_download_link_is_https_on_wago_io_or_a_part_of_it() {
+        for link in [
+            "https://addons.wago.io/download/example.zip",
+            "https://wago.io/download/example.zip",
+        ] {
+            assert!(validate_download_url(link).is_ok(), "{link}");
+        }
+        for link in [
+            "http://addons.wago.io/download/example.zip",
+            "https://notwago.io/download/example.zip",
+            "https://addons.wago.io.example.com/download/example.zip",
+            "https://example.com/wago.io/example.zip",
+            "ftp://addons.wago.io/download/example.zip",
+        ] {
+            assert!(validate_download_url(link).is_err(), "{link}");
+        }
     }
 
     #[test]
