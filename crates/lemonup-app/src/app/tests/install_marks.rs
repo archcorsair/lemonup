@@ -735,7 +735,7 @@ fn the_selected_column_holds_its_place_from_the_start() {
                 let line: String = (0..buffer.area.width)
                     .map(|x| buffer[(x, y)].symbol().to_string())
                     .collect();
-                line.find("\u{a0}space\u{a0}").map(|byte| {
+                line.find(" space ").map(|byte| {
                     let x = u16::try_from(line[..byte].chars().count()).expect("x");
                     (x, y)
                 })

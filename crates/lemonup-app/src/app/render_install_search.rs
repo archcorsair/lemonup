@@ -584,20 +584,30 @@ impl App {
                         .search_state_lines(width.saturating_sub(SELECTED_RAIL_WIDTH).max(1))
                         .is_none();
                 // The key stands out as a pill, lit as the key line lights a
-                // key; no-break spaces keep it whole when the hint wraps.
-                let hint = wrap_lines(
-                    &[Line::from(vec![
-                        Span::styled("Select multiple addons to install with ", roles.muted),
-                        Span::styled(
-                            "\u{a0}space\u{a0}",
-                            Style::default()
-                                .fg(roles.background)
-                                .bg(roles.lemon)
-                                .add_modifier(Modifier::BOLD),
-                        ),
-                    ])],
-                    u16::try_from(room).unwrap_or(u16::MAX),
+                // key. It goes after the words when it fits there whole, else
+                // on a row of its own.
+                let room = u16::try_from(room).unwrap_or(u16::MAX);
+                let mut hint = wrap_lines(
+                    &[Line::from(Span::styled(
+                        "Select multiple addons to install with",
+                        roles.muted,
+                    ))],
+                    room,
                 );
+                let pill = Span::styled(
+                    " space ",
+                    Style::default()
+                        .fg(roles.background)
+                        .bg(roles.lemon)
+                        .add_modifier(Modifier::BOLD),
+                );
+                match hint.last_mut() {
+                    Some(last) if last.width() + 1 + pill.width() <= usize::from(room) => {
+                        last.spans.push(Span::raw(" "));
+                        last.spans.push(pill);
+                    }
+                    _ => hint.push(Line::from(pill)),
+                }
                 // Whole or not at all.
                 if rows_shown && lines.len() + hint.len() <= usize::from(height) {
                     lines.extend(hint);
