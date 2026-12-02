@@ -79,7 +79,7 @@ pub(super) enum Section {
 impl Section {
     fn heading(self) -> &'static str {
         match self {
-            Self::Picks => "Picks",
+            Self::Picks => "LemonUp's Top Picks",
             Self::Wago => "Popular on Wago.io",
             Self::WowInterface => "Popular on WoWInterface",
         }
@@ -597,14 +597,17 @@ impl App {
             .as_deref()
             .is_some_and(Suggestions::loading);
         let lines = self.suggestion_lines();
-        let show_author = area.width >= 72;
-        let version_width = self.search_results_version_width(area.width, show_author);
+        // No downloads column (the Wago.io list isn't ordered by them, and
+        // Picks mostly have none): the preview gives the count instead, and
+        // the author keeps its column down to a narrower sheet than in search.
+        let show_author = area.width >= 61;
+        let version_width = self.search_results_version_width(area.width, show_author, false);
         Widget::render(
             Table::new(
                 Vec::<Row>::new(),
-                search_table_widths(show_author, version_width),
+                search_table_widths(show_author, false, version_width),
             )
-            .header(self.search_header_row(show_author))
+            .header(self.search_header_row(show_author, false))
             .column_spacing(2),
             Rect::new(area.x, area.y, area.width, 1),
             buffer,
@@ -685,11 +688,15 @@ impl App {
                         continue;
                     };
                     let selected = focused && pane.selected_result == Some(*index);
-                    let row = self.search_result_row(result, selected, show_author, version_width);
+                    let row =
+                        self.search_result_row(result, selected, show_author, false, version_width);
                     let mut state = TableState::default();
                     render_stateful(
-                        Table::new(vec![row], search_table_widths(show_author, version_width))
-                            .column_spacing(2),
+                        Table::new(
+                            vec![row],
+                            search_table_widths(show_author, false, version_width),
+                        )
+                        .column_spacing(2),
                         row_area,
                         buffer,
                         &mut state,

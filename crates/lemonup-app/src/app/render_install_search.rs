@@ -25,9 +25,15 @@ const SEARCH_VERSION_MAX_WIDTH: u16 = 18;
 /// in a table `table_width` wide. The Addon column gets its roomy width
 /// first; when there is no room the column stays at its minimum and
 /// versions are cut.
-fn search_version_width(longest: usize, table_width: u16, show_author: bool) -> u16 {
-    let columns: u16 = if show_author { 4 } else { 3 };
-    let others = 9 + if show_author { 20 } else { 0 } + 2 * (columns - 1);
+fn search_version_width(
+    longest: usize,
+    table_width: u16,
+    show_author: bool,
+    show_downloads: bool,
+) -> u16 {
+    let columns: u16 = 2 + u16::from(show_author) + u16::from(show_downloads);
+    let others =
+        if show_downloads { 9 } else { 0 } + if show_author { 20 } else { 0 } + 2 * (columns - 1);
     let room = table_width.saturating_sub(others + SEARCH_ADDON_ROOMY_WIDTH);
     let wanted = u16::try_from(longest)
         .unwrap_or(u16::MAX)
@@ -35,13 +41,20 @@ fn search_version_width(longest: usize, table_width: u16, show_author: bool) -> 
     wanted.min(room.max(SEARCH_VERSION_MIN_WIDTH))
 }
 
-/// The results' column widths.
-pub(super) fn search_table_widths(show_author: bool, version_width: u16) -> Vec<Constraint> {
+/// The results' column widths. The suggestions leave out downloads.
+pub(super) fn search_table_widths(
+    show_author: bool,
+    show_downloads: bool,
+    version_width: u16,
+) -> Vec<Constraint> {
     let mut widths = vec![Constraint::Min(SEARCH_ADDON_MIN_WIDTH)];
     if show_author {
         widths.push(Constraint::Length(20));
     }
-    widths.extend([Constraint::Length(9), Constraint::Length(version_width)]);
+    if show_downloads {
+        widths.push(Constraint::Length(9));
+    }
+    widths.push(Constraint::Length(version_width));
     widths
 }
 
@@ -1321,17 +1334,17 @@ impl App {
         let show_author = table_area.width >= 72;
         // Every result, not just the visible window, so the column keeps
         // its width while the list scrolls.
-        let version_width = self.search_results_version_width(table_area.width, show_author);
+        let version_width = self.search_results_version_width(table_area.width, show_author, true);
         let rows = pane.results[window_start..window_end]
             .iter()
             .enumerate()
             .map(|(index, result)| {
                 let selected = focused && pane.selected_result == Some(window_start + index);
-                self.search_result_row(result, selected, show_author, version_width)
+                self.search_result_row(result, selected, show_author, true, version_width)
             })
             .collect::<Vec<_>>();
-        let table = Table::new(rows, search_table_widths(show_author, version_width))
-            .header(self.search_header_row(show_author).bottom_margin(1))
+        let table = Table::new(rows, search_table_widths(show_author, true, version_width))
+            .header(self.search_header_row(show_author, true).bottom_margin(1))
             .column_spacing(2);
         let mut state = TableState::default();
         render_stateful(table, table_area, buffer, &mut state);
@@ -1364,7 +1377,12 @@ impl App {
 
     /// The Version column's width for every result, so it keeps its width
     /// while the list scrolls.
-    pub(super) fn search_results_version_width(&self, table_width: u16, show_author: bool) -> u16 {
+    pub(super) fn search_results_version_width(
+        &self,
+        table_width: u16,
+        show_author: bool,
+        show_downloads: bool,
+    ) -> u16 {
         let longest_version = self
             .search_pane
             .results
@@ -1372,17 +1390,23 @@ impl App {
             .map(|result| result.version.as_deref().map_or(0, cells))
             .max()
             .unwrap_or(0);
-        search_version_width(longest_version, table_width, show_author)
+        search_version_width(longest_version, table_width, show_author, show_downloads)
     }
 
     /// The results' column headings.
-    pub(super) fn search_header_row(&self, show_author: bool) -> Row<'static> {
+    pub(super) fn search_header_row(
+        &self,
+        show_author: bool,
+        show_downloads: bool,
+    ) -> Row<'static> {
         let heading = self.ui_theme.roles.muted.add_modifier(Modifier::BOLD);
         let mut header = vec![Cell::from(Span::styled("   Addon", heading))];
         if show_author {
             header.push(Cell::from(Span::styled("Author", heading)));
         }
-        header.push(Cell::from(Span::styled("Downloads", heading)));
+        if show_downloads {
+            header.push(Cell::from(Span::styled("Downloads", heading)));
+        }
         header.push(Cell::from(Span::styled("Version", heading)));
         Row::new(header)
     }
@@ -1394,6 +1418,7 @@ impl App {
         result: &WagoSearchResult,
         selected: bool,
         show_author: bool,
+        show_downloads: bool,
         version_width: u16,
     ) -> Row<'static> {
         let pane = &self.search_pane;
@@ -1452,16 +1477,18 @@ impl App {
         if show_author {
             cells.push(Cell::from(Span::styled(author.to_string(), muted)));
         }
-        cells.push(Cell::from(Span::styled(
-            format!(
-                "{:>9}",
-                result
-                    .download_count
-                    .map(format_download_count)
-                    .unwrap_or_default()
-            ),
-            muted,
-        )));
+        if show_downloads {
+            cells.push(Cell::from(Span::styled(
+                format!(
+                    "{:>9}",
+                    result
+                        .download_count
+                        .map(format_download_count)
+                        .unwrap_or_default()
+                ),
+                muted,
+            )));
+        }
         cells.push(Cell::from(Span::styled(
             self.search_version_text(
                 result.version.as_deref().unwrap_or_default(),
@@ -1528,6 +1555,25 @@ impl App {
                     .add_modifier(Modifier::BOLD),
             )),
         ];
+        // The suggestions have no downloads column, so the count is here.
+        if self.search_pane.showing_suggestions
+            && let Some(count) = result.download_count
+        {
+            let source = match self
+                .search_pane
+                .known_entry(result)
+                .map(|addon| &addon.source)
+            {
+                Some(KnownSource::WowInterface { .. }) => "WoWInterface",
+                Some(KnownSource::Tukui { .. }) => "TukUI",
+                Some(KnownSource::GitHub { .. }) => "GitHub",
+                _ => "Wago.io",
+            };
+            lines.push(Line::from(Span::styled(
+                format!("{} downloads on {source}", format_download_count(count)),
+                muted,
+            )));
+        }
         if let Some(addon) = self.search_pane.known_entry(result) {
             lines.extend(self.known_preview_lines(addon));
             return lines;

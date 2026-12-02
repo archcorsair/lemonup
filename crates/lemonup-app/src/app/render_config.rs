@@ -343,7 +343,7 @@ impl App {
                      LemonUp and shows it at the top of the addon list"
                     .to_string(),
                 ConfigField::ShowAddonSuggestions => {
-                    "shows popular addons and Picks in Install before you type".to_string()
+                    "shows popular addons and Top Picks in Install before you type".to_string()
                 }
                 ConfigField::BackupWtf => {
                     "copies your keybinds, macros and addon setups before updates".to_string()
@@ -489,7 +489,7 @@ impl App {
                  addon list.",
             ),
             ConfigField::ShowAddonSuggestions => plain(
-                "Shows popular addons and Picks in Install before you type. Turn it off and \
+                "Shows popular addons and LemonUp's Top Picks in Install before you type. Turn it off and \
                  LemonUp doesn't fetch them.",
             ),
             ConfigField::BackupWtf => plain(

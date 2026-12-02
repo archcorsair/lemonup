@@ -257,11 +257,22 @@ fn the_lists_list_an_addon_once_picks_first_then_wago_then_wowinterface() {
         .map(|line| {
             line.trim_matches(|character: char| character == '│' || character.is_whitespace())
         })
-        .filter(|line| ["Picks", "Popular on Wago.io", "Popular on WoWInterface"].contains(line))
+        .filter(|line| {
+            [
+                "LemonUp's Top Picks",
+                "Popular on Wago.io",
+                "Popular on WoWInterface",
+            ]
+            .contains(line)
+        })
         .collect();
     assert_eq!(
         headings,
-        ["Picks", "Popular on Wago.io", "Popular on WoWInterface"],
+        [
+            "LemonUp's Top Picks",
+            "Popular on Wago.io",
+            "Popular on WoWInterface"
+        ],
         "{text}"
     );
 }
@@ -691,4 +702,36 @@ fn a_key_saved_while_the_lists_load_asks_again_and_drops_the_keyless_answer() {
         let text = screen(&mut app, 80, 24);
         assert!(!text.contains("Add your Wago.io key"), "{typed:?}: {text}");
     }
+}
+
+#[test]
+fn the_lists_have_no_downloads_column_and_the_preview_gives_the_count() {
+    let mut app = suggestions_app();
+    open_install(&mut app);
+    loaded(&mut app, usual_answer());
+    let text = screen(&mut app, 80, 24);
+    // Without the downloads column the author fits at 80x24.
+    assert!(text.contains("Author"), "{text}");
+    assert!(!text.contains("Downloads"), "{text}");
+    assert!(!text.contains("5M"), "{text}");
+    // The Wago.io Pick: its count is in the preview, from Wago.io.
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Down);
+    let text = screen(&mut app, 80, 24);
+    assert!(text.contains("5M downloads on Wago.io"), "{text}");
+    // A row without a count says nothing about downloads.
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Down);
+    let text = screen(&mut app, 80, 24);
+    assert!(!text.contains("downloads on"), "{text}");
+    // The WoWInterface row gives WoWInterface's count.
+    app.search_pane.selected_result = Some(5);
+    let text = screen(&mut app, 80, 24);
+    assert!(text.contains("downloads on WoWInterface"), "{text}");
+    // Search results keep their downloads column and no preview count.
+    app.search_pane.selected_result = Some(1);
+    app.search_pane.showing_suggestions = false;
+    let text = screen(&mut app, 80, 24);
+    assert!(text.contains("Downloads"), "{text}");
+    assert!(!text.contains("downloads on"), "{text}");
 }
