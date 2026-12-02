@@ -668,22 +668,45 @@ fn the_selected_addons_stay_in_sight_while_you_search_again() {
     assert!(!rows.iter().any(|row| row.contains("Selected (2): ")));
 
     // While they install, the run's own line takes over on a narrow sheet;
-    // the column stays on a wide one, each addon marked with how it goes.
+    // the column stays on a wide one, counting them by how they go (the rows
+    // beside it name them).
     app.search_pane.focus = SearchFocus::Results;
     press(&mut app, KeyCode::Enter);
     assert!(app.search_pane.batch.is_some());
     assert!(!screen(&mut app).contains("Selected ("));
     let rows = render_rows(&mut app, 140, 30);
-    assert!(
-        rows.iter().any(|row| row.contains("│ Selected (2)")),
+    let rail = |rows: &[String]| -> Vec<String> {
+        rows.iter()
+            // The sheet's border, its rows, the column, the border (|'s in Simple).
+            .filter_map(|row| {
+                let cells: Vec<&str> = row.split(['│', '|']).collect();
+                (cells.len() == 4).then(|| cells[2].trim().to_string())
+            })
+            .filter(|cell| !cell.is_empty())
+            .collect()
+    };
+    assert_eq!(
+        rail(&rows)[..2],
+        ["Selected (2)", "○ 2 waiting"],
         "{rows:#?}"
     );
-    assert!(
-        rows.iter().any(|row| row.contains("│ ○ Bagnon")),
+    assert!(!rail(&rows).iter().any(|cell| cell.contains("Bagnon")));
+
+    // Each state has its count and mark, in one column.
+    let batch = app.search_pane.batch.as_mut().expect("the run");
+    batch.installed("bagnon", None, None);
+    batch.failed("adi", "Try again later.".to_string());
+    let rows = render_rows(&mut app, 140, 30);
+    assert_eq!(
+        rail(&rows)[..3],
+        ["Selected (2)", "✓ 1 installed", "✗ 1 didn't install"],
         "{rows:#?}"
     );
-    assert!(
-        rows.iter().any(|row| row.contains("○ AdiBags")),
+    app.ui_theme.symbols = crate::theme::Symbols::SIMPLE;
+    let rows = render_rows(&mut app, 140, 30);
+    assert_eq!(
+        rail(&rows)[..3],
+        ["Selected (2)", "ok 1 installed", "x  1 didn't install"],
         "{rows:#?}"
     );
 }
@@ -700,12 +723,11 @@ fn the_selected_column_holds_its_place_from_the_start() {
     let before = render_rows(&mut app, 140, 30);
     let text = before.join("\n");
     assert!(text.contains("│ Selected (0)"), "{text}");
-    assert!(text.contains("Space selects an addon."), "{text}");
-    // Selecting one fills it in, and the results stay where they were
-    // (AdiBags, not selected, as the mark of a selected row is its own).
+    assert!(text.contains("Space on a row"), "{text}");
+    // Selecting one fills it in, and the results' columns stay where they were.
     let result_column = |rows: &[String]| {
         rows.iter()
-            .find_map(|row| row.find("AdiBags").map(|byte| row[..byte].chars().count()))
+            .find_map(|row| row.find("Version").map(|byte| row[..byte].chars().count()))
             .unwrap_or_else(|| panic!("{rows:#?}"))
     };
     let column = result_column(&before);
@@ -713,11 +735,34 @@ fn the_selected_column_holds_its_place_from_the_start() {
     let after = render_rows(&mut app, 140, 30);
     let text = after.join("\n");
     assert!(text.contains("│ Selected (1)"), "{text}");
-    assert!(!text.contains("Space selects an addon."), "{text}");
+    assert!(!text.contains("Space on a row"), "{text}");
     assert_eq!(result_column(&after), column);
     // The narrow sheet keeps its line, shown only once something is selected.
     app.search_pane.marks = Default::default();
     assert!(!screen(&mut app).contains("Selected ("));
+
+    // Where space doesn't select, the column keeps its place but not the hint:
+    // over the key box,
+    let hint = |app: &mut App| {
+        render_rows(app, 140, 30)
+            .join("\n")
+            .contains("Space on a row")
+    };
+    assert!(hint(&mut app));
+    app.search_pane.key_box = Some(Default::default());
+    assert!(!hint(&mut app));
+    assert!(
+        render_rows(&mut app, 140, 30)
+            .join("\n")
+            .contains("│ Selected (0)")
+    );
+    app.search_pane.key_box = None;
+    // and while one addon installs.
+    app.search_pane = app
+        .search_pane
+        .start_install_check(&result("bagnon", "Bagnon"));
+    app.wago_install_in_progress = true;
+    assert!(!hint(&mut app));
 }
 
 #[test]

@@ -493,37 +493,102 @@ impl App {
         // Each entry: its mark, its name, and a muted note after the name.
         let mut entries: Vec<(Span<'static>, String, Style, Option<String>)> = Vec::new();
         if let Some(batch) = &pane.batch {
-            // How each one of the run is going, with the marks of its rows.
+            // How the run is going, counted by state with the marks of its
+            // rows, so the column stays short and repeats no names the rows
+            // beside it show.
             let symbols = self.ui_theme.symbols;
+            let count = |matches: fn(&RunState) -> bool| {
+                batch
+                    .rows()
+                    .iter()
+                    .filter(|row| matches(&row.state))
+                    .count()
+            };
+            let states: [(usize, &str, Style, &str); 7] = [
+                (
+                    count(|state| matches!(state, RunState::Installing)),
+                    self.spinner_frame(),
+                    lemon,
+                    "installing",
+                ),
+                (
+                    count(|state| matches!(state, RunState::Held(_))),
+                    "?",
+                    lemon,
+                    "need your answer",
+                ),
+                (
+                    count(|state| matches!(state, RunState::Waiting)),
+                    "○",
+                    roles.muted,
+                    "waiting",
+                ),
+                (
+                    count(|state| matches!(state, RunState::Installed(_))),
+                    symbols.done,
+                    Style::default().fg(roles.green),
+                    "installed",
+                ),
+                (
+                    count(|state| matches!(state, RunState::Failed(_))),
+                    symbols.failed,
+                    Style::default().fg(roles.red),
+                    "didn't install",
+                ),
+                (
+                    count(|state| matches!(state, RunState::Kept)),
+                    "·",
+                    roles.muted,
+                    "kept your copy",
+                ),
+                (
+                    count(|state| matches!(state, RunState::NotTried)),
+                    "·",
+                    roles.muted,
+                    "not tried",
+                ),
+            ];
+            // The marks share a column, as wide as the widest one.
+            let mark_width = states
+                .iter()
+                .map(|(_, mark, _, _)| cells(mark))
+                .max()
+                .unwrap_or(1);
             let text = Style::default().fg(roles.text);
-            for row in batch.rows() {
-                let (mark, style) = match &row.state {
-                    RunState::Waiting => ("○", roles.muted),
-                    RunState::Installing => (self.spinner_frame(), lemon),
-                    RunState::Held(_) => ("?", lemon),
-                    RunState::Installed(_) => (symbols.done, Style::default().fg(roles.green)),
-                    RunState::Kept | RunState::NotTried => ("·", roles.muted),
-                    RunState::Failed(_) => (symbols.failed, Style::default().fg(roles.red)),
-                };
-                entries.push((
-                    Span::styled(format!("{mark} "), style),
-                    row.name.clone(),
-                    text,
-                    None,
-                ));
+            for (count, mark, style, word) in states {
+                if count == 0 || lines.len() >= usize::from(height) {
+                    continue;
+                }
+                let pad = " ".repeat(mark_width.saturating_sub(cells(mark)) + 1);
+                lines.push(Line::from(vec![
+                    Span::styled(format!("{mark}{pad}"), style),
+                    Span::styled(format!("{count} {word}"), text),
+                ]));
             }
+            return Some(lines);
         } else {
             let items = pane.marks.items();
             if items.is_empty() {
-                // Only where there are rows to select.
-                if pane.showing_suggestions || !pane.results.is_empty() {
-                    lines.extend(wrap_lines(
-                        &[Line::from(Span::styled(
-                            "Space selects an addon. Select several to install them together.",
-                            roles.muted,
-                        ))],
-                        u16::try_from(room).unwrap_or(u16::MAX),
-                    ));
+                // Only while the sheet shows rows to select: not over the
+                // key box, a link to install, or an install under way, where
+                // space does something else or nothing.
+                let rows_shown = pane.key_box.is_none()
+                    && pane.pending_direct_install().is_none()
+                    && !self.install_running()
+                    && (pane.showing_suggestions || !pane.results.is_empty())
+                    && self
+                        .search_state_lines(width.saturating_sub(SELECTED_RAIL_WIDTH).max(1))
+                        .is_none();
+                let hint = wrap_lines(
+                    &[Line::from(Span::styled(
+                        "Space on a row selects it. Select several to install them together.",
+                        roles.muted,
+                    ))],
+                    u16::try_from(room).unwrap_or(u16::MAX),
+                );
+                // Whole or not at all.
+                if rows_shown && lines.len() + hint.len() <= usize::from(height) {
+                    lines.extend(hint);
                 }
                 return Some(lines);
             }
