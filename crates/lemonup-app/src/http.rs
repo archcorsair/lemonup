@@ -59,6 +59,36 @@ fn client_builder_with(connect: Duration, read: Duration) -> ClientBuilder {
         .user_agent("LemonUp/2 (+https://github.com/archcorsair/lemonup)")
         .connect_timeout(connect)
         .read_timeout(read)
+        .redirect(redirect_policy())
+}
+
+/// Follows redirects as reqwest does on its own, as many as it does, except one that would
+/// leave https. That one is handed back as it is, and it ends as an error: a download goes
+/// through `follow_download_redirects`, any other answer through `ensure_success`.
+fn redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        let allowed = attempt
+            .previous()
+            .last()
+            .is_none_or(|current| redirect_allowed(current, attempt.url()));
+        if attempt.previous().len() > MAX_FOLLOWED_REDIRECTS {
+            attempt.error("too many redirects")
+        } else if allowed {
+            attempt.follow()
+        } else {
+            attempt.stop()
+        }
+    })
+}
+
+/// Whether a redirect from `current` may go to `next`: to https always, to http only from
+/// http (a server on this computer in a test), and to nothing else.
+fn redirect_allowed(current: &Url, next: &Url) -> bool {
+    match next.scheme() {
+        "https" => true,
+        "http" => current.scheme() == "http",
+        _ => false,
+    }
 }
 
 /// `response` when its status is a success, else the error `map_error` makes of it. A source
@@ -164,12 +194,7 @@ fn redirect_target(
     next.set_fragment(None);
     let mut here = current.clone();
     here.set_fragment(None);
-    let allowed = match next.scheme() {
-        "https" => true,
-        "http" => current.scheme() == "http",
-        _ => false,
-    };
-    (allowed && next != here).then_some(next)
+    (redirect_allowed(current, &next) && next != here).then_some(next)
 }
 
 fn stopped_at_redirect(status: StatusCode) -> SourceError {
@@ -487,6 +512,42 @@ mod tests {
             .expect_err("never reaches a file");
         assert!(error.detail.contains("redirect"), "{}", error.detail);
         assert_eq!(server.requests().len(), MAX_FOLLOWED_REDIRECTS + 1);
+    }
+
+    #[test]
+    fn a_redirect_never_leaves_https() {
+        let url = |value: &str| Url::parse(value).expect("url");
+        let https = url("https://addons.wago.io/external/download/1");
+        let http = url("http://127.0.0.1:1/download");
+        assert!(redirect_allowed(&https, &url("https://cdn.wago.io/a.zip")));
+        assert!(redirect_allowed(&https, &url("https://example.com/a.zip")));
+        assert!(!redirect_allowed(&https, &url("http://cdn.wago.io/a.zip")));
+        assert!(!redirect_allowed(
+            &https,
+            &url("http://addons.wago.io/a.zip")
+        ));
+        assert!(!redirect_allowed(&https, &url("ftp://cdn.wago.io/a.zip")));
+        // A server on this computer in a test.
+        assert!(redirect_allowed(&http, &url("http://127.0.0.1:1/a.zip")));
+        assert!(redirect_allowed(&http, &url("https://cdn.wago.io/a.zip")));
+    }
+
+    #[tokio::test]
+    async fn a_redirect_the_client_can_read_is_still_followed_by_the_client() {
+        let server = test_server::serve(vec![
+            test_server::redirect("/files/final.zip"),
+            test_server::ok(b"PK\x03\x04 the zip"),
+        ]);
+        let client = client_builder().build().expect("client builds");
+        let response = client
+            .get(server.url("/download"))
+            .send()
+            .await
+            .expect("send");
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(response.url().path().ends_with("/files/final.zip"));
+        assert_eq!(server.requests().len(), 2);
     }
 
     #[test]

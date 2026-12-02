@@ -995,6 +995,7 @@ mod tests {
             "https://www.wowinterface.com/downloads/getfile.php?id=25687",
             "https://wowinterface.com/downloads/getfile.php?id=25687",
             "https://cdn.mmoui.com/downloads/getfile.php?id=25687",
+            "https://CDN.WOWINTERFACE.COM/downloads/getfile.php?id=25687",
         ] {
             assert!(validate_wowinterface_download_url(link).is_ok(), "{link}");
         }
@@ -1005,6 +1006,7 @@ mod tests {
             "https://notmmoui.com/downloads/getfile.php?id=25687",
             "https://cdn.wowinterface.com.example.com/downloads/getfile.php?id=25687",
             "https://example.com/cdn.wowinterface.com/getfile.php?id=25687",
+            "https://cdn.wowinterface.com@example.com/getfile.php?id=25687",
             "ftp://cdn.wowinterface.com/downloads/getfile.php?id=25687",
         ] {
             assert!(validate_wowinterface_download_url(link).is_err(), "{link}");

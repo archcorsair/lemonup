@@ -1751,6 +1751,7 @@ mod tests {
         for link in [
             "https://addons.wago.io/download/example.zip",
             "https://wago.io/download/example.zip",
+            "https://ADDONS.WAGO.IO/download/example.zip",
         ] {
             assert!(validate_download_url(link).is_ok(), "{link}");
         }
@@ -1759,6 +1760,7 @@ mod tests {
             "https://notwago.io/download/example.zip",
             "https://addons.wago.io.example.com/download/example.zip",
             "https://example.com/wago.io/example.zip",
+            "https://addons.wago.io@example.com/example.zip",
             "ftp://addons.wago.io/download/example.zip",
         ] {
             assert!(validate_download_url(link).is_err(), "{link}");

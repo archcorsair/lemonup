@@ -1299,6 +1299,7 @@ mod tests {
         for link in [
             "https://api.tukui.org/v1/download/elvui/token",
             "https://tukui.org/download/elvui.zip",
+            "https://API.TUKUI.ORG/v1/download/elvui/token",
         ] {
             assert!(validate_tukui_download_url(link).is_ok(), "{link}");
         }
@@ -1307,6 +1308,7 @@ mod tests {
             "https://nottukui.org/v1/download/elvui/token",
             "https://tukui.org.example.com/v1/download/elvui/token",
             "https://example.com/tukui.org/elvui.zip",
+            "https://api.tukui.org@example.com/elvui.zip",
             "ftp://api.tukui.org/v1/download/elvui/token",
         ] {
             assert!(validate_tukui_download_url(link).is_err(), "{link}");
