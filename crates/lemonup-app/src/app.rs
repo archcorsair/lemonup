@@ -2198,6 +2198,24 @@ impl DashboardState {
         self.failed_folders.clear();
     }
 
+    /// Forgets the failures `addons` (as another LemonUp stored them) show are over: a check
+    /// that worked since, or an update. Other addons' failures stay.
+    fn forget_failures_superseded_by(&mut self, addons: &[AddonRecord]) {
+        for addon in addons {
+            let Some(item) = self.items.iter().find(|item| item.folder == addon.folder) else {
+                continue;
+            };
+            let updated = addon.version != item.version || addon.updated_at != item.updated_at;
+            let checked = addon.last_checked_at > item.last_checked_at;
+            if updated || checked {
+                self.check_failures.remove(&addon.folder);
+            }
+            if updated {
+                self.failed_folders.retain(|failed| *failed != addon.folder);
+            }
+        }
+    }
+
     fn set_update_results(&mut self, updated: Vec<String>, failed: Vec<String>) {
         // An update that worked reached the source.
         for folder in &updated {
@@ -4043,6 +4061,7 @@ impl App {
         };
         match StateDatabase::read_addons(&self.state_db_file) {
             Ok(addons) => {
+                self.dashboard.forget_failures_superseded_by(&addons);
                 self.apply(AppAction::ReplaceDashboardAddons(addons));
                 if let Some(changes) = &mut self.state_changes {
                     changes.saw(version);
@@ -10615,7 +10634,7 @@ mod tests {
     use super::{
         DashboardItem, DashboardUndoDeleteState, STATE_CHANGE_CHECK_INTERVAL, SheetMove,
         SheetScroll, StateChanges, StatusKind, StatusMessage, StatusOffer, TocApplyRequest,
-        TocEditMessage, TocEditPane,
+        TocEditMessage, TocEditPane, UpdateJobRowState,
     };
     use crate::action::AppAction;
     use crate::app::render_install_search::install_error_advice;
@@ -18109,6 +18128,71 @@ pick = "A Pick from TukUI."
             app.apply(action);
         }
         assert_eq!(list_folders(&app), vec!["Bagnon".to_string()]);
+    }
+
+    #[test]
+    fn list_forgets_failures_another_lemonup_has_since_fixed() {
+        let temp = tempdir().expect("tempdir");
+        let mut app = app_watching_a_state_database(temp.path());
+        let failure = || super::CheckFailure {
+            kind: SourceErrorKind::NoConnection,
+            source: SourceKind::Wago,
+            detail: "offline".to_string(),
+            github_token: None,
+            rate_limit: None,
+        };
+        let cli = StateDatabase::open(&app.state_db_file).expect("open as the CLI");
+        let base = OffsetDateTime::from_unix_timestamp(1_700_000_000).expect("base");
+        let mut checked = AddonRecord::new("Checked", "Checked", SourceKind::Wago);
+        checked.version = Some("1.0".to_string());
+        checked.installed_at = base;
+        checked.updated_at = base;
+        let mut updated = AddonRecord::new("Updated", "Updated", SourceKind::Wago);
+        updated.version = Some("1.0".to_string());
+        updated.installed_at = base;
+        updated.updated_at = base;
+        let mut untouched = AddonRecord::new("Untouched", "Untouched", SourceKind::Wago);
+        untouched.version = Some("1.0".to_string());
+        untouched.installed_at = base;
+        untouched.updated_at = base;
+        for addon in [&checked, &updated, &untouched] {
+            cli.upsert_addon(addon).expect("seed");
+        }
+        app.apply(AppAction::ReplaceDashboardAddons(
+            StateDatabase::read_addons(&app.state_db_file).expect("read"),
+        ));
+        app.state_changes = StateChanges::watch(&app.state_db_file).expect("watch");
+        for folder in ["Checked", "Updated", "Untouched"] {
+            app.dashboard
+                .check_failures
+                .insert(folder.to_string(), failure());
+        }
+        app.dashboard.set_update_results(
+            Vec::new(),
+            vec!["Updated".to_string(), "Untouched".to_string()],
+        );
+
+        // The CLI checks one addon and updates another.
+        cli.record_check_result(&checked, Some("1.0"), None, None, base + Duration::hours(1))
+            .expect("check")
+            .expect("row");
+        updated.version = Some("2.0".to_string());
+        updated.updated_at = base + Duration::hours(1);
+        cli.upsert_addon(&updated).expect("update");
+
+        app.next_state_check = Instant::now();
+        for action in app.update(AppMessage::Tick) {
+            app.apply(action);
+        }
+
+        assert!(app.dashboard.check_failure("Checked").is_none());
+        assert!(app.dashboard.check_failure("Updated").is_none());
+        assert!(app.dashboard.update_result("Updated").is_none());
+        assert!(app.dashboard.check_failure("Untouched").is_some());
+        assert_eq!(
+            app.dashboard.update_result("Untouched"),
+            Some(UpdateJobRowState::Failed)
+        );
     }
 
     #[test]
