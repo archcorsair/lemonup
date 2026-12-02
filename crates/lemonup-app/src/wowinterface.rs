@@ -112,16 +112,6 @@ enum WowinterfaceResponse {
     Error(WowinterfaceError),
 }
 
-/// The first addon of a details answer, its name shown as a stored name is: WoWInterface
-/// names carry HTML entities (`&amp;`).
-fn first_addon(addons: Vec<WowinterfaceAddon>) -> Option<WowinterfaceAddon> {
-    let mut addon = addons.into_iter().next()?;
-    if let Some(name) = lemonup_core::domain::source_name(&addon.ui_name) {
-        addon.ui_name = name;
-    }
-    Some(addon)
-}
-
 pub(crate) fn parse_wowinterface_target(value: &str) -> Result<String, String> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
@@ -218,7 +208,7 @@ pub(crate) async fn prepare_wowinterface_update(
     {
         let summary = WowinterfaceUpdateSummary {
             addon_id: remote.uid.clone(),
-            addon_name: remote.ui_name.clone(),
+            addon_name: lemonup_core::domain::shown_source_name(&remote.ui_name),
             parent_folder: tracked.folder.clone(),
             installed_folders: std::iter::once(tracked.folder.clone())
                 .chain(tracked.owned_folders.iter().map(|owned| owned.name.clone()))
@@ -310,7 +300,7 @@ async fn fetch_wowinterface_addon(
         .await
         .map_err(SourceError::from_keyless_reqwest)?
     {
-        WowinterfaceResponse::Addons(addons) => first_addon(addons).ok_or_else(|| {
+        WowinterfaceResponse::Addons(addons) => addons.into_iter().next().ok_or_else(|| {
             format!("WoWInterface addon '{addon_id}' returned an empty details payload").into()
         }),
         WowinterfaceResponse::Error(error) => {
@@ -399,12 +389,15 @@ fn install_downloaded_wowinterface_addon(
         if dry_run {
             return Ok(WowinterfaceInstallSummary {
                 addon_id: addon.uid.clone(),
-                addon_name: addon.ui_name.clone(),
+                addon_name: lemonup_core::domain::shown_source_name(&addon.ui_name),
                 parent_folder,
                 installed_folders: extracted.folders,
                 version: Some(addon.ui_version.clone()),
                 dry_run: true,
-                warning: forever_install_warning(addon_dir, &addon.ui_name),
+                warning: forever_install_warning(
+                    addon_dir,
+                    &lemonup_core::domain::shown_source_name(&addon.ui_name),
+                ),
             });
         }
         let record = build_managed_wowinterface_record(addon, parent_metadata, &extracted.folders);
@@ -425,12 +418,15 @@ fn install_downloaded_wowinterface_addon(
 
         Ok(WowinterfaceInstallSummary {
             addon_id: addon.uid.clone(),
-            addon_name: addon.ui_name.clone(),
+            addon_name: lemonup_core::domain::shown_source_name(&addon.ui_name),
             parent_folder,
             installed_folders: extracted.folders,
             version: Some(addon.ui_version.clone()),
             dry_run: false,
-            warning: forever_install_warning(addon_dir, &addon.ui_name),
+            warning: forever_install_warning(
+                addon_dir,
+                &lemonup_core::domain::shown_source_name(&addon.ui_name),
+            ),
         })
     })();
 
@@ -497,7 +493,7 @@ fn update_downloaded_wowinterface_addon(
         if dry_run || held {
             return Ok(WowinterfaceUpdateSummary {
                 addon_id: addon.uid.clone(),
-                addon_name: addon.ui_name.clone(),
+                addon_name: lemonup_core::domain::shown_source_name(&addon.ui_name),
                 parent_folder: tracked.folder.clone(),
                 installed_folders: extracted.folders,
                 previous_version,
@@ -506,7 +502,10 @@ fn update_downloaded_wowinterface_addon(
                 remote_older: false,
                 dry_run,
                 not_linked: plan.not_linked,
-                warning: forever_install_warning(addon_dir, &addon.ui_name),
+                warning: forever_install_warning(
+                    addon_dir,
+                    &lemonup_core::domain::shown_source_name(&addon.ui_name),
+                ),
             });
         }
 
@@ -530,7 +529,7 @@ fn update_downloaded_wowinterface_addon(
 
         Ok(WowinterfaceUpdateSummary {
             addon_id: addon.uid.clone(),
-            addon_name: addon.ui_name.clone(),
+            addon_name: lemonup_core::domain::shown_source_name(&addon.ui_name),
             parent_folder: tracked.folder.clone(),
             installed_folders: extracted.folders,
             previous_version,
@@ -539,7 +538,10 @@ fn update_downloaded_wowinterface_addon(
             remote_older: false,
             dry_run: false,
             not_linked: Vec::new(),
-            warning: forever_install_warning(addon_dir, &addon.ui_name),
+            warning: forever_install_warning(
+                addon_dir,
+                &lemonup_core::domain::shown_source_name(&addon.ui_name),
+            ),
         })
     })();
 
@@ -959,21 +961,6 @@ mod tests {
     }
 
     #[test]
-    fn a_wowinterface_name_is_shown_without_html_codes() {
-        let addon = super::WowinterfaceAddon {
-            uid: "25328".to_string(),
-            ui_name: "Carbonite (Retail &amp; Classic)".to_string(),
-            ui_version: "1".to_string(),
-            ui_download: "https://cdn.wowinterface.com/downloads/getfile.php?id=25328".to_string(),
-            ui_author_name: "ircdirk".to_string(),
-            ui_file_name: "Carbonite.zip".to_string(),
-        };
-        let first = super::first_addon(vec![addon]).expect("addon");
-        assert_eq!(first.ui_name, "Carbonite (Retail & Classic)");
-        assert!(super::first_addon(Vec::new()).is_none());
-    }
-
-    #[test]
     fn build_managed_wowinterface_record_sets_owned_folders() {
         let addon = super::WowinterfaceAddon {
             uid: "25687".to_string(),
@@ -1323,7 +1310,7 @@ mod tests {
 
         let addon = super::WowinterfaceAddon {
             uid: "25687".to_string(),
-            ui_name: "ElvUI_WindTools".to_string(),
+            ui_name: "ElvUI_WindTools &amp; more".to_string(),
             ui_version: "4.16".to_string(),
             ui_download: "https://cdn.wowinterface.com/downloads/getfile.php?id=25687".to_string(),
             ui_author_name: "fang2hou".to_string(),
@@ -1347,7 +1334,9 @@ mod tests {
         assert!(addon_dir.join("ElvUI_WindTools").exists());
         let warning = summary.warning.expect("forever warning");
         assert!(warning.contains("WoWInterface does not tag WoW Forever builds"));
-        assert!(warning.contains("ElvUI_WindTools"));
+        // The name WoWInterface sends is shown without its HTML codes.
+        assert!(warning.contains("'ElvUI_WindTools & more'"), "{warning}");
+        assert_eq!(summary.addon_name, "ElvUI_WindTools & more");
         let stored = database
             .get_addon_by_folder("ElvUI_WindTools")
             .expect("get addon")
