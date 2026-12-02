@@ -10447,7 +10447,7 @@ fn detail_mode_label(detail_mode: DetailMode) -> &'static str {
         DetailMode::Update => "Update",
         DetailMode::Config => "Settings",
         DetailMode::Backup => "Backups",
-        DetailMode::TocEdit => ".toc editor",
+        DetailMode::TocEdit => "TOC editor",
         DetailMode::Games => "Switch game",
         DetailMode::Find => "Find your addons online",
     }
@@ -22184,7 +22184,7 @@ pick = "A Pick from TukUI."
                 assert!(
                     app.key_table(160)
                         .iter()
-                        .any(|hint| hint.key == "e" && hint.label == ".toc editor")
+                        .any(|hint| hint.key == "e" && hint.label == "TOC editor")
                 );
                 press(&mut app, KeyCode::Char('e'));
                 assert_eq!(app.shell_ui.overlay.active, Some(OverlayKind::TocEdit));
@@ -22208,7 +22208,7 @@ pick = "A Pick from TukUI."
                 for (width, height) in [(80, 24), (120, 36)] {
                     let rows = render_rows(&mut app, width, height);
                     let text = rows.join("\n");
-                    assert!(text.contains(".toc editor"), "{text}");
+                    assert!(text.contains("TOC editor"), "{text}");
                     let row = |label: &str| {
                         rows.iter()
                             .find(|row| row.contains(&format!("{label}  ")) && row.contains("  "))
@@ -22241,7 +22241,7 @@ pick = "A Pick from TukUI."
             fn editor_places(rows: &[String]) -> [usize; 4] {
                 let title = rows
                     .iter()
-                    .position(|row| row.contains(".toc editor") && row.contains("esc close"))
+                    .position(|row| row.contains("TOC editor") && row.contains("esc close"))
                     .unwrap_or_else(|| panic!("no editor title:\n{}", rows.join("\n")));
                 let bottom = match rows[title].chars().position(|c| c == '╭') {
                     Some(column) => (title + 1..rows.len())
