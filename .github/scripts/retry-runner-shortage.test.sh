@@ -216,6 +216,10 @@ jobs "[{\"id\": 11, \"name\": \"Nix\\n12 cancelled no-runner|x\", \"conclusion\"
 annotations 11 "$shortage"
 run_script; expect "a job name with a line break and separators doesn't change what is read" 0 "POST repos/archcorsair/lemonup/actions/jobs/11/rerun" $?
 
+new_case blank-jobs
+printf ' ' > "$fixtures/repos_archcorsair_lemonup_actions_runs_100_attempts_1_jobs.json"
+run_script; expect "a blank answer for the jobs stops with an error, not a retry" 1 "" $?
+
 new_case blank-annotations
 jobs "[$(no_runner 11 'Nix (aarch64-darwin)')]" 1
 printf ' ' > "$fixtures/repos_archcorsair_lemonup_check-runs_11_annotations.json"

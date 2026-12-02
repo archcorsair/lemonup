@@ -36,7 +36,8 @@ if [ "$attempt" != "1" ] || [ "$status" != "completed" ]; then
 fi
 
 jobs=$(gh api "repos/$REPO/actions/runs/$RUN_ID/attempts/1/jobs?per_page=100")
-if [ "$(count "$(jq '.total_count // (.jobs | length)' <<< "$jobs")")" -gt 100 ]; then
+total=$(count "$(jq '.total_count // (.jobs | length)' <<< "$jobs")")
+if [ "$total" -gt 100 ]; then
   echo "Run $RUN_ID has more than 100 jobs, so it is not retried."
   exit 0
 fi
