@@ -1,5 +1,5 @@
 pkgname=lemonup
-pkgver=2.9.2
+pkgver=2.10.0
 pkgrel=1
 pkgdesc='Terminal addon manager for World of Warcraft (Retail and WoW Forever)'
 arch=('x86_64' 'aarch64')
@@ -11,7 +11,7 @@ conflicts=('lemonup-bin')
 # makepkg's LTO flags make the bundled SQLite C objects unlinkable by Rust's linker.
 options=('!lto')
 source=("${pkgname}-${pkgver}.tar.gz::https://github.com/archcorsair/lemonup/archive/refs/tags/v${pkgver}.tar.gz")
-sha256sums=('f1a9a422fd8052106c9d7efeade90a73be06ec872993aa5975cae4b3c9736fb9')
+sha256sums=('6e20fd3d64d269e8ea6b80f2854795becd77f8ce0a3241b48b411e6d9109ed39')
 
 prepare() {
   cd "${pkgname}-${pkgver}"
