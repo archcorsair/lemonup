@@ -115,7 +115,7 @@ pub(crate) enum RunState {
     Held(HeldQuestion),
     /// Installed, with something to say about it.
     Installed(Option<String>),
-    /// A copy you said no to replacing.
+    /// A copy you said no to replacing or reinstalling.
     Kept,
     /// Didn't install: what to do about it.
     Failed(String),
@@ -158,7 +158,7 @@ pub(crate) struct BatchFailure {
 pub(crate) struct BatchSummary {
     pub(crate) total: usize,
     pub(crate) installed: Vec<String>,
-    /// Copies you said no to replacing.
+    /// Copies you said no to replacing or reinstalling.
     pub(crate) skipped: Vec<String>,
     pub(crate) failed: Vec<BatchFailure>,
     /// Left when the run stopped early.
