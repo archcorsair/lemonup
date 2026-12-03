@@ -161,9 +161,11 @@ pub fn test_client_label(folder: &str) -> Option<&'static str> {
         })
 }
 
-/// Whether the AddOns folder at `addons_dir` is a test client's (a PTR or a Beta).
-pub(crate) fn is_test_client(addons_dir: &Path) -> bool {
-    client_folder_name(addons_dir).is_some_and(|folder| test_client_label(&folder).is_some())
+/// Where Setup lists the AddOns folder at `addons_dir` among those of every install it
+/// found: 0 for a game's own folder, 1 for a folder LemonUp doesn't know by name, 2 for a
+/// test client (see [`setup_order`]).
+pub(crate) fn setup_group(addons_dir: &Path) -> u8 {
+    client_folder_name(addons_dir).map_or(1, |folder| setup_order(&folder).0)
 }
 
 /// Whether the client folder an AddOns path is in can move to another game with a patch:
@@ -362,8 +364,8 @@ fn classic_flavor_for_version(major: u32, minor: u32) -> Option<GameFlavor> {
 /// The game that runs version `major.minor` in the folder of `client` (`None` for a folder
 /// LemonUp doesn't know by name). A Classic game's own folder only ever runs a Classic
 /// game. A test client or an unknown folder may also run WoW Forever (1.60 and later within
-/// 1.x) or Retail (11 and later: the next Retail patch or expansion, which the Retail rules
-/// cover).
+/// 1.x) or Retail (12 and later: Retail today and its next patch or expansion, which the
+/// Retail rules cover).
 fn game_for_version(client: Option<&Client>, major: u32, minor: u32) -> Option<GameFlavor> {
     let classic = classic_flavor_for_version(major, minor);
     if classic.is_some() || client.is_some_and(|client| CLIENTS.contains(client)) {
@@ -371,7 +373,7 @@ fn game_for_version(client: Option<&Client>, major: u32, minor: u32) -> Option<G
     }
     match major {
         1 if minor >= 60 => Some(GameFlavor::Forever),
-        11.. => Some(GameFlavor::Retail),
+        12.. => Some(GameFlavor::Retail),
         _ => None,
     }
 }
@@ -716,7 +718,7 @@ mod tests {
     fn a_test_client_runs_the_game_its_install_reports() {
         for (folder, product, version, game) in [
             ("_ptr_", "wowt", "12.1.7.71240", GameFlavor::Retail),
-            ("_xptr_", "wowxptr", "12.1.5.70000", GameFlavor::Retail),
+            ("_xptr_", "wowxptr", "12.0.0.70000", GameFlavor::Retail),
             // The beta of the next Retail expansion is Retail.
             ("_beta_", "wow_beta", "13.0.2.80000", GameFlavor::Retail),
             (
@@ -775,11 +777,12 @@ mod tests {
                 "6.0.1",
                 GameFlavor::Mists,
             ),
+            // Retail starts at 12: an older build left behind is not today's Retail.
             (
                 "_ptr_",
                 "wowt",
-                "10.2.7.60000",
-                "10.2.7",
+                "11.2.7.60000",
+                "11.2.7",
                 GameFlavor::Retail,
             ),
             (

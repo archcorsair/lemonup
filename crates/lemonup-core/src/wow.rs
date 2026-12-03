@@ -6,7 +6,7 @@ use std::thread;
 
 use crate::client::{
     GameDetection, client_dirs_in, client_folder_name, detect_game, game_files_in,
-    is_client_folder_name, is_test_client,
+    is_client_folder_name, setup_group,
 };
 use crate::domain::GameFlavor;
 
@@ -109,9 +109,10 @@ pub fn detect_known_addons_paths() -> Vec<PathBuf> {
     addons_dirs_of(&installs)
 }
 
-/// The AddOns folders of `installs`, each install's in Setup's order, with the test clients
-/// of every install after the games of all of them: Setup's first pick is the first one
-/// listed, and it is never a test client while a game was found.
+/// The AddOns folders of `installs`, each install's in Setup's order: the games of every
+/// install, then the folders LemonUp doesn't know by name, then the test clients. Setup's
+/// first pick is the first one listed, so it is a game LemonUp knows while one was found,
+/// and never a test client while anything else was.
 fn addons_dirs_of(installs: &[PathBuf]) -> Vec<PathBuf> {
     let mut found = dedupe_paths(
         installs
@@ -119,7 +120,7 @@ fn addons_dirs_of(installs: &[PathBuf]) -> Vec<PathBuf> {
             .flat_map(|install| addons_dirs_in(install))
             .collect(),
     );
-    found.sort_by_key(|addons| is_test_client(addons));
+    found.sort_by_key(|addons| setup_group(addons));
     found
 }
 
@@ -129,7 +130,7 @@ pub fn quick_check_common_paths(root: &Path) -> Option<PathBuf> {
         .flat_map(|install| client_dirs_in(install))
         .map(|client_dir| client_addons_dir(&client_dir))
         .collect::<Vec<_>>();
-    found.sort_by_key(|addons| is_test_client(addons));
+    found.sort_by_key(|addons| setup_group(addons));
     found
         .into_iter()
         .find(|addons| validate_addons_path(addons).is_ok())
@@ -724,29 +725,31 @@ mod tests {
         addons
     }
 
-    /// With the game installed in two places, a test client in the first is still listed
-    /// after the game in the second: Setup's first pick is never a test client then.
+    /// With the game installed in two places, a test client and a folder LemonUp doesn't
+    /// know by name in the first are still listed after the game in the second: Setup's
+    /// first pick is the game.
     #[test]
-    fn a_test_client_of_one_install_is_listed_after_the_games_of_another() {
+    fn the_games_of_every_install_are_listed_before_other_folders_and_test_clients() {
         let temp = tempdir().expect("tempdir");
         let (first, second) = (temp.path().join("first"), temp.path().join("second"));
         let ptr = create_client(&first, "_ptr_", "WowT.exe", "wowt", "12.1.7.71240");
+        let next = create_client(&first, "_next_", "Wow.exe", "wow_next", "12.1.7.71240");
         let beta = create_client(&second, "_beta_", "WowB.exe", "wow_beta", "12.2.0.71300");
         let retail = create_client(&second, "_retail_", "Wow.exe", "wow", "12.1.7.71240");
         let installs = [first, second].map(|root| root.join("World of Warcraft"));
 
         assert_eq!(
             addons_dirs_of(&installs),
-            [retail, ptr.clone(), beta.clone()]
+            [retail, next.clone(), ptr.clone(), beta]
         );
-        // Only test clients found: they are listed as they were found.
-        assert_eq!(addons_dirs_of(&installs[..1]), [ptr]);
+        // No game LemonUp knows by name: the folder it doesn't know, then the test client.
+        assert_eq!(addons_dirs_of(&installs[..1]), [next, ptr]);
     }
 
     /// The same for the first game found at the usual places, where a system has more than
     /// one of them.
     #[test]
-    fn the_first_game_at_the_usual_places_is_not_a_test_client_while_there_is_a_game() {
+    fn the_first_game_at_the_usual_places_is_a_game_lemonup_knows_while_there_is_one() {
         let temp = tempdir().expect("tempdir");
         let installs = known_installs_below(temp.path());
         let [first, .., last] = installs.as_slice() else {
@@ -755,6 +758,22 @@ mod tests {
         let parent = |install: &Path| install.parent().expect("parent").to_path_buf();
         let ptr = create_client(&parent(first), "_ptr_", "WowT.exe", "wowt", "12.1.7.71240");
         assert_eq!(quick_check_common_paths(temp.path()), Some(ptr));
+        let next = create_client(
+            &parent(last),
+            "_next_",
+            "Wow.exe",
+            "wow_next",
+            "12.1.7.71240",
+        );
+        assert_eq!(quick_check_common_paths(temp.path()), Some(next));
+        let first_next = create_client(
+            &parent(first),
+            "_next_",
+            "Wow.exe",
+            "wow_next",
+            "12.1.7.71240",
+        );
+        assert_eq!(quick_check_common_paths(temp.path()), Some(first_next));
         let retail = create_client(&parent(last), "_retail_", "Wow.exe", "wow", "12.1.7.71240");
         assert_eq!(quick_check_common_paths(temp.path()), Some(retail));
     }
