@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
+use crate::client::GameDetection;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SourceKind {
@@ -14,39 +16,81 @@ pub enum SourceKind {
     Manual,
 }
 
+/// The game an AddOns folder belongs to, which decides the files a source offers for it and
+/// the TOC files its client loads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GameFlavor {
     Retail,
-    Classic,
+    /// Classic Era, with Season of Discovery and Hardcore (client 1.x before 1.60). LemonUp
+    /// 2.10 and older wrote it as `classic`.
+    #[serde(alias = "classic")]
+    ClassicEra,
+    /// The Burning Crusade Classic, today the Anniversary realms (client 2.x).
+    Tbc,
+    /// Wrath of the Lich King Classic (client 3.x before 3.80).
+    Wrath,
+    /// Cataclysm Classic (client 4.x).
     Cata,
+    /// Mists of Pandaria Classic (client 5.x).
+    Mists,
     Forever,
 }
 
 impl GameFlavor {
-    /// Detects the client flavor from an AddOns path. The client folder is the AddOns
-    /// directory's grandparent (`<client>/Interface/AddOns`); only that component is considered
-    /// (`_retail_` or `_forever_`, case-insensitive), never other parts of the path.
+    /// Every game LemonUp manages.
+    pub const ALL: [Self; 7] = [
+        Self::Retail,
+        Self::ClassicEra,
+        Self::Tbc,
+        Self::Wrath,
+        Self::Cata,
+        Self::Mists,
+        Self::Forever,
+    ];
+
+    /// The game an AddOns path belongs to, when it is the AddOns folder of a client LemonUp
+    /// manages on a game version it supports. See [`crate::client::detect_game`]: the install
+    /// says which game a Classic folder runs, and the folder's usual game stands in when the
+    /// install can't be read.
     pub fn detect_from_path(path: &Path) -> Option<Self> {
-        let rendered = path.to_string_lossy();
-        let client = rendered
-            .split(['/', '\\'])
-            .filter(|part| !part.is_empty())
-            .rev()
-            .nth(2)?;
-        if client.eq_ignore_ascii_case("_retail_") {
-            Some(Self::Retail)
-        } else if client.eq_ignore_ascii_case("_forever_") {
-            Some(Self::Forever)
-        } else {
-            None
+        match crate::client::detect_game(path) {
+            GameDetection::Supported(flavor) => Some(flavor),
+            GameDetection::Unsupported { .. } | GameDetection::NotAClient => None,
         }
     }
 
-    /// Flavor for a configured AddOns directory; paths without a known client folder
-    /// (for example test fixtures) are treated as retail.
+    /// Flavor for a configured AddOns directory. A client on a game version LemonUp doesn't
+    /// support yet counts as the game its folder usually runs, and paths without a known
+    /// client folder (for example test fixtures) are treated as retail.
     pub fn for_addons_dir(path: &Path) -> Self {
-        Self::detect_from_path(path).unwrap_or(Self::Retail)
+        match crate::client::detect_game(path) {
+            GameDetection::Supported(flavor) => flavor,
+            GameDetection::Unsupported { usual, .. } => usual,
+            GameDetection::NotAClient => Self::Retail,
+        }
+    }
+
+    /// The game's key, as the addon list, the known addons list and `--json` output write it.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Retail => "retail",
+            Self::ClassicEra => "classic_era",
+            Self::Tbc => "tbc",
+            Self::Wrath => "wrath",
+            Self::Cata => "cata",
+            Self::Mists => "mists",
+            Self::Forever => "forever",
+        }
+    }
+
+    /// The game a [`GameFlavor::key`] names. `classic` is Classic Era as LemonUp 2.10 and
+    /// older wrote it; it is read, never written.
+    pub fn from_key(key: &str) -> Option<Self> {
+        if key == "classic" {
+            return Some(Self::ClassicEra);
+        }
+        Self::ALL.into_iter().find(|flavor| flavor.key() == key)
     }
 }
 
@@ -411,6 +455,78 @@ mod tests {
         assert_eq!(
             GameFlavor::for_addons_dir(Path::new("/tmp/sandbox/Interface/AddOns")),
             GameFlavor::Retail
+        );
+    }
+
+    #[test]
+    fn every_game_has_its_own_key() {
+        let keys = GameFlavor::ALL.map(GameFlavor::key);
+        assert_eq!(
+            keys,
+            [
+                "retail",
+                "classic_era",
+                "tbc",
+                "wrath",
+                "cata",
+                "mists",
+                "forever"
+            ]
+        );
+        for flavor in GameFlavor::ALL {
+            assert_eq!(GameFlavor::from_key(flavor.key()), Some(flavor));
+            assert_eq!(
+                serde_json::to_string(&flavor).expect("json"),
+                format!("\"{}\"", flavor.key())
+            );
+        }
+        assert_eq!(GameFlavor::from_key("titan"), None);
+        assert_eq!(GameFlavor::from_key("Retail"), None);
+    }
+
+    #[test]
+    fn classic_as_older_versions_wrote_it_reads_as_classic_era() {
+        assert_eq!(
+            GameFlavor::from_key("classic"),
+            Some(GameFlavor::ClassicEra)
+        );
+        assert_eq!(
+            serde_json::from_str::<GameFlavor>("\"classic\"").expect("old key"),
+            GameFlavor::ClassicEra
+        );
+        assert_eq!(
+            serde_json::from_str::<GameFlavor>("\"classic_era\"").expect("key"),
+            GameFlavor::ClassicEra
+        );
+        // It is never written.
+        assert_eq!(GameFlavor::ClassicEra.key(), "classic_era");
+        assert_eq!(
+            serde_json::to_string(&GameFlavor::ClassicEra).expect("json"),
+            "\"classic_era\""
+        );
+    }
+
+    #[test]
+    fn a_classic_folder_is_the_game_it_usually_runs_when_nothing_says_otherwise() {
+        for (client, flavor) in [
+            ("_classic_era_", GameFlavor::ClassicEra),
+            ("_anniversary_", GameFlavor::Tbc),
+            ("_classic_", GameFlavor::Mists),
+            ("_Classic_Era_", GameFlavor::ClassicEra),
+        ] {
+            let path = format!("/nowhere/World of Warcraft/{client}/Interface/AddOns");
+            assert_eq!(
+                GameFlavor::detect_from_path(Path::new(&path)),
+                Some(flavor),
+                "{client}"
+            );
+            assert_eq!(GameFlavor::for_addons_dir(Path::new(&path)), flavor);
+        }
+        assert_eq!(
+            GameFlavor::detect_from_path(Path::new(
+                "/nowhere/World of Warcraft/_classic_titan_/Interface/AddOns"
+            )),
+            None
         );
     }
 

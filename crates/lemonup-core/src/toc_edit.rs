@@ -708,7 +708,11 @@ mod tests {
             "{text}"
         );
         assert_eq!(text.matches("\r\n## Title: ").count(), 1, "{text}");
-        for flavor in [GameFlavor::Forever, GameFlavor::Retail, GameFlavor::Classic] {
+        for flavor in [
+            GameFlavor::Forever,
+            GameFlavor::Retail,
+            GameFlavor::ClassicEra,
+        ] {
             let parsed = read(&applied, flavor);
             assert_eq!(parsed.title, "My UI");
             assert_eq!(parsed.toc_title.as_deref(), Some("My UI"));

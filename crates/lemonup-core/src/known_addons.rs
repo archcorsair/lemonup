@@ -520,8 +520,26 @@ games = ["forever", "retail"]
 
     #[test]
     fn a_game_must_be_a_known_flavor() {
-        let text = "[[addon]]\nname = \"A\"\ncurseforge_only = true\ngames = [\"tbc\"]\n";
+        let text = "[[addon]]\nname = \"A\"\ncurseforge_only = true\ngames = [\"titan\"]\n";
         assert!(parse_known_addons(text).is_err());
+    }
+
+    #[test]
+    fn an_entry_can_list_the_classic_games() {
+        let text = "[[addon]]\nname = \"Bags\"\ncurseforge_only = true\n\
+                    games = [\"classic_era\", \"tbc\", \"wrath\", \"cata\", \"mists\"]\n";
+        let list = parse_known_addons(text).expect("parse");
+        for flavor in [
+            GameFlavor::ClassicEra,
+            GameFlavor::Tbc,
+            GameFlavor::Wrath,
+            GameFlavor::Cata,
+            GameFlavor::Mists,
+        ] {
+            assert_eq!(matching_known_addons(&list, "bags", flavor).len(), 1);
+        }
+        assert!(matching_known_addons(&list, "bags", GameFlavor::Retail).is_empty());
+        assert!(matching_known_addons(&list, "bags", GameFlavor::Forever).is_empty());
     }
 
     fn github_entry(github: &str) -> String {

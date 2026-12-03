@@ -134,26 +134,39 @@ fn parse_patch_major_minor(patch: &str) -> Option<(u32, u32)> {
     Some((major, minor))
 }
 
-/// WoW Forever runs client patch 1.60 or newer within major 1; refuse TukUI packages that do
-/// not list such a patch.
+/// Refuses a TukUI package that does not list a patch of `flavor`'s client. A package has one
+/// download for every game, so its patch list is all that says which games it works in. WoW
+/// Forever runs patch 1.60 or newer within major 1, and Classic Era the 1.x patches before it;
+/// the other Classic clients each have a major version of their own. Retail is never refused.
 fn ensure_tukui_supports_flavor(
     addon: &TukuiAddon,
     flavor: GameFlavor,
     operation: &str,
 ) -> Result<(), String> {
-    if flavor != GameFlavor::Forever {
-        return Ok(());
-    }
+    type Runs = fn(u32, u32) -> bool;
+    let (runs, patches): (Runs, &str) = match flavor {
+        GameFlavor::Retail => return Ok(()),
+        GameFlavor::Forever => (
+            |major, minor| major == 1 && minor >= 60,
+            "1.60 or newer 1.x",
+        ),
+        GameFlavor::ClassicEra => (|major, minor| major == 1 && minor < 60, "1.x before 1.60"),
+        GameFlavor::Tbc => (|major, _| major == 2, "2.x"),
+        GameFlavor::Wrath => (|major, minor| major == 3 && minor < 80, "3.x before 3.80"),
+        GameFlavor::Cata => (|major, _| major == 4, "4.x"),
+        GameFlavor::Mists => (|major, _| major == 5, "5.x"),
+    };
     if addon
         .patch
         .iter()
         .filter_map(|patch| parse_patch_major_minor(patch))
-        .any(|(major, minor)| major == 1 && minor >= 60)
+        .any(|(major, minor)| runs(major, minor))
     {
         return Ok(());
     }
+    let game = lemonup_core::profiles::game_name(flavor);
     Err(format!(
-        "TukUI addon '{}' does not list WoW Forever support (no 1.60 or newer 1.x patch); refusing to {operation} it into a WoW Forever AddOns folder",
+        "TukUI addon '{}' does not list {game} support (no {patches} patch); refusing to {operation} it into a {game} AddOns folder",
         addon.name
     ))
 }
@@ -1105,6 +1118,39 @@ mod tests {
             ensure_tukui_supports_flavor(&addon, lemonup_core::GameFlavor::Retail, "install")
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn each_classic_game_needs_a_patch_of_its_own() {
+        use lemonup_core::GameFlavor;
+        let listing = |patches: &[&str]| forever_addon_with_patch(patches);
+        let allowed = |patches: &[&str], flavor| {
+            ensure_tukui_supports_flavor(&listing(patches), flavor, "install").is_ok()
+        };
+        for (flavor, own, others) in [
+            (
+                GameFlavor::ClassicEra,
+                "1.15.9",
+                ["1.60.1", "2.5.6", "5.5.4"],
+            ),
+            (GameFlavor::Tbc, "2.5.6", ["1.15.9", "3.4.5", "12.0.5"]),
+            (GameFlavor::Wrath, "3.4.5", ["3.80.2", "2.5.6", "4.4.2"]),
+            (GameFlavor::Cata, "4.4.2", ["3.4.5", "5.5.4", "1.15.9"]),
+            (GameFlavor::Mists, "5.5.4", ["4.4.2", "1.60.1", "12.0.5"]),
+        ] {
+            assert!(allowed(&[own], flavor), "{flavor:?} takes {own}");
+            assert!(allowed(&["12.0.5", own], flavor), "{flavor:?} in a list");
+            assert!(!allowed(&others, flavor), "{flavor:?} refuses {others:?}");
+        }
+        assert!(!allowed(&["1.15.9"], GameFlavor::Forever));
+
+        let error = ensure_tukui_supports_flavor(&listing(&["12.0.5"]), GameFlavor::Tbc, "update")
+            .expect_err("no 2.x patch");
+        assert!(
+            error.contains("does not list TBC Anniversary support (no 2.x patch)"),
+            "{error}"
+        );
+        assert!(error.contains("refusing to update it into a TBC Anniversary AddOns folder"));
     }
 
     #[test]

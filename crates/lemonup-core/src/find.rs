@@ -486,7 +486,10 @@ impl SourceLookups {
 /// The WoWInterface files for `flavor`'s client, judged by the interface numbers their folders
 /// list (`gameVersions` is not reliable):
 /// - Forever: a 5-digit number starting with `16` (client 1.60 and later).
-/// - Classic: `11xxx`; Cata: `40xxx`.
+/// - Classic Era: `113xx` to `119xx`; TBC: `205xx` and later; Wrath: `304xx` to `37xxx`; Cata:
+///   `404xx` and later; Mists: `505xx` and later. Each Classic game starts one minor version
+///   above where the original game ended (2.4.3 then, 2.5 now), so the files uploaded for the
+///   original games, which today's clients don't load, are left out.
 /// - Retail: a 6-digit number whose major version is the newest one at least
 ///   [`RETAIL_MAJOR_MIN_FILES`] files list. Older retail builds rarely load after an expansion
 ///   changes the API, and a fixed number would go stale with the next expansion.
@@ -501,8 +504,12 @@ pub fn wowi_files_for_flavor(files: Vec<WowiFile>, flavor: GameFlavor) -> Vec<Wo
     };
     let accepts: Box<dyn Fn(u32) -> bool> = match flavor {
         GameFlavor::Forever => Box::new(|number| (16_000..17_000).contains(&number)),
-        GameFlavor::Classic => Box::new(|number| (11_000..12_000).contains(&number)),
-        GameFlavor::Cata => Box::new(|number| (40_000..50_000).contains(&number)),
+        GameFlavor::ClassicEra => Box::new(|number| (11_300..12_000).contains(&number)),
+        GameFlavor::Tbc => Box::new(|number| (20_500..30_000).contains(&number)),
+        // Titan Reforged is 38xxx and is another game.
+        GameFlavor::Wrath => Box::new(|number| (30_400..38_000).contains(&number)),
+        GameFlavor::Cata => Box::new(|number| (40_400..50_000).contains(&number)),
+        GameFlavor::Mists => Box::new(|number| (50_500..60_000).contains(&number)),
         GameFlavor::Retail => {
             let mut files_per_major = HashMap::<u32, usize>::new();
             for file in &files {

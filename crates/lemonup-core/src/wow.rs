@@ -4,6 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::thread;
 
+use crate::client::{CLIENTS, Client, GameDetection, detect_game, game_files_in};
 use crate::domain::GameFlavor;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,18 +49,27 @@ pub fn suggested_scan_roots() -> Vec<PathBuf> {
     dedupe_paths(suggestions)
 }
 
-/// Client folders LemonUp manages: retail and WoW Forever.
-const CLIENT_FOLDERS: [&str; 2] = ["_retail_", "_forever_"];
+/// Client folders LemonUp manages, in the order Setup lists them: Retail, WoW Forever, then
+/// the Classic clients.
+const CLIENT_FOLDERS: [&str; CLIENTS.len()] = {
+    let mut folders = [""; CLIENTS.len()];
+    let mut index = 0;
+    while index < CLIENTS.len() {
+        folders[index] = CLIENTS[index].folder;
+        index += 1;
+    }
+    folders
+};
 
-/// The game itself, in a client folder, as the install check names it.
-const GAME_FILES: [&str; 3] = ["Wow.exe", "Wow-64.exe", "World of Warcraft.app"];
+/// Why a path that isn't in a client folder LemonUp manages is refused.
+pub(crate) const NOT_A_GAME_FOLDER: &str = "path must point to the AddOns folder of Retail, WoW Forever, MoP Classic, TBC Anniversary or Classic Era";
 
 pub fn detect_known_addons_path() -> Option<PathBuf> {
     detect_known_addons_paths().into_iter().next()
 }
 
-/// Every valid AddOns folder found at the well-known install locations, retail before
-/// WoW Forever for each install.
+/// Every valid AddOns folder found at the well-known install locations, in Setup's order
+/// (Retail first) for each install.
 pub fn detect_known_addons_paths() -> Vec<PathBuf> {
     let candidates = if cfg!(windows) {
         let mut candidates = Vec::new();
@@ -124,7 +134,7 @@ pub fn validate_addons_path(path: &Path) -> std::result::Result<(), String> {
 
 /// Like [`validate_addons_path`], but the AddOns folder may not exist yet: a game
 /// version that was never started has no `Interface/AddOns`. Its own folder
-/// (`_retail_`, `_forever_`) must exist and hold the game itself. Setup creates
+/// (`_retail_`, `_classic_era_`, ...) must exist and hold the game itself. Setup creates
 /// the AddOns folder with [`create_missing_addons_dir`] when the user picks it.
 pub fn validate_addons_location(path: &Path) -> std::result::Result<(), String> {
     // Something there that isn't a folder (a file, a broken link) is not missing.
@@ -158,19 +168,10 @@ pub fn validate_addons_location(path: &Path) -> std::result::Result<(), String> 
 }
 
 /// Whether a client folder holds the game itself, in any case: `Wow.exe`,
-/// `Wow-64.exe` or an Arm build (Windows and Wine), or `World of Warcraft.app`
-/// (macOS). Launchers and other tools don't count.
+/// `WowClassic.exe` or one of their other builds (Windows and Wine), or a
+/// `World of Warcraft` app (macOS). Launchers and other tools don't count.
 fn holds_the_game(client_dir: &Path) -> bool {
-    const EXES: [&str; 4] = ["wow.exe", "wow-64.exe", "wowarm64.exe", "wow-arm64.exe"];
-    let Ok(entries) = fs::read_dir(client_dir) else {
-        return false;
-    };
-    entries.flatten().any(|entry| {
-        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-        let path = entry.path();
-        (EXES.contains(&name.as_str()) && path.is_file())
-            || (name == "world of warcraft.app" && path.is_dir())
-    })
+    game_files_in(client_dir) > 0
 }
 
 /// Another entry (folder, file or link) beside `path` with the same name in
@@ -236,8 +237,8 @@ fn validate_install_layout(path: &Path) -> std::result::Result<(), String> {
         .collect::<Vec<_>>();
 
     // Same rule as flavor detection: the client folder is the AddOns dir's grandparent.
-    if GameFlavor::detect_from_path(path).is_none() {
-        return Err("path must point to a retail or WoW Forever AddOns folder".to_string());
+    if Client::of_addons_dir(path).is_none() {
+        return Err(NOT_A_GAME_FOLDER.to_string());
     }
     if !parts
         .iter()
@@ -249,6 +250,13 @@ fn validate_install_layout(path: &Path) -> std::result::Result<(), String> {
 
     if parts.len() < 3 {
         return Err("path is too short to be a WoW AddOns directory".to_string());
+    }
+
+    // The install is asked for its version only once the path has an AddOns folder's shape.
+    if let GameDetection::Unsupported { version, .. } = detect_game(path) {
+        return Err(format!(
+            "LemonUp doesn't support game version {version} yet. Update LemonUp, then try again."
+        ));
     }
 
     let wow_root =
@@ -273,10 +281,7 @@ fn validate_install_layout(path: &Path) -> std::result::Result<(), String> {
         .iter()
         .filter(|artifact| wow_root.join(artifact).exists())
         .count();
-    let found_flavor = GAME_FILES
-        .iter()
-        .filter(|artifact| flavor_dir.join(artifact).exists())
-        .count();
+    let found_flavor = game_files_in(&flavor_dir);
 
     if found_root + found_flavor < 2 {
         return Err("path is missing expected WoW install artifacts".to_string());
@@ -297,8 +302,8 @@ where
     search_for_wow_installs(root, should_cancel, on_progress).map(|found| found.into_iter().next())
 }
 
-/// Deep scan that returns every AddOns folder of the first WoW install it reaches: the
-/// retail folder and the WoW Forever folder when both exist. Empty when nothing was found
+/// Deep scan that returns every AddOns folder of the first WoW install it reaches, one for
+/// each game version it has, in Setup's order. Empty when nothing was found
 /// or the scan was cancelled.
 pub fn search_for_wow_installs<F, C>(
     root: &Path,
@@ -411,7 +416,7 @@ pub fn addon_count(addons_dir: &Path) -> usize {
 }
 
 /// The AddOns folders of the WoW install that `path` is part of. Any folder
-/// of the install works: the game folder, `_retail_` or `_forever_`,
+/// of the install works: the game folder, a client folder such as `_retail_`,
 /// `Interface`, `AddOns`, or a folder inside one of them. A folder inside one
 /// game version gives that version's AddOns folder; the game folder (or a
 /// folder beside the versions, such as `Data`) gives every version it has,
@@ -642,7 +647,7 @@ mod tests {
         let nested = addons.join("Sub");
         fs::create_dir_all(&nested).expect("create nested dir");
         let error = validate_addons_path(&nested).expect_err("grandparent is Interface");
-        assert!(error.contains("retail or WoW Forever"));
+        assert_eq!(error, super::NOT_A_GAME_FOLDER);
 
         let stuffed = temp
             .path()
@@ -653,16 +658,16 @@ mod tests {
             .join("AddOns");
         fs::create_dir_all(&stuffed).expect("create stuffed dir");
         let error = validate_addons_path(&stuffed).expect_err("grandparent is stuff");
-        assert!(error.contains("retail or WoW Forever"));
+        assert_eq!(error, super::NOT_A_GAME_FOLDER);
     }
 
     #[test]
     fn rejects_unknown_client_folder() {
         let temp = tempdir().expect("tempdir");
-        let addons = create_wow_client(temp.path(), "_classic_");
+        let addons = create_wow_client(temp.path(), "_classic_titan_");
 
-        let error = validate_addons_path(&addons).expect_err("classic is not supported");
-        assert!(error.contains("retail or WoW Forever"));
+        let error = validate_addons_path(&addons).expect_err("titan is not supported");
+        assert_eq!(error, super::NOT_A_GAME_FOLDER);
     }
 
     #[test]
@@ -675,6 +680,106 @@ mod tests {
         let result = search_for_wow_installs(&root, || false, |_| {}).expect("search");
 
         assert_eq!(result, vec![retail, forever]);
+    }
+
+    /// A Classic client as Battle.net installs it on Windows: `WowClassic.exe`, its
+    /// `.flavor.info`, and its row in the install's `.build.info`.
+    fn create_classic_client(root: &Path, client: &str, product: &str, version: &str) -> PathBuf {
+        let wow_root = root.join("World of Warcraft");
+        let client_dir = wow_root.join(client);
+        let addons = client_dir.join("Interface").join("AddOns");
+        fs::create_dir_all(wow_root.join("Data")).expect("create Data");
+        fs::create_dir_all(&addons).expect("create addons dir");
+        fs::write(client_dir.join("WowClassic.exe"), "wow").expect("write WowClassic.exe");
+        fs::write(
+            client_dir.join(".flavor.info"),
+            format!("Product Flavor!STRING:0\n{product}\n"),
+        )
+        .expect("write .flavor.info");
+        let build_info = wow_root.join(".build.info");
+        let mut table = fs::read_to_string(&build_info)
+            .ok()
+            .filter(|table| table.starts_with("Branch!"))
+            .unwrap_or_else(|| {
+                "Branch!STRING:0|Active!DEC:1|Version!STRING:0|Product!STRING:0\n".to_string()
+            });
+        table.push_str(&format!("us|1|{version}|{product}\n"));
+        fs::write(build_info, table).expect("write .build.info");
+        addons
+    }
+
+    #[test]
+    fn validates_the_classic_clients() {
+        let temp = tempdir().expect("tempdir");
+        for (client, product, version) in [
+            ("_classic_", "wow_classic", "5.5.4.70631"),
+            ("_anniversary_", "wow_anniversary", "2.5.6.70577"),
+            ("_classic_era_", "wow_classic_era", "1.15.9.70576"),
+        ] {
+            let addons = create_classic_client(temp.path(), client, product, version);
+            assert_eq!(validate_addons_path(&addons), Ok(()), "{client}");
+        }
+    }
+
+    #[test]
+    fn a_classic_client_never_started_on_a_mac_is_found() {
+        let temp = tempdir().expect("tempdir");
+        let wow_root = temp.path().join("World of Warcraft");
+        let client_dir = wow_root.join("_classic_era_");
+        fs::create_dir_all(wow_root.join("Data")).expect("create Data");
+        fs::write(wow_root.join(".build.info"), "build").expect("write .build.info");
+        fs::create_dir_all(client_dir.join("World of Warcraft Classic.app/Contents")).expect("app");
+        let addons = client_dir.join("Interface").join("AddOns");
+
+        assert_eq!(validate_addons_location(&addons), Ok(()));
+        assert_eq!(resolve_install_addons_paths(&wow_root), vec![addons]);
+    }
+
+    #[test]
+    fn refuses_a_game_version_it_has_no_rules_for() {
+        let temp = tempdir().expect("tempdir");
+        // The Classic folder after it moved to an expansion this LemonUp doesn't know.
+        let addons = create_classic_client(temp.path(), "_classic_", "wow_classic", "6.0.1.80000");
+
+        let error = validate_addons_path(&addons).expect_err("no rules for 6.0.1");
+        assert_eq!(
+            error,
+            "LemonUp doesn't support game version 6.0.1 yet. Update LemonUp, then try again."
+        );
+        assert_eq!(validate_addons_location(&addons), Err(error));
+        assert!(resolve_install_addons_paths(&addons).is_empty());
+
+        // A folder there that is no AddOns folder is refused for that, not for the version.
+        let account = addons
+            .parent()
+            .and_then(Path::parent)
+            .expect("client folder")
+            .join("WTF")
+            .join("Account");
+        fs::create_dir_all(&account).expect("create WTF");
+        assert_eq!(
+            validate_addons_path(&account),
+            Err("path must contain Interface/AddOns".to_string())
+        );
+    }
+
+    #[test]
+    fn deep_scan_lists_every_game_in_setups_order() {
+        let temp = tempdir().expect("tempdir");
+        let root = temp.path().join("search-root");
+        // Made in another order than Setup lists them.
+        let era = create_classic_client(&root, "_classic_era_", "wow_classic_era", "1.15.9.1");
+        let forever = create_wow_client(&root, "_forever_");
+        let anniversary =
+            create_classic_client(&root, "_anniversary_", "wow_anniversary", "2.5.6.1");
+        let classic = create_classic_client(&root, "_classic_", "wow_classic", "5.5.4.1");
+        let retail = create_wow_client(&root, "_retail_");
+        // A client LemonUp does not look after is left out.
+        create_wow_client(&root, "_classic_titan_");
+
+        let result = search_for_wow_installs(&root, || false, |_| {}).expect("search");
+
+        assert_eq!(result, vec![retail, forever, classic, anniversary, era]);
     }
 
     #[test]
@@ -827,8 +932,8 @@ mod tests {
         assert!(resolve_install_addons_paths(&temp.path().join("Games")).is_empty());
         assert!(resolve_install_addons_paths(&temp.path().join("missing")).is_empty());
         // A client LemonUp does not look after is not an install it can use.
-        let classic = create_wow_client(&temp.path().join("Old"), "_classic_");
-        assert!(resolve_install_addons_paths(&classic).is_empty());
+        let titan = create_wow_client(&temp.path().join("Old"), "_classic_titan_");
+        assert!(resolve_install_addons_paths(&titan).is_empty());
     }
 
     #[test]
@@ -872,9 +977,16 @@ mod tests {
         let no_client = game.join("_retail_").join("Interface").join("AddOns");
         assert!(validate_addons_location(&no_client).is_err());
 
-        let unknown = game.join("_classic_").join("Interface").join("AddOns");
-        fs::create_dir_all(game.join("_classic_")).expect("classic");
-        assert!(validate_addons_location(&unknown).is_err());
+        let unknown = game
+            .join("_classic_titan_")
+            .join("Interface")
+            .join("AddOns");
+        fs::create_dir_all(game.join("_classic_titan_")).expect("titan");
+        fs::write(game.join("_classic_titan_").join("Wow.exe"), "wow").expect("Wow.exe");
+        assert_eq!(
+            validate_addons_location(&unknown),
+            Err(super::NOT_A_GAME_FOLDER.to_string())
+        );
 
         // A version folder an uninstall left behind holds no game.
         let leftover = game.join("_retail_");
@@ -965,6 +1077,33 @@ mod tests {
         fs::create_dir_all(client.join("wow.exe")).expect("folder named like the game");
         fs::write(client.join("World of Warcraft.app"), "file").expect("file named like the app");
         assert!(validate_addons_location(&addons).is_err());
+    }
+
+    #[test]
+    fn a_classic_client_never_started_counts_its_own_executable() {
+        let temp = tempdir().expect("tempdir");
+        let game = temp.path().join("World of Warcraft");
+        fs::create_dir_all(game.join("Data")).expect("Data");
+        fs::write(game.join(".build.info"), "build").expect(".build.info");
+        let client = game.join("_classic_era_");
+        fs::create_dir_all(&client).expect("_classic_era_");
+        let addons = client.join("Interface").join("AddOns");
+
+        // Tools and test builds are not the game.
+        for other in [
+            "WowClassicLauncher.exe",
+            "WowClassicT.exe",
+            "Battle.net.exe",
+        ] {
+            fs::write(client.join(other), "other").expect("other");
+        }
+        assert!(validate_addons_location(&addons).is_err());
+        for exe in ["WowClassic.exe", "WOWCLASSIC-ARM64.EXE", "Wow.exe"] {
+            fs::write(client.join(exe), "wow").expect("exe");
+            assert_eq!(validate_addons_location(&addons), Ok(()), "{exe}");
+            assert_eq!(resolve_install_addons_paths(&game), vec![addons.clone()]);
+            fs::remove_file(client.join(exe)).expect("remove exe");
+        }
     }
 
     #[test]

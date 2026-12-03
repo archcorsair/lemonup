@@ -15,7 +15,8 @@
 //!      describes for another game. This handles releases whose `release.json` omits an
 //!      attached `-forever` zip (for example Decursive).
 //! 2. When no `release.json` applies, the only zip left once `-nolib` zips and zips whose name
-//!    says another game are set aside.
+//!    says another game are set aside. A zip without a game in its name is Retail's when a zip
+//!    beside it names another game than Retail, so a Classic game sets it aside then too.
 //!
 //! Otherwise, or with several zips and none of them for this game, the caller installs the
 //! source zipball as before.
@@ -135,13 +136,20 @@ pub fn choose_release_asset<'a>(
     }
 
     // Zips whose name says another game are set aside too, so the unsuffixed Mainline zip
-    // next to `-classic` and `-cata` zips is the one left.
+    // next to `-classic` and `-cata` zips is the one left. That zip is Retail's, which only
+    // Retail and WoW Forever load: a Classic game takes a zip without a game in its name
+    // only when no zip beside it, `-nolib` ones too, names another game than Retail. Beside
+    // only Retail's own zip it is the zip for the other games.
+    let loads_mainline = family_names(flavor).any(|name| name == "mainline");
+    let a_zip_names_another_game = zips.iter().any(|asset| {
+        named_game(&asset.name).is_some_and(|suffix| !MAINLINE.names.contains(&suffix))
+    });
     let mut left = packaged
         .iter()
         .copied()
         .filter(|asset| match name_flavor_suffix(&asset.name) {
             Some(suffix) => family_names(flavor).any(|name| name == suffix),
-            None => true,
+            None => loads_mainline || !a_zip_names_another_game,
         });
     match (left.next(), left.next()) {
         (Some(only), None) => Some(only),
@@ -191,13 +199,25 @@ fn flavor_family(flavor: GameFlavor) -> &'static [FlavorTier] {
             },
             MAINLINE,
         ],
-        GameFlavor::Classic => &[FlavorTier {
+        GameFlavor::ClassicEra => &[FlavorTier {
             release_json: &["classic", "vanilla"],
             names: &["classic", "vanilla", "era"],
+        }],
+        GameFlavor::Tbc => &[FlavorTier {
+            release_json: &["bcc", "tbc"],
+            names: &["bcc", "tbc"],
+        }],
+        GameFlavor::Wrath => &[FlavorTier {
+            release_json: &["wrath", "wotlk", "wotlkc"],
+            names: &["wrath", "wotlk", "wotlkc"],
         }],
         GameFlavor::Cata => &[FlavorTier {
             release_json: &["cata"],
             names: &["cata", "cataclysm"],
+        }],
+        GameFlavor::Mists => &[FlavorTier {
+            release_json: &["mists"],
+            names: &["mists", "mop"],
         }],
     }
 }
@@ -262,6 +282,18 @@ fn name_flavor_suffix(name: &str) -> Option<&'static str> {
         .find(|suffix| ends_with_token(stem, suffix))
 }
 
+/// The game a zip's name says, also with `-nolib` after it (`Foo-1.0-classic-nolib.zip`).
+fn named_game(name: &str) -> Option<&'static str> {
+    name_flavor_suffix(name).or_else(|| {
+        let stem = zip_stem(name).filter(|stem| ends_with_token(stem, "nolib"))?;
+        let before_nolib = stem.get(..stem.len() - "-nolib".len())?;
+        KNOWN_FLAVOR_SUFFIXES
+            .iter()
+            .copied()
+            .find(|suffix| ends_with_token(before_nolib, suffix))
+    })
+}
+
 /// Whether `stem` ends in `-token` or `_token`, ignoring case.
 fn ends_with_token(stem: &str, token: &str) -> bool {
     let lower = stem.to_ascii_lowercase();
@@ -305,10 +337,12 @@ mod tests {
     fn release_json_picks_the_zip_listing_the_game() {
         let json = release_json(BIGWIGS_RELEASE_JSON);
         let names = ["BigWigs-v427.9.zip", "release.json"];
-        for flavor in [GameFlavor::Forever, GameFlavor::Retail] {
+        // The one zip lists every game, each under its packager name (`bcc`, `classic`, ...).
+        for flavor in GameFlavor::ALL {
             assert_eq!(
                 chosen(flavor, &names, Some(&json)).as_deref(),
-                Some("BigWigs-v427.9.zip")
+                Some("BigWigs-v427.9.zip"),
+                "{flavor:?}"
             );
         }
         assert_eq!(
@@ -504,8 +538,151 @@ mod tests {
             Some("AdvancedInterfaceOptions-2.1.14.zip")
         );
         assert_eq!(
-            chosen(GameFlavor::Classic, &names, None).as_deref(),
+            chosen(GameFlavor::ClassicEra, &names, None).as_deref(),
             Some("AdvancedInterfaceOptions-2.1.14-classic.zip")
+        );
+    }
+
+    #[test]
+    fn each_classic_game_takes_the_zip_named_or_listed_for_it() {
+        let names = [
+            "Foo-1.0.zip",
+            "Foo-1.0-classic.zip",
+            "Foo-1.0-bcc.zip",
+            "Foo-1.0-wrath.zip",
+            "Foo-1.0-cata.zip",
+            "Foo-1.0-mists.zip",
+        ];
+        for (flavor, zip) in [
+            (GameFlavor::Retail, "Foo-1.0.zip"),
+            (GameFlavor::ClassicEra, "Foo-1.0-classic.zip"),
+            (GameFlavor::Tbc, "Foo-1.0-bcc.zip"),
+            (GameFlavor::Wrath, "Foo-1.0-wrath.zip"),
+            (GameFlavor::Cata, "Foo-1.0-cata.zip"),
+            (GameFlavor::Mists, "Foo-1.0-mists.zip"),
+        ] {
+            assert_eq!(
+                chosen(flavor, &names, None).as_deref(),
+                Some(zip),
+                "{flavor:?}"
+            );
+        }
+        // Other spellings of the same games.
+        for (flavor, zip) in [
+            (GameFlavor::Tbc, "Foo-1.0-tbc.zip"),
+            (GameFlavor::Wrath, "Foo-1.0-wotlk.zip"),
+            (GameFlavor::Mists, "Foo-1.0-mop.zip"),
+        ] {
+            assert_eq!(
+                chosen(flavor, &["Foo-1.0-retail.zip", zip], None).as_deref(),
+                Some(zip),
+                "{flavor:?}"
+            );
+        }
+
+        // `release.json` decides before names do: this one zip is for Mists and TBC only.
+        let json = release_json(
+            r#"{"releases":[
+                {"filename":"Foo-1.0-classic.zip","nolib":false,"metadata":[{"flavor":"mists"},{"flavor":"bcc"}]},
+                {"filename":"Foo-1.0.zip","nolib":false,"metadata":[{"flavor":"mainline"}]}
+            ]}"#,
+        );
+        let listed = ["Foo-1.0.zip", "Foo-1.0-classic.zip", "release.json"];
+        for flavor in [GameFlavor::Mists, GameFlavor::Tbc] {
+            assert_eq!(
+                chosen(flavor, &listed, Some(&json)).as_deref(),
+                Some("Foo-1.0-classic.zip"),
+                "{flavor:?}"
+            );
+        }
+        for flavor in [GameFlavor::ClassicEra, GameFlavor::Wrath, GameFlavor::Cata] {
+            assert_eq!(chosen(flavor, &listed, Some(&json)), None, "{flavor:?}");
+        }
+    }
+
+    #[test]
+    fn a_classic_game_never_takes_a_zip_named_for_another_game() {
+        // No zip for Mists. The zip that names no game is Retail's when the zips beside it
+        // name theirs, so Mists takes neither it nor Classic Era's: the source is left.
+        let beside_named = ["Foo-1.0.zip", "Foo-1.0-classic.zip", "Foo-1.0-bcc.zip"];
+        assert_eq!(chosen(GameFlavor::Mists, &beside_named, None), None);
+        assert_eq!(
+            chosen(GameFlavor::Wrath, &["Foo.zip", "Foo-classic.zip"], None),
+            None
+        );
+        // Retail and WoW Forever load that zip, as before.
+        for flavor in [GameFlavor::Retail, GameFlavor::Forever] {
+            assert_eq!(
+                chosen(flavor, &beside_named, None).as_deref(),
+                Some("Foo-1.0.zip"),
+                "{flavor:?}"
+            );
+        }
+        // A `-nolib` zip that names a game says the same about the zip beside it.
+        for nolib in ["Foo-1.0-classic-nolib.zip", "Foo-1.0-nolib-classic.zip"] {
+            assert_eq!(
+                chosen(GameFlavor::Mists, &["Foo-1.0.zip", nolib], None),
+                None,
+                "{nolib}"
+            );
+            assert_eq!(
+                chosen(GameFlavor::Retail, &["Foo-1.0.zip", nolib], None).as_deref(),
+                Some("Foo-1.0.zip"),
+                "{nolib}"
+            );
+        }
+        // Beside only Retail's own zip, the zip that names no game is the one for the others.
+        for retail in ["Foo-1.0-retail.zip", "Foo-1.0-mainline.zip"] {
+            for flavor in [GameFlavor::ClassicEra, GameFlavor::Tbc, GameFlavor::Mists] {
+                assert_eq!(
+                    chosen(flavor, &["Foo-1.0.zip", retail], None).as_deref(),
+                    Some("Foo-1.0.zip"),
+                    "{flavor:?} beside {retail}"
+                );
+            }
+            assert_eq!(
+                chosen(GameFlavor::Retail, &["Foo-1.0.zip", retail], None).as_deref(),
+                Some(retail)
+            );
+        }
+        // Beside WoW Forever's zip it is Retail's, so a Classic game leaves it.
+        assert_eq!(
+            chosen(
+                GameFlavor::Tbc,
+                &["OpenMap-1.0.zip", "OpenMap-1.0-forever.zip"],
+                None
+            ),
+            None
+        );
+        // Alone, a zip that names no game is the one zip for every game.
+        for flavor in GameFlavor::ALL {
+            assert_eq!(
+                chosen(flavor, &["Foo-1.0.zip", "Foo-1.0-nolib.zip"], None).as_deref(),
+                Some("Foo-1.0.zip"),
+                "{flavor:?}"
+            );
+        }
+        // Only zips for other games: the source.
+        for flavor in [GameFlavor::Tbc, GameFlavor::Mists, GameFlavor::ClassicEra] {
+            assert_eq!(
+                chosen(
+                    flavor,
+                    &[
+                        "Foo-1.0-retail.zip",
+                        "Foo-1.0-forever.zip",
+                        "Foo-1.0-cata.zip"
+                    ],
+                    None
+                ),
+                None,
+                "{flavor:?}"
+            );
+        }
+        // Unlike WoW Forever, a Classic client doesn't load Retail's TOC, so it never falls
+        // back to the Retail zip.
+        assert_eq!(
+            chosen(GameFlavor::ClassicEra, &["Foo-1.0-mainline.zip"], None),
+            None
         );
     }
 
@@ -635,7 +812,7 @@ mod tests {
         );
         assert_eq!(
             chosen(
-                GameFlavor::Classic,
+                GameFlavor::ClassicEra,
                 &["ClassicCastbars-1.0.zip", "ClassicCastbars-1.0-classic.zip"],
                 None
             )

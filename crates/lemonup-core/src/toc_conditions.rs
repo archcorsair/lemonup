@@ -41,8 +41,11 @@ fn client_game_types(flavor: GameFlavor) -> &'static [&'static str] {
     match flavor {
         GameFlavor::Retail => &["standard", "mainline"],
         GameFlavor::Forever => &["camelot", "forever", "mainline"],
-        GameFlavor::Classic => &["vanilla", "classic"],
+        GameFlavor::ClassicEra => &["vanilla", "classic"],
+        GameFlavor::Tbc => &["tbc", "classic"],
+        GameFlavor::Wrath => &["wrath", "classic"],
         GameFlavor::Cata => &["cata", "classic"],
+        GameFlavor::Mists => &["mists", "classic"],
     }
 }
 
@@ -179,12 +182,35 @@ mod tests {
         assert!(!applies("x [AllowLoadGameType classic]", retail));
         assert!(applies(
             "x [AllowLoadGameType vanilla]",
-            Some(GameFlavor::Classic)
+            Some(GameFlavor::ClassicEra)
         ));
         assert!(applies(
             "x [AllowLoadGameType cata]",
             Some(GameFlavor::Cata)
         ));
+        for (flavor, game_type, other) in [
+            (GameFlavor::ClassicEra, "vanilla", "tbc"),
+            (GameFlavor::Tbc, "tbc", "vanilla"),
+            (GameFlavor::Wrath, "wrath", "cata"),
+            (GameFlavor::Cata, "cata", "mists"),
+            (GameFlavor::Mists, "mists", "wrath"),
+        ] {
+            let client = Some(flavor);
+            assert!(applies(
+                &format!("x [AllowLoadGameType {game_type}]"),
+                client
+            ));
+            assert!(applies("x [AllowLoadGameType classic]", client));
+            assert!(!applies(&format!("x [AllowLoadGameType {other}]"), client));
+            assert!(!applies("x [AllowLoadGameType mainline]", client));
+            assert!(!applies("x [AllowLoadGameType standard, camelot]", client));
+            assert!(!applies(
+                &format!("x [ExcludeLoadGameType {game_type}]"),
+                client
+            ));
+            assert!(!applies("x [ExcludeLoadGameType classic]", client));
+            assert!(applies("x [ExcludeLoadGameType mainline]", client));
+        }
         // A list with no game type the client knows still matches, as in the client.
         assert!(applies("x [AllowLoadGameType someday]", retail));
         assert!(!applies("x [AllowLoadGameType someday, mists]", retail));

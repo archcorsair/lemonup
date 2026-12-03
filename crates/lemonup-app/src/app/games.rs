@@ -593,7 +593,11 @@ impl App {
             let reason = lemonup_core::validate_addons_location(addon_dir)
                 .err()
                 .unwrap_or_else(|| "it changed on disk".to_string());
-            return Err(format!("this isn't a game's AddOns folder ({reason})."));
+            // The reason can be whole sentences, which bring their own period.
+            return Err(format!(
+                "this isn't a game's AddOns folder ({}).",
+                reason.trim_end_matches('.')
+            ));
         }
         Ok(())
     }
@@ -664,7 +668,11 @@ impl App {
         let wanted = match GameFlavor::detect_from_path(chosen)? {
             GameFlavor::Retail => GameFlavor::Forever,
             GameFlavor::Forever => GameFlavor::Retail,
-            GameFlavor::Classic | GameFlavor::Cata => return None,
+            GameFlavor::ClassicEra
+            | GameFlavor::Tbc
+            | GameFlavor::Wrath
+            | GameFlavor::Cata
+            | GameFlavor::Mists => return None,
         };
         let set_up = self.set_up_addon_dirs();
         found
@@ -943,14 +951,13 @@ impl App {
     }
 }
 
-/// Creates a game for `addon_dir` named after its version (`retail`,
-/// `forever`), or `forever-2` and on when that name is taken.
+/// Creates a game for `addon_dir` named after its client folder (`retail`,
+/// `classic_era`), or `retail-2` and on when that name is taken.
 fn create_numbered_profile(
     roots: &ProfileRoots,
     addon_dir: &Path,
 ) -> std::result::Result<String, ProfileError> {
-    let flavor = GameFlavor::detect_from_path(addon_dir);
-    let base = flavor.map(profile_name_for).unwrap_or("game");
+    let base = profile_name_for(addon_dir).unwrap_or("game");
     let mut last_error = None;
     for number in 1..=9 {
         let name = if number == 1 {

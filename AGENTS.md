@@ -11,8 +11,9 @@ git history; all product work targets Rust.
 
 - `crates/lemonup-core`: everything that needs no network. Domain types, `config.toml`, per-profile
   paths, the SQLite state (`storage`), AddOns scanning, WoW install detection and validation
-  (`wow`), the profile to AddOns folder binding (`binding`), v1 migration, addon list
-  import and export, and the list of addons LemonUp knows by name (`known_addons.toml`).
+  (`wow`), the client folders and the game each one runs (`client`), the profile to AddOns folder
+  binding (`binding`), v1 migration, addon list import and export, and the list of addons LemonUp
+  knows by name (`known_addons.toml`).
 - `crates/lemonup-app`: the `lemonup` binary.
   - `cli.rs`: the CLI commands. `tui.rs`, `app.rs` and `app/`: the TUI.
   - `github.rs`, `wago.rs`, `tukui.rs`, `wowinterface.rs`: one client per addon source.

@@ -3689,7 +3689,7 @@ impl App {
             Some(path) => {
                 if runtime.is_guarded_path(path) {
                     return Err(lemonup_core::LemonupError::InvalidArgument(format!(
-                        "invalid --addon-dir for profile '{}': {} | reason: this matches the default profile AddOns directory | hint: omit --addon-dir to use the Location Finder, or pass a valid sandbox _retail_ or _forever_ \\Interface\\AddOns path",
+                        "invalid --addon-dir for profile '{}': {} | reason: this matches the default profile AddOns directory | hint: omit --addon-dir to use the Location Finder, or pass a sandbox game's Interface\\AddOns folder, such as _retail_\\Interface\\AddOns",
                         runtime.profile_name,
                         path.display()
                     )));
@@ -3697,7 +3697,7 @@ impl App {
 
                 validate_addons_path(path).map_err(|error| {
                     lemonup_core::LemonupError::InvalidArgument(format!(
-                        "invalid --addon-dir for profile '{}': {} | reason: {} | hint: omit --addon-dir to use the Location Finder, or pass a valid _retail_ or _forever_ \\Interface\\AddOns path",
+                        "invalid --addon-dir for profile '{}': {} | reason: {} | hint: omit --addon-dir to use the Location Finder, or pass a game's Interface\\AddOns folder, such as _retail_\\Interface\\AddOns",
                         runtime.profile_name,
                         path.display(),
                         error
@@ -8751,11 +8751,9 @@ impl App {
     fn game_client_label(&self) -> String {
         match self.effective_addon_dir.as_deref() {
             None => "No AddOns folder set".to_string(),
-            Some(path) => match GameFlavor::detect_from_path(path) {
-                Some(GameFlavor::Forever) => "WoW Forever".to_string(),
-                Some(_) => "Retail".to_string(),
-                None => "AddOns".to_string(),
-            },
+            Some(path) => GameFlavor::detect_from_path(path)
+                .map_or("AddOns", lemonup_core::profiles::game_name)
+                .to_string(),
         }
     }
 
@@ -17279,6 +17277,54 @@ pick = "A Pick from TukUI."
     }
 
     #[test]
+    fn every_found_game_is_listed_by_the_name_players_know() {
+        let temp = tempdir().expect("tempdir");
+        let install = |client: &str| {
+            let addons = temp
+                .path()
+                .join("World of Warcraft")
+                .join(client)
+                .join("Interface")
+                .join("AddOns");
+            std::fs::create_dir_all(&addons).expect("addons");
+            addons
+        };
+        let found = [
+            "_retail_",
+            "_forever_",
+            "_classic_",
+            "_anniversary_",
+            "_classic_era_",
+        ]
+        .map(install);
+        let mut app = quick_checking_app();
+        let actions = task(
+            &app,
+            crate::onboarding::OnboardingTaskEvent::QuickCheckFinished(found.to_vec()),
+        );
+        apply_actions(&mut app, actions);
+
+        for (width, height) in [(80, 24), (120, 36)] {
+            let rows = render_rows(&mut app, width, height);
+            let listed = [
+                ("Retail", "_retail_"),
+                ("WoW Forever", "_forever_"),
+                ("MoP Classic", "_classic_"),
+                ("TBC Anniversary", "_anniversary_"),
+                ("Classic Era", "_classic_era_"),
+            ]
+            .map(|(name, folder)| {
+                rows.iter()
+                    .position(|row| row.contains(name) && row.trim_end().ends_with(folder))
+                    .unwrap_or_else(|| panic!("{name} at {width}x{height}: {rows:#?}"))
+            });
+            assert!(listed.is_sorted(), "{listed:?}");
+            let text = rows.join("\n");
+            assert!(text.contains("You can add the others later"), "{text}");
+        }
+    }
+
+    #[test]
     fn an_empty_search_offers_plain_choices_and_names_where_it_looked() {
         let mut app = quick_checking_app();
         app.onboarding = app.onboarding.start_deep_scan(PathBuf::from("/srv/games"));
@@ -17902,10 +17948,46 @@ pick = "A Pick from TukUI."
             Err(error) => error,
         };
 
+        let error = error.to_string();
+        assert!(error.contains("invalid --addon-dir for profile 'dev'"));
+        // The hint shows what a game's folder looks like, for any game.
         assert!(
-            error
-                .to_string()
-                .contains("invalid --addon-dir for profile 'dev'")
+            error.contains(
+                "pass a game's Interface\\AddOns folder, such as _retail_\\Interface\\AddOns"
+            ),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_classic_game_is_named_in_the_header_and_in_backups() {
+        let temp = tempdir().expect("tempdir");
+        let (paths, _retail, _forever) = two_client_profile(temp.path());
+        let wow = temp.path().join("World of Warcraft");
+        let classic = wow.join("_classic_").join("Interface").join("AddOns");
+        std::fs::create_dir_all(&classic).expect("addons dir");
+        std::fs::write(wow.join("_classic_").join("WowClassic.exe"), "").expect("exe");
+        let mut config = AppConfig::new_unconfigured();
+        config.addon_dir = Some(classic);
+        ConfigStore::new(paths.config_file.clone())
+            .write_config(&config)
+            .expect("write config");
+
+        let mut app = App::bootstrap(
+            paths,
+            AppRuntime::new(DEFAULT_PROFILE.to_string(), None, Vec::new()),
+        )
+        .expect("bootstrap");
+        assert_eq!(app.shell_mode, ShellMode::Dashboard);
+        assert_eq!(app.game_client_label(), "MoP Classic");
+        let header = render_rows(&mut app, 100, 30).remove(0);
+        assert!(header.contains("MoP Classic"), "{header}");
+
+        app.apply(AppAction::SetDetailMode(DetailMode::Backup));
+        let backups = render_rows(&mut app, 100, 30).join("\n");
+        assert!(
+            backups.contains("Your keybinds, macros and addon setups for MoP Classic"),
+            "{backups}"
         );
     }
 
@@ -26304,6 +26386,39 @@ pick = "A Pick from TukUI."
                 app.effective_addon_dir.as_deref(),
                 Some(games.forever.as_path())
             );
+        }
+
+        #[test]
+        fn a_game_never_started_on_a_version_without_rules_gets_no_addons_folder() {
+            let games = games(false);
+            let app = open_app(&games, DEFAULT_PROFILE);
+            // The Classic folder on an expansion this LemonUp doesn't know, never started.
+            let wow = games._temp.path().join("World of Warcraft");
+            let client = wow.join("_classic_");
+            std::fs::create_dir_all(&client).expect("client");
+            std::fs::write(client.join("WowClassic.exe"), "").expect("exe");
+            std::fs::write(
+                client.join(".flavor.info"),
+                "Product Flavor!STRING:0\nwow_classic\n",
+            )
+            .expect("flavor");
+            std::fs::write(
+                wow.join(".build.info"),
+                "Branch!STRING:0|Active!DEC:1|Version!STRING:0|Product!STRING:0\n\
+                 us|1|6.0.1.80000|wow_classic\n",
+            )
+            .expect("build info");
+
+            let error = app
+                .create_new_addons_dir(&client.join("Interface").join("AddOns"))
+                .expect_err("no rules for 6.0.1");
+            // The reason's own period is not doubled.
+            assert_eq!(
+                error,
+                "this isn't a game's AddOns folder (LemonUp doesn't support game version 6.0.1 \
+                 yet. Update LemonUp, then try again)."
+            );
+            assert!(!client.join("Interface").exists());
         }
 
         #[test]
