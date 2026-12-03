@@ -2234,7 +2234,9 @@ impl DashboardState {
                 || addon.git_commit != item.git_commit
                 || addon.release_tag != item.release_tag
                 || addon.source != item.source
-                || addon.source_url != item.source_url;
+                || addon.source_url != item.source_url
+                // An update at the same version that replaced another game's files.
+                || addon.installed_for != item.installed_for;
             // Check times are whole seconds: a check that found a new version counts too.
             let checked = (addon.last_checked_at.is_some()
                 && addon.last_checked_at != item.last_checked_at)
@@ -18377,11 +18379,15 @@ pick = "A Pick from TukUI."
             record("Untouched"),
         );
         let (mut retitled, mut found) = (record("Retitled"), record("Found"));
+        // Its files are for TBC Anniversary, and the folder runs Wrath Classic now.
+        let mut regamed = record("Regamed");
+        regamed.flavor = lemonup_core::GameFlavor::Wrath;
+        regamed.installed_for = Some(lemonup_core::GameFlavor::Tbc);
         // Checked earlier in the same second the CLI checks it again below.
         found.last_checked_at = Some(base);
         found.remote_version = Some("1.0".to_string());
         for addon in [
-            &checked, &updated, &rescanned, &renamed, &untouched, &retitled, &found,
+            &checked, &updated, &rescanned, &renamed, &untouched, &retitled, &found, &regamed,
         ] {
             cli.upsert_addon(addon).expect("seed");
         }
@@ -18404,7 +18410,11 @@ pick = "A Pick from TukUI."
         }
         app.dashboard.set_update_results(
             Vec::new(),
-            vec!["Updated".to_string(), "Untouched".to_string()],
+            vec![
+                "Updated".to_string(),
+                "Untouched".to_string(),
+                "Regamed".to_string(),
+            ],
         );
         let toc = |title: &str| lemonup_core::TocFieldValues {
             title: Some(title.to_string()),
@@ -18447,6 +18457,9 @@ pick = "A Pick from TukUI."
         cli.record_check_result(&found, Some("2.0"), None, None, base)
             .expect("check")
             .expect("row");
+        // The CLI's update put Wrath's files there, at the same version.
+        regamed.installed_for = Some(lemonup_core::GameFlavor::Wrath);
+        cli.upsert_addon(&regamed).expect("update for the new game");
 
         app.next_state_check = Instant::now();
         for action in app.update(AppMessage::Tick) {
@@ -18457,6 +18470,7 @@ pick = "A Pick from TukUI."
             assert!(app.dashboard.check_failure(folder).is_none(), "{folder}");
         }
         assert!(app.dashboard.update_result("Updated").is_none());
+        assert!(app.dashboard.update_result("Regamed").is_none());
         assert!(app.dashboard.check_failure("Rescanned").is_some());
         assert!(app.dashboard.check_failure("Untouched").is_some());
         assert_eq!(

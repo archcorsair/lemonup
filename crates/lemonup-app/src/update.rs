@@ -121,6 +121,7 @@ fn record_check(
     remote_version: Option<String>,
     source_url: Option<String>,
     source_name: Option<String>,
+    folder_game: Option<GameFlavor>,
 ) -> Result<Option<CheckResult>, LemonupError> {
     let source_name = source_name
         .as_deref()
@@ -135,7 +136,9 @@ fn record_check(
     else {
         return Ok(None);
     };
-    let (status, message) = determine_update_status(&stored);
+    // The source was asked for the folder's game, so the answer is read against that game:
+    // a row no scan has seen since the folder changed game still has the old one.
+    let (status, message) = update_status_in_game(&stored, folder_game.unwrap_or(stored.flavor));
     Ok(Some(CheckResult {
         rate_limit: None,
         addon_name: stored.folder.clone(),
@@ -440,6 +443,7 @@ where
                         remote.version,
                         remote.source_url,
                         remote.name,
+                        addon_dir.map(GameFlavor::for_addons_dir),
                     )?,
                     Err(error) => Some(error_result(addon, error)),
                 };
@@ -1535,6 +1539,12 @@ fn release_components(value: &str) -> Option<Vec<u64>> {
 }
 
 pub(crate) fn determine_update_status(addon: &AddonRecord) -> (UpdateStatus, Option<String>) {
+    update_status_in_game(addon, addon.flavor)
+}
+
+/// [`determine_update_status`] for an addon in an AddOns folder that runs `game`, which is
+/// the row's own game once a scan has seen it there.
+fn update_status_in_game(addon: &AddonRecord, game: GameFlavor) -> (UpdateStatus, Option<String>) {
     if addon.source == lemonup_core::SourceKind::Manual {
         return (
             UpdateStatus::Unknown,
@@ -1546,7 +1556,7 @@ pub(crate) fn determine_update_status(addon: &AddonRecord) -> (UpdateStatus, Opt
     // folder moved to a new expansion). Whatever the versions say, the source's files for this
     // game are the update. A scan forgot the old game's check, so a remote version here is
     // what the source has for this game.
-    if let Some(files_game) = addon.files_for_another_game() {
+    if let Some(files_game) = addon.files_for_another_game_than(game) {
         let checked = addon
             .remote_version
             .as_deref()
@@ -2267,6 +2277,73 @@ mod tests {
         assert!(stored.last_checked_at.is_some());
         assert_eq!(checks.len(), 1);
         assert_eq!(checks[0].status, UpdateStatus::UpdateAvailable);
+    }
+
+    /// `lemonup check` never scans, so a row can still say the game its folder ran before
+    /// the folder moved on.
+    #[tokio::test]
+    async fn a_check_reads_the_answer_against_the_game_the_folder_runs_now() {
+        use lemonup_core::GameFlavor;
+
+        let temp = tempdir().expect("tempdir");
+        let mut database = StateDatabase::open(temp.path().join("state.sqlite")).expect("open db");
+        let install = temp.path().join("World of Warcraft");
+        let addon_dir = install
+            .join("_anniversary_")
+            .join("Interface")
+            .join("AddOns");
+        std::fs::create_dir_all(&addon_dir).expect("addons dir");
+        std::fs::write(
+            install.join(".build.info"),
+            "Branch!STRING:0|Active!DEC:1|Version!STRING:0|Product!STRING:0\n\
+             us|1|3.4.5.65000|wow_anniversary\n",
+        )
+        .expect("build info");
+        assert_eq!(GameFlavor::for_addons_dir(&addon_dir), GameFlavor::Wrath);
+
+        // "Stale" was installed while the folder ran TBC and no scan has seen it since.
+        // "Here" already has Wrath's files.
+        for (folder, row_game) in [("Stale", GameFlavor::Tbc), ("Here", GameFlavor::Wrath)] {
+            let mut addon = AddonRecord::new(folder, folder, SourceKind::Wago);
+            addon.flavor = row_game;
+            addon.installed_for = Some(row_game);
+            addon.version = Some("1.0".to_string());
+            addon.source_url = Some(format!("https://addons.wago.io/addons/{folder}"));
+            database.upsert_addon(&addon).expect("seed addon");
+        }
+        // Wago.io is asked for Wrath, and has the same version.
+        let fetch = |tracked: AddonRecord, _api_key: String| async move {
+            assert_eq!(tracked.flavor, GameFlavor::Wrath);
+            Ok(crate::wago::WagoRemoteVersion {
+                source_url: None,
+                version: Some("1.0".to_string()),
+                name: None,
+            })
+        };
+
+        let checks = refresh_live_update_checks_with(
+            &mut database,
+            &[],
+            Some("fake-key"),
+            Some(&addon_dir),
+            fetch,
+        )
+        .await
+        .expect("refresh checks");
+
+        let check = |folder: &str| {
+            checks
+                .iter()
+                .find(|check| check.addon_name == folder)
+                .expect("checked")
+        };
+        // The same answer `lemonup update` acts on: it replaces Stale's files.
+        assert_eq!(check("Stale").status, UpdateStatus::UpdateAvailable);
+        assert_eq!(
+            check("Stale").message.as_deref(),
+            Some("the installed files are for TBC Anniversary")
+        );
+        assert_eq!(check("Here").status, UpdateStatus::UpToDate);
     }
 
     #[tokio::test]
