@@ -16916,6 +16916,29 @@ pick = "A Pick from TukUI."
             }
             app.apply(AppAction::SetInspectOverlay(false));
         }
+
+        // An update that also replaces a "Not linked" folder still says why it is one.
+        app.update_not_linked
+            .insert("Moved".to_string(), vec!["Extra".to_string()]);
+        app.update_not_linked_on_disk.insert("extra".to_string());
+        let index = app
+            .dashboard
+            .rows
+            .iter()
+            .position(|row| row.folder == "Moved")
+            .expect("row");
+        app.dashboard.list_state.select(Some(index));
+        app.apply(AppAction::SetInspectOverlay(true));
+        for (width, height) in [(80, 24), (140, 40)] {
+            let text = render_rows(&mut app, width, height)
+                .join(" ")
+                .replace('│', " ");
+            let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(
+                text.contains(&format!("Update ready, replaces Not linked: Extra. {why}")),
+                "{width}: {text}"
+            );
+        }
     }
 
     #[test]

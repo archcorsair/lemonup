@@ -923,10 +923,18 @@ impl StateDatabase {
                 &stored_ownership_source,
             ),
         };
+        let stored_installed_for = row.get::<_, Option<String>>(24)?;
+        let installed_for = stored_installed_for.as_deref().and_then(parse_flavor);
+        // A game this version does not know: the row is kept as it is, like any other value a
+        // newer LemonUp wrote, so no scan here says the files are for the folder's game.
+        let unknown_installed_for = stored_installed_for.as_deref().is_some_and(|stored| {
+            unrecognized_value("installed_for", installed_for, stored).is_some()
+        });
         let any_unrecognized = unrecognized_value("source", source, &stored_source).is_some()
             || unrecognized.flavor.is_some()
             || unrecognized.kind.is_some()
-            || unrecognized.ownership_source.is_some();
+            || unrecognized.ownership_source.is_some()
+            || unknown_installed_for;
 
         // Fallbacks for values a newer LemonUp wrote: the addon is not linked (never checked or
         // updated), listed as an addon rather than hidden as a library, and its owned folders are
@@ -967,11 +975,7 @@ impl StateDatabase {
                 .unwrap_or_default(),
             source_name: row.get(22)?,
             release_tag: row.get(23)?,
-            // A game this version does not know reads as not known; the next scan fills it in.
-            installed_for: row
-                .get::<_, Option<String>>(24)?
-                .as_deref()
-                .and_then(parse_flavor),
+            installed_for,
             unrecognized: any_unrecognized.then_some(unrecognized),
         })
     }
@@ -1337,8 +1341,12 @@ fn merge_managed_addon(
         release_tag: incoming.release_tag.clone(),
         // And which game its files are for: the game of the record, which an install, an
         // update or a link builds for the game the folder runs. An undone delete brings its
-        // own value back.
-        installed_for: incoming.installed_for.or(Some(incoming.flavor)),
+        // own value back. An addon that is not linked has none.
+        installed_for: if incoming.source == SourceKind::Manual {
+            None
+        } else {
+            incoming.installed_for.or(Some(incoming.flavor))
+        },
         unrecognized: incoming
             .unrecognized
             .clone()
@@ -3701,6 +3709,52 @@ mod tests {
             )
             .expect("column");
         assert_eq!(kept.as_deref(), Some("tbc"));
+    }
+
+    /// A game a newer LemonUp knows: this version can't say the files are for the folder's
+    /// game, so the row is kept as it is and shows as Not linked.
+    #[test]
+    fn files_for_a_game_this_version_doesnt_know_are_never_said_to_be_for_the_folders_game() {
+        let temp = tempdir().expect("tempdir");
+        let mut database = StateDatabase::open(temp.path().join("state.sqlite")).expect("open db");
+        linked_for_tbc(&mut database);
+        store_value(&database, "Foo", "installed_for", "wod");
+        let foo = stored(&database, "Foo");
+        assert_eq!(foo.source, SourceKind::Manual);
+        assert!(foo.unrecognized.is_some());
+
+        database
+            .reconcile_scanned_addons(&[scanned_for("Foo", GameFlavor::Wrath)])
+            .expect("scan as Wrath");
+        database
+            .upsert_addon(&stored(&database, "Foo"))
+            .expect("write");
+
+        let (source, kept): (String, Option<String>) = database
+            .connection
+            .query_row(
+                "SELECT source, installed_for FROM addons WHERE folder = 'Foo'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("columns");
+        assert_eq!(source, "wago");
+        assert_eq!(kept.as_deref(), Some("wod"));
+    }
+
+    #[test]
+    fn an_undone_delete_of_a_not_linked_addon_has_no_game_its_files_are_for() {
+        let temp = tempdir().expect("tempdir");
+        let mut database = StateDatabase::open(temp.path().join("state.sqlite")).expect("open db");
+        let mut mine = AddonRecord::new("Mine", "Mine", SourceKind::Manual);
+        mine.flavor = GameFlavor::Tbc;
+        database.upsert_addon(&mine).expect("not linked");
+        let mine = stored(&database, "Mine");
+
+        database.remove_addon("Mine").expect("delete");
+        database.record_managed_addon(&mine).expect("undo");
+
+        assert_eq!(stored(&database, "Mine").installed_for, None);
     }
 
     #[test]
