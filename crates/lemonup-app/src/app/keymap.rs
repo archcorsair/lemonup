@@ -179,6 +179,9 @@ pub(super) enum HelpWhen {
     /// LemonUp has rules for the game version the AddOns folder runs: only
     /// then do the keys that install or find addons do anything.
     KnownGameVersion,
+    /// LemonUp has no rules for the game version the AddOns folder runs: the
+    /// status words then name no key that finds addons.
+    UnknownGameVersion,
     /// Docked Details does not fit beside the list: PgUp and PgDn scroll it.
     DetailsOverflow,
     /// CurseForge manages the linked addon Details shows, and LemonUp can
@@ -326,7 +329,10 @@ const STATUS_WORDS: HelpSection = HelpSection {
         HelpRow::status(
             RowStatus::NotLinked,
             "LemonUp can't update it yet; press f to fix that",
-        ),
+        )
+        .when(HelpWhen::KnownGameVersion),
+        HelpRow::status(RowStatus::NotLinked, "LemonUp can't update it yet")
+            .when(HelpWhen::UnknownGameVersion),
         HelpRow::status(RowStatus::CheckFailed, "open details to see why"),
     ],
 };

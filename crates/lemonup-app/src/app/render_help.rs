@@ -46,6 +46,7 @@ impl App {
                 self.dashboard_job_running().is_none() && self.unknown_game_version.is_none()
             }
             HelpWhen::KnownGameVersion => self.unknown_game_version.is_none(),
+            HelpWhen::UnknownGameVersion => self.unknown_game_version.is_some(),
             HelpWhen::CurseForgeManages => self.details_curseforge_mark().is_some(),
             HelpWhen::InstallableResult => !self.known_row_cannot_install(),
             // From the box, Help still lists space for the results.

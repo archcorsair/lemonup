@@ -22625,6 +22625,9 @@ pick = "A Pick from TukUI."
                         AddonRecord::new("Other", "Other", SourceKind::Manual),
                     ]);
                 }
+                HelpWhen::UnknownGameVersion => {
+                    app.unknown_game_version = Some("6.0.1".to_string());
+                }
             }
             help_state(context, title)(&mut app);
             // Short enough that docked Details does not fit.
@@ -28665,6 +28668,17 @@ pick = "A Pick from TukUI."
             ] {
                 assert!(!app.help_row_applies(when), "{when:?}");
             }
+            assert!(app.help_row_applies(HelpWhen::UnknownGameVersion));
+            // Help's status words name `f` only while it finds anything.
+            press_key(&mut app, KeyCode::Char('?'));
+            let shown = screen(&mut app, 160, 60);
+            assert!(shown.contains("LemonUp can't update it yet"), "{shown}");
+            assert!(
+                shown.contains("open details to see why"),
+                "all of it:\n{shown}"
+            );
+            assert!(!shown.contains("press f"), "{shown}");
+            press_key(&mut app, KeyCode::Esc);
 
             // Each of those keys says why instead, and starts nothing.
             for message in [
