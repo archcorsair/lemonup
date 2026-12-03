@@ -61,12 +61,12 @@ impl GameFlavor {
     }
 
     /// Flavor for a configured AddOns directory. A client on a game version LemonUp doesn't
-    /// support yet counts as the game its folder usually runs, and paths without a known
-    /// client folder (for example test fixtures) are treated as retail.
+    /// support yet counts as the game its folder last ran, or the one it usually runs, and
+    /// paths without a known client folder (for example test fixtures) are treated as retail.
     pub fn for_addons_dir(path: &Path) -> Self {
         match crate::client::detect_game(path) {
             GameDetection::Supported(flavor) => flavor,
-            GameDetection::Unsupported { usual, .. } => usual,
+            GameDetection::Unsupported { counts_as, .. } => counts_as,
             GameDetection::NotAClient => Self::Retail,
         }
     }

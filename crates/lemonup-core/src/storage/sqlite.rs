@@ -20,6 +20,7 @@ pub struct StateDatabase {
 }
 
 const BOUND_ADDON_DIR_KEY: &str = "bound_addon_dir";
+const LAST_KNOWN_GAME_KEY: &str = "last_known_game";
 /// The `addons` schema this version creates and migrates to (`PRAGMA user_version`).
 const SCHEMA_VERSION: i64 = 6;
 
@@ -179,6 +180,37 @@ impl StateDatabase {
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             params![BOUND_ADDON_DIR_KEY, value],
         )?;
+        Ok(())
+    }
+
+    /// The game the bound AddOns folder ran when its install was last read. `None` when it
+    /// was never noted, or was written by a newer LemonUp as a game this one doesn't know.
+    pub fn last_known_game(&self) -> Result<Option<GameFlavor>> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT value FROM lemonup_meta WHERE key = ?1")?;
+        let mut rows = statement.query([LAST_KNOWN_GAME_KEY])?;
+        let value = rows
+            .next()?
+            .map(|row| row.get::<_, String>(0))
+            .transpose()?;
+        Ok(value.as_deref().and_then(GameFlavor::from_key))
+    }
+
+    /// Notes `game` as the one the bound AddOns folder runs, or forgets it with `None` (the
+    /// profile moved to another folder).
+    pub fn set_last_known_game(&self, game: Option<GameFlavor>) -> Result<()> {
+        match game {
+            Some(game) => self.connection.execute(
+                "INSERT INTO lemonup_meta (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![LAST_KNOWN_GAME_KEY, game.key()],
+            )?,
+            None => self.connection.execute(
+                "DELETE FROM lemonup_meta WHERE key = ?1",
+                [LAST_KNOWN_GAME_KEY],
+            )?,
+        };
         Ok(())
     }
 
@@ -1676,6 +1708,50 @@ mod tests {
         assert_eq!(
             StateDatabase::read_addons_for_refresh(&path, wait).expect("read"),
             Some(Vec::new())
+        );
+    }
+
+    #[test]
+    fn the_last_known_game_is_noted_replaced_and_forgotten() {
+        let temp = tempdir().expect("tempdir");
+        let database = StateDatabase::open(temp.path().join("state.sqlite")).expect("open db");
+        assert_eq!(database.last_known_game().expect("read"), None);
+
+        for game in [GameFlavor::Tbc, GameFlavor::Wrath] {
+            database.set_last_known_game(Some(game)).expect("note");
+            assert_eq!(database.last_known_game().expect("read"), Some(game));
+        }
+        // It is written as the game's key, beside the folder the list belongs to.
+        database.bind_addon_dir(temp.path()).expect("bind");
+        let stored: String = database
+            .connection
+            .query_row(
+                "SELECT value FROM lemonup_meta WHERE key = 'last_known_game'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("stored");
+        assert_eq!(stored, "wrath");
+        assert_eq!(
+            database.bound_addon_dir().expect("bound"),
+            Some(temp.path().to_path_buf())
+        );
+
+        // A game a newer LemonUp wrote and this one doesn't know reads as none.
+        database
+            .connection
+            .execute(
+                "UPDATE lemonup_meta SET value = 'legion' WHERE key = 'last_known_game'",
+                [],
+            )
+            .expect("newer value");
+        assert_eq!(database.last_known_game().expect("read"), None);
+
+        database.set_last_known_game(None).expect("forget");
+        assert_eq!(database.last_known_game().expect("read"), None);
+        assert_eq!(
+            database.bound_addon_dir().expect("bound"),
+            Some(temp.path().to_path_buf())
         );
     }
 
