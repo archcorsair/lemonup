@@ -2059,6 +2059,9 @@ pub(crate) fn link_found(
     links: &[FoundAddon],
     curseforge_files: &[PathBuf],
 ) -> std::result::Result<FindLinkOutcome, String> {
+    // The sheet may have been open when the game was patched: nothing is linked as the
+    // game the folder ran before.
+    lemonup_core::refuse_unknown_game_version(addon_dir)?;
     let flavor = GameFlavor::for_addons_dir(addon_dir);
     let linked = {
         let mut database = StateDatabase::open(state_db_file).map_err(|error| error.to_string())?;

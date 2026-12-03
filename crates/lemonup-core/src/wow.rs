@@ -189,6 +189,17 @@ pub fn unknown_game_version_at(path: &Path) -> Option<String> {
     unknown_game_version(&client_addons_dir(client_dir))
 }
 
+/// The game version of a game right inside the install folder `install`, when LemonUp has
+/// no rules for it. Setup says so for a typed install folder with no game it can set up,
+/// instead of searching it and finding nothing.
+pub fn unknown_game_version_below(install: &Path) -> Option<String> {
+    CLIENT_FOLDERS
+        .iter()
+        .filter_map(|client| child_dir_ignore_case(install, client))
+        .filter(|client_dir| holds_the_game(client_dir))
+        .find_map(|client_dir| unknown_game_version(&client_addons_dir(&client_dir)))
+}
+
 /// Like [`validate_addons_path`], but the AddOns folder may not exist yet: a game
 /// version that was never started has no `Interface/AddOns`. Its own folder
 /// (`_retail_`, `_classic_era_`, ...) must exist and hold the game itself. Setup creates
@@ -659,7 +670,7 @@ mod tests {
         addon_count, create_missing_addons_dir, held_game_version, quick_check_common_paths,
         refuse_unknown_game_version, resolve_install_addons_paths, search_for_wow,
         search_for_wow_installs, spelled_as_on_disk, suggested_scan_roots, unknown_game_version_at,
-        validate_addons_location, validate_addons_path,
+        unknown_game_version_below, validate_addons_location, validate_addons_path,
     };
 
     /// A Mac install whose `client` folder was never started: the game made no
@@ -932,10 +943,18 @@ mod tests {
         // to say.
         assert_eq!(unknown_game_version_at(install), None);
         assert_eq!(unknown_game_version_at(&known), None);
+        // Asked for the games right inside it, the install folder gives the version, and
+        // a client folder has no games inside it.
+        assert_eq!(
+            unknown_game_version_below(install),
+            Some("6.0.1".to_string())
+        );
+        assert_eq!(unknown_game_version_below(client), None);
 
         // A client folder an uninstall left behind is not a game.
         fs::remove_file(client.join("WowClassic.exe")).expect("remove the game");
         assert_eq!(unknown_game_version_at(&unknown), None);
+        assert_eq!(unknown_game_version_below(install), None);
     }
 
     /// `Interface` and `AddOns` further up the path, or the wrong way around, don't make a

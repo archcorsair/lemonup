@@ -56,5 +56,5 @@ pub use wow::{
     detect_known_addons_paths, held_game_version, quick_check_common_paths,
     refuse_unknown_game_version, resolve_install_addons_paths, search_for_wow,
     search_for_wow_installs, suggested_scan_roots, unknown_game_version, unknown_game_version_at,
-    validate_addons_location, validate_addons_path,
+    unknown_game_version_below, validate_addons_location, validate_addons_path,
 };

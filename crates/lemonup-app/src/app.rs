@@ -8888,13 +8888,20 @@ impl App {
         // A folder of a game on a version LemonUp has no rules for is said here. Without
         // this, Setup would list the install's other games and never say why this one is
         // missing.
-        if let Some(version) = lemonup_core::unknown_game_version_at(&folder) {
-            return error(&format!(
+        let unknown_version = |version: String| {
+            error(&format!(
                 "LemonUp doesn't support game version {version} yet. Update LemonUp, then try again."
-            ));
+            ))
+        };
+        if let Some(version) = lemonup_core::unknown_game_version_at(&folder) {
+            return unknown_version(version);
         }
         let paths = resolve_install_addons_paths(&folder);
         if paths.is_empty() {
+            // An install folder whose only game is on such a version has nothing to find.
+            if let Some(version) = lemonup_core::unknown_game_version_below(&folder) {
+                return unknown_version(version);
+            }
             return self.onboarding_scan_actions(folder);
         }
         vec![AppAction::SetOnboardingState(
@@ -9554,6 +9561,9 @@ async fn run_dashboard_update_task(
     backup_settings: PreUpdateBackupSettings,
     mut on_event: impl FnMut(AppTaskEvent),
 ) -> std::result::Result<DashboardUpdateOutcome, String> {
+    // Said before anything is checked, backed up or downloaded: the game may have been
+    // patched since the key was pressed.
+    lemonup_core::refuse_unknown_game_version(addon_dir)?;
     let mut database = StateDatabase::open(state_db_file).map_err(|error| error.to_string())?;
     preflight_stale_update_checks(
         &mut database,
@@ -9844,6 +9854,11 @@ async fn run_dashboard_check_task(
     check_interval_secs: u64,
     mut on_event: impl FnMut(AppTaskEvent),
 ) -> std::result::Result<DashboardCheckOutcome, String> {
+    // Also when every addon was checked a moment ago and nothing would be asked of a
+    // source: the game may have been patched since the key was pressed.
+    if let Some(addon_dir) = addon_dir {
+        lemonup_core::refuse_unknown_game_version(addon_dir)?;
+    }
     let mut database = StateDatabase::open(state_db_file).map_err(|error| error.to_string())?;
     let mut installed = database.list_addons().map_err(|error| error.to_string())?;
     let mut targets = folders.to_vec();
@@ -28911,6 +28926,25 @@ pick = "A Pick from TukUI."
                 "{:?}",
                 app.onboarding.phase
             );
+
+            // An install folder with no other game says so too, instead of searching it.
+            let alone = tempdir().expect("tempdir");
+            install(alone.path(), "_anniversary_");
+            anniversary_version(alone.path(), "6.0.1.65000");
+            let wow = alone.path().join("World of Warcraft");
+            app.onboarding = app.onboarding.begin_typing();
+            app.onboarding.folder_box = TextInput::new(wow.display().to_string());
+            send(&mut app, AppMessage::OnboardingCheckFolder);
+            let OnboardingPhase::Typing(typing) = &app.onboarding.phase else {
+                panic!("still typing: {:?}", app.onboarding.phase);
+            };
+            assert_eq!(
+                typing.error.as_deref(),
+                Some(
+                    "LemonUp doesn't support game version 6.0.1 yet. Update LemonUp, then \
+                     try again."
+                )
+            );
         }
 
         /// A check of a folder with no addons left still notes the game the folder runs
@@ -28944,6 +28978,64 @@ pick = "A Pick from TukUI."
                 database.last_known_game().expect("read"),
                 Some(GameFlavor::Wrath)
             );
+        }
+
+        /// The game was patched to a version without rules between a key press and the job
+        /// it started, or while Find was open. The job says so before it does anything
+        /// else, also when it would have had nothing to ask a source.
+        #[tokio::test]
+        async fn a_job_started_as_the_game_is_patched_stops_before_anything_else() {
+            const REFUSAL: &str =
+                "LemonUp doesn't support game version 6.0.1 yet. Update LemonUp, then try again.";
+            let temp = tempdir().expect("tempdir");
+            let anniversary = install(temp.path(), "_anniversary_");
+            anniversary_version(temp.path(), "2.5.5.65000");
+            let state_db_file = temp.path().join("state.sqlite");
+            let database = StateDatabase::open(&state_db_file).expect("db");
+            database.bind_addon_dir(&anniversary).expect("bind");
+            anniversary_version(temp.path(), "6.0.1.65000");
+
+            let checked = crate::app::run_dashboard_check_task(
+                &state_db_file,
+                Some(&anniversary),
+                &[],
+                None,
+                3600,
+                |_| {},
+            )
+            .await;
+            let Err(error) = checked else {
+                panic!("checked on a game version without rules");
+            };
+            assert_eq!(error, REFUSAL);
+
+            let backup_dir = temp.path().join("backups");
+            let updated = crate::app::run_dashboard_update_task(
+                &state_db_file,
+                &anniversary,
+                &[],
+                None,
+                3600,
+                crate::backup::PreUpdateBackupSettings {
+                    enabled: true,
+                    retention: 3,
+                    backup_dir: backup_dir.clone(),
+                },
+                |_| {},
+            )
+            .await;
+            let Err(error) = updated else {
+                panic!("updated on a game version without rules");
+            };
+            assert_eq!(error, REFUSAL);
+            assert!(!backup_dir.exists(), "nothing is backed up for it either");
+
+            let Err(error) =
+                crate::app::find_sheet::link_found(&state_db_file, &anniversary, &[], &[])
+            else {
+                panic!("linked on a game version without rules");
+            };
+            assert_eq!(error, REFUSAL);
         }
 
         /// The game in use moved to a new expansion while LemonUp was open. Once the list
