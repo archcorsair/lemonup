@@ -84,8 +84,14 @@ impl Client {
     /// Whether the folder's game can change with a patch. Such a folder's version is read
     /// from the install.
     fn changes_game(&self) -> bool {
-        !matches!(self.usual, GameFlavor::Retail | GameFlavor::Forever)
+        changes_with_patches(self.usual)
     }
+}
+
+/// Whether `game` is one a client folder moves on from with patches: the Classic games. A
+/// Retail or WoW Forever folder always runs that game, so nothing needs to remember it.
+pub(crate) fn changes_with_patches(game: GameFlavor) -> bool {
+    !matches!(game, GameFlavor::Retail | GameFlavor::Forever)
 }
 
 /// What an AddOns path's install says about the game it belongs to.
@@ -107,7 +113,8 @@ pub enum GameDetection {
 
 /// The game the AddOns folder at `addons_dir` belongs to. Reads the install's `.flavor.info`
 /// and `.build.info` for a client whose game changes with patches. When they are missing or
-/// can't be read, the folder counts as the game it last ran, or as its usual game. Never fails.
+/// can't be read, the folder counts as the game it last ran, or as its usual game, and a
+/// version without rules reported earlier in this run still holds. Never fails.
 pub fn detect_game(addons_dir: &Path) -> GameDetection {
     let Some(client) = Client::of_addons_dir(addons_dir) else {
         return GameDetection::NotAClient;
@@ -117,19 +124,32 @@ pub fn detect_game(addons_dir: &Path) -> GameDetection {
     }
     let stand_in = || last_known_game(addons_dir).unwrap_or(client.usual);
     let Some(version) = installed_version(addons_dir, client) else {
-        return GameDetection::Supported(stand_in());
+        // The install can't say right now, as while a patch is being written. A version
+        // without rules that it reported earlier in this run still holds: a failed read
+        // never makes the folder a game LemonUp may work on.
+        return match last_unknown_version(addons_dir) {
+            Some(version) => GameDetection::Unsupported {
+                version,
+                counts_as: stand_in(),
+            },
+            None => GameDetection::Supported(stand_in()),
+        };
     };
     match classic_flavor_for_version(version.major, version.minor) {
         Some(flavor) => {
             // What the install said now stands in for the rest of this run, should it stop
             // saying.
             remember_last_known_game(addons_dir, flavor);
+            note_unknown_version(addons_dir, None);
             GameDetection::Supported(flavor)
         }
-        None => GameDetection::Unsupported {
-            version: version.text,
-            counts_as: stand_in(),
-        },
+        None => {
+            note_unknown_version(addons_dir, Some(&version.text));
+            GameDetection::Unsupported {
+                version: version.text,
+                counts_as: stand_in(),
+            }
+        }
     }
 }
 
@@ -187,6 +207,31 @@ fn last_known_game(addons_dir: &Path) -> Option<GameFlavor> {
         .iter()
         .find(|(known, _)| same_addons_folder(known, addons_dir))
         .map(|(_, game)| *game)
+}
+
+/// The version without rules each AddOns folder's install last reported in this run. A
+/// version with rules reported since takes the folder off the list.
+static LAST_UNKNOWN_VERSIONS: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
+
+/// Notes what the install of the AddOns folder at `addons_dir` just reported: a version
+/// LemonUp has no rules for, or (`None`) one it knows.
+fn note_unknown_version(addons_dir: &Path, version: Option<&str>) {
+    let mut versions = LAST_UNKNOWN_VERSIONS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    versions.retain(|(known, _)| !same_addons_folder(known, addons_dir));
+    if let Some(version) = version {
+        versions.push((addons_dir.to_path_buf(), version.to_string()));
+    }
+}
+
+fn last_unknown_version(addons_dir: &Path) -> Option<String> {
+    LAST_UNKNOWN_VERSIONS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .find(|(known, _)| same_addons_folder(known, addons_dir))
+        .map(|(_, version)| version.clone())
 }
 
 /// A product's version as `.build.info` gives it.
@@ -571,6 +616,57 @@ mod tests {
                 "{folder} {version}"
             );
         }
+    }
+
+    /// While a patch is written the install may not say its version for a moment. A version
+    /// without rules it reported earlier in this run still holds then, until the install
+    /// reports a version with rules.
+    #[test]
+    fn a_version_without_rules_holds_while_the_install_cant_be_read() {
+        let temp = tempdir().expect("tempdir");
+        let build_info_file = temp.path().join("World of Warcraft/.build.info");
+        let unreadable = || fs::write(&build_info_file, "").expect("empty build info");
+        let addons = install(
+            temp.path(),
+            "_classic_",
+            Some("wow_classic"),
+            &build_info(&[("wow_classic", "5.5.4.70631")]),
+        );
+        // Nothing was said about a version without rules yet: the folder is its last game.
+        assert_eq!(
+            detect_game(&addons),
+            GameDetection::Supported(GameFlavor::Mists)
+        );
+        unreadable();
+        assert_eq!(
+            detect_game(&addons),
+            GameDetection::Supported(GameFlavor::Mists)
+        );
+
+        let unknown = GameDetection::Unsupported {
+            version: "6.0.1".to_string(),
+            counts_as: GameFlavor::Mists,
+        };
+        let info = build_info(&[("wow_classic", "6.0.1.80000")]);
+        fs::write(&build_info_file, info).expect("build info");
+        assert_eq!(detect_game(&addons), unknown);
+        unreadable();
+        assert_eq!(detect_game(&addons), unknown);
+        fs::remove_file(&build_info_file).expect("remove build info");
+        assert_eq!(detect_game(&addons), unknown);
+
+        // A version with rules ends it, also for the next time the install can't say.
+        let info = build_info(&[("wow_classic", "5.5.4.70631")]);
+        fs::write(&build_info_file, info).expect("build info");
+        assert_eq!(
+            detect_game(&addons),
+            GameDetection::Supported(GameFlavor::Mists)
+        );
+        unreadable();
+        assert_eq!(
+            detect_game(&addons),
+            GameDetection::Supported(GameFlavor::Mists)
+        );
     }
 
     #[test]

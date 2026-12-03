@@ -249,6 +249,12 @@ where
         + Send
         + 'static,
 {
+    // Nothing is checked for a game version LemonUp has no rules for: the answers would be
+    // for another game.
+    if let Some(addon_dir) = addon_dir {
+        lemonup_core::refuse_unknown_game_version(addon_dir)
+            .map_err(LemonupError::InvalidArgument)?;
+    }
     let installed = database.list_addons()?;
     let selected = resolve_selected_addons(&installed, selectors)?
         .into_iter()
@@ -2277,6 +2283,50 @@ mod tests {
         assert!(stored.last_checked_at.is_some());
         assert_eq!(checks.len(), 1);
         assert_eq!(checks[0].status, UpdateStatus::UpdateAvailable);
+    }
+
+    #[tokio::test]
+    async fn nothing_is_checked_on_a_game_version_without_rules() {
+        let temp = tempdir().expect("tempdir");
+        let mut database = StateDatabase::open(temp.path().join("state.sqlite")).expect("open db");
+        let install = temp.path().join("World of Warcraft");
+        let addon_dir = install
+            .join("_anniversary_")
+            .join("Interface")
+            .join("AddOns");
+        std::fs::create_dir_all(&addon_dir).expect("addons dir");
+        std::fs::write(
+            install.join(".build.info"),
+            "Branch!STRING:0|Active!DEC:1|Version!STRING:0|Product!STRING:0\n\
+             us|1|6.0.1.65000|wow_anniversary\n",
+        )
+        .expect("build info");
+        let mut addon = AddonRecord::new("Bags", "Bags", SourceKind::Wago);
+        addon.version = Some("1.0".to_string());
+        addon.source_url = Some("https://addons.wago.io/addons/bags".to_string());
+        database.upsert_addon(&addon).expect("seed addon");
+        let before = database.list_addons().expect("rows");
+        let fetch = |_tracked: AddonRecord, _api_key: String| async move {
+            panic!("no source is asked on a game version without rules")
+        };
+
+        let error = refresh_live_update_checks_with(
+            &mut database,
+            &[],
+            Some("fake-key"),
+            Some(&addon_dir),
+            fetch,
+        )
+        .await
+        .expect_err("held");
+
+        assert_eq!(
+            error.to_string(),
+            "invalid argument: LemonUp doesn't support game version 6.0.1 yet. Update LemonUp, \
+             then try again."
+        );
+        // Nothing was saved: the rows are as they were.
+        assert_eq!(database.list_addons().expect("rows"), before);
     }
 
     /// `lemonup check` never scans, so a row can still say the game its folder ran before

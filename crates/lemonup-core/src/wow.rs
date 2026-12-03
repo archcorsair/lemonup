@@ -132,6 +132,72 @@ pub fn validate_addons_path(path: &Path) -> std::result::Result<(), String> {
     validate_install_layout(path)
 }
 
+/// What LemonUp says about a game version it has no rules for.
+fn unknown_game_version_message(version: &str) -> String {
+    format!("LemonUp doesn't support game version {version} yet. Update LemonUp, then try again.")
+}
+
+/// Refuses the AddOns folder of a client on a game version LemonUp has no rules for. Nothing
+/// is checked, installed or updated for such a folder: LemonUp can't tell which files are
+/// the right ones.
+pub fn refuse_unknown_game_version(addons_dir: &Path) -> std::result::Result<(), String> {
+    match unknown_game_version(addons_dir) {
+        Some(version) => Err(unknown_game_version_message(&version)),
+        None => Ok(()),
+    }
+}
+
+/// The game version the install reports for the AddOns folder at `addons_dir`, when LemonUp
+/// has no rules for it.
+pub fn unknown_game_version(addons_dir: &Path) -> Option<String> {
+    match detect_game(addons_dir) {
+        GameDetection::Unsupported { version, .. } => Some(version),
+        GameDetection::Supported(_) | GameDetection::NotAClient => None,
+    }
+}
+
+/// The game version of the AddOns folder at `path` when that version is the only thing
+/// [`validate_addons_path`] refuses about it: a client LemonUp manages, moved on to a version
+/// it has no rules for yet. An addon list already set up for such a folder still opens; it
+/// is only held (nothing is checked, installed or updated) until LemonUp knows the version.
+pub fn held_game_version(path: &Path) -> Option<String> {
+    if !path.is_dir() {
+        return None;
+    }
+    let version = unknown_game_version(path)?;
+    install_layout_checks(path, false)
+        .is_ok()
+        .then_some(version)
+}
+
+/// The game version of the client folder that `path` is or is inside, when LemonUp has no
+/// rules for it. Setup says so for a folder typed there, instead of quietly offering the
+/// install's other games.
+pub fn unknown_game_version_at(path: &Path) -> Option<String> {
+    // A folder with a client's name that doesn't hold the game is not one: a version folder
+    // an uninstall left behind, or a folder of that name inside a real client.
+    let client_dir = path.ancestors().find(|folder| {
+        folder.file_name().is_some_and(|name| {
+            let name = name.to_string_lossy();
+            CLIENT_FOLDERS
+                .iter()
+                .any(|client| name.eq_ignore_ascii_case(client))
+        }) && holds_the_game(folder)
+    })?;
+    unknown_game_version(&client_addons_dir(client_dir))
+}
+
+/// The game version of a game right inside the install folder `install`, when LemonUp has
+/// no rules for it. Setup says so for a typed install folder with no game it can set up,
+/// instead of searching it and finding nothing.
+pub fn unknown_game_version_below(install: &Path) -> Option<String> {
+    CLIENT_FOLDERS
+        .iter()
+        .filter_map(|client| child_dir_ignore_case(install, client))
+        .filter(|client_dir| holds_the_game(client_dir))
+        .find_map(|client_dir| unknown_game_version(&client_addons_dir(&client_dir)))
+}
+
 /// Like [`validate_addons_path`], but the AddOns folder may not exist yet: a game
 /// version that was never started has no `Interface/AddOns`. Its own folder
 /// (`_retail_`, `_classic_era_`, ...) must exist and hold the game itself. Setup creates
@@ -231,6 +297,15 @@ pub fn create_missing_addons_dir(path: &Path) -> std::result::Result<bool, Strin
 /// The checks on where an AddOns folder sits in a WoW install, without the
 /// folder itself having to exist.
 fn validate_install_layout(path: &Path) -> std::result::Result<(), String> {
+    install_layout_checks(path, true)
+}
+
+/// [`validate_install_layout`], with or without the refusal of a game version LemonUp has
+/// no rules for.
+fn install_layout_checks(
+    path: &Path,
+    refuse_unknown_version: bool,
+) -> std::result::Result<(), String> {
     let parts = path
         .components()
         .map(|component| component.as_os_str().to_string_lossy().to_string())
@@ -254,10 +329,9 @@ fn validate_install_layout(path: &Path) -> std::result::Result<(), String> {
     match detect_game(path) {
         GameDetection::Supported(_) => {}
         GameDetection::Unsupported { version, .. } => {
-            return Err(format!(
-                "LemonUp doesn't support game version {version} yet. Update LemonUp, then try \
-                 again."
-            ));
+            if refuse_unknown_version {
+                return Err(unknown_game_version_message(&version));
+            }
         }
         GameDetection::NotAClient => return Err(NOT_A_GAME_FOLDER.to_string()),
     }
@@ -591,9 +665,10 @@ mod tests {
     use tempfile::tempdir;
 
     use super::{
-        addon_count, create_missing_addons_dir, quick_check_common_paths,
-        resolve_install_addons_paths, search_for_wow, search_for_wow_installs, spelled_as_on_disk,
-        suggested_scan_roots, validate_addons_location, validate_addons_path,
+        addon_count, create_missing_addons_dir, held_game_version, quick_check_common_paths,
+        refuse_unknown_game_version, resolve_install_addons_paths, search_for_wow,
+        search_for_wow_installs, spelled_as_on_disk, suggested_scan_roots, unknown_game_version_at,
+        unknown_game_version_below, validate_addons_location, validate_addons_path,
     };
 
     /// A Mac install whose `client` folder was never started: the game made no
@@ -766,6 +841,123 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_folder_is_held_only_when_the_game_version_is_all_that_is_wrong() {
+        let temp = tempdir().expect("tempdir");
+        let addons = create_classic_client(temp.path(), "_classic_", "wow_classic", "6.0.1.80000");
+        assert_eq!(held_game_version(&addons), Some("6.0.1".to_string()));
+
+        // A version LemonUp knows is not held, and neither is a game that never changes.
+        let known = create_classic_client(
+            &temp.path().join("known"),
+            "_classic_",
+            "wow_classic",
+            "5.5.4.1",
+        );
+        assert_eq!(validate_addons_path(&known), Ok(()));
+        assert_eq!(held_game_version(&known), None);
+        let retail = create_wow_client(&temp.path().join("retail"), "_retail_");
+        assert_eq!(held_game_version(&retail), None);
+
+        // Something else is wrong too: a folder that is no AddOns folder, one that is not
+        // there, and one whose client folder doesn't hold the game.
+        let account = addons
+            .parent()
+            .and_then(Path::parent)
+            .expect("client folder")
+            .join("WTF")
+            .join("Account");
+        fs::create_dir_all(&account).expect("create WTF");
+        assert_eq!(held_game_version(&account), None);
+        assert_eq!(held_game_version(&addons.join("Missing")), None);
+        let bare_install = temp.path().join("bare").join("World of Warcraft");
+        let bare = bare_install
+            .join("_classic_")
+            .join("Interface")
+            .join("AddOns");
+        fs::create_dir_all(&bare).expect("create bare");
+        fs::write(
+            bare_install.join(".build.info"),
+            "Branch!STRING:0|Active!DEC:1|Version!STRING:0|Product!STRING:0\nus|1|6.0.1.80000|wow_classic\n",
+        )
+        .expect("write build info");
+        assert!(validate_addons_path(&bare).is_err());
+        assert_eq!(held_game_version(&bare), None);
+    }
+
+    #[test]
+    fn work_is_refused_only_for_a_game_version_without_rules() {
+        let temp = tempdir().expect("tempdir");
+        let unknown = create_classic_client(temp.path(), "_classic_", "wow_classic", "6.0.1.80000");
+        assert_eq!(
+            refuse_unknown_game_version(&unknown),
+            Err(
+                "LemonUp doesn't support game version 6.0.1 yet. Update LemonUp, then try again."
+                    .to_string()
+            )
+        );
+
+        let known = create_classic_client(
+            &temp.path().join("known"),
+            "_classic_",
+            "wow_classic",
+            "5.5.4.1",
+        );
+        assert_eq!(refuse_unknown_game_version(&known), Ok(()));
+        let retail = create_wow_client(&temp.path().join("retail"), "_retail_");
+        assert_eq!(refuse_unknown_game_version(&retail), Ok(()));
+        // A folder of no client (a test fixture) is not this check's to refuse.
+        assert_eq!(
+            refuse_unknown_game_version(&temp.path().join("Interface").join("AddOns")),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn a_folder_inside_a_client_on_an_unknown_version_gives_that_version() {
+        let temp = tempdir().expect("tempdir");
+        let unknown = create_classic_client(temp.path(), "_classic_", "wow_classic", "6.0.1.80000");
+        let known =
+            create_classic_client(temp.path(), "_classic_era_", "wow_classic_era", "1.15.9.1");
+        let client = unknown
+            .parent()
+            .and_then(Path::parent)
+            .expect("client folder");
+        let install = client.parent().expect("install folder");
+
+        // The AddOns folder, the client folder, and any folder inside it.
+        let wtf = client.join("WTF");
+        fs::create_dir_all(&wtf).expect("create WTF");
+        // A folder named like a client inside the real one doesn't hide it.
+        let nested = unknown.join("_classic_era_");
+        fs::create_dir_all(&nested).expect("create nested");
+        for inside in [unknown.as_path(), client, wtf.as_path(), nested.as_path()] {
+            assert_eq!(
+                unknown_game_version_at(inside),
+                Some("6.0.1".to_string()),
+                "{}",
+                inside.display()
+            );
+        }
+
+        // The install folder names no one game, and a client on a known version has nothing
+        // to say.
+        assert_eq!(unknown_game_version_at(install), None);
+        assert_eq!(unknown_game_version_at(&known), None);
+        // Asked for the games right inside it, the install folder gives the version, and
+        // a client folder has no games inside it.
+        assert_eq!(
+            unknown_game_version_below(install),
+            Some("6.0.1".to_string())
+        );
+        assert_eq!(unknown_game_version_below(client), None);
+
+        // A client folder an uninstall left behind is not a game.
+        fs::remove_file(client.join("WowClassic.exe")).expect("remove the game");
+        assert_eq!(unknown_game_version_at(&unknown), None);
+        assert_eq!(unknown_game_version_below(install), None);
+    }
+
     /// `Interface` and `AddOns` further up the path, or the wrong way around, don't make a
     /// folder two below a client folder an AddOns folder.
     #[test]
@@ -784,6 +976,7 @@ mod tests {
             client.join("WTF").join("Account"),
             client.join("AddOns").join("Interface"),
             client.join("Interface").join("Cache"),
+            client.join("Cache").join("AddOns"),
         ] {
             fs::create_dir_all(&inside).expect("create folder");
             assert_eq!(

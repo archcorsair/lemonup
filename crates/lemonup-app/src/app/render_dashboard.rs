@@ -714,6 +714,15 @@ impl App {
         let fits = |answer: &[Span], paused: &[Span]| {
             spans_width(&second) + spans_width(answer) + spans_width(paused) <= usize::from(width)
         };
+        // On a game version LemonUp has no rules for, the sentence about it is the line. No
+        // source is asked there, so a pause has nothing to say, and the count goes when the
+        // two don't fit (a longer version number at 80 columns).
+        if self.unknown_game_version.is_some() {
+            paused.clear();
+            if !fits(&answer, &paused) && answer.len() > 1 {
+                answer.drain(..answer.len() - 1);
+            }
+        }
         // Where all doesn't fit, the pause wins over "checked 5 min ago", then loses its time
         // (Details and the line a check ends with still say it).
         let checked = (self.dashboard.items.iter())
@@ -754,6 +763,16 @@ impl App {
         let bold = Modifier::BOLD;
         let dot = || Span::styled(" · ", Style::default().fg(roles.dim));
         let items = &self.dashboard.items;
+        // Nothing is checked, installed or updated on a game version LemonUp has no rules
+        // for, so the line says that in place of what the last check found.
+        let unknown_version = || {
+            self.unknown_game_version_text().map(|text| {
+                [
+                    dot(),
+                    Span::styled(text, Style::default().fg(roles.amber).add_modifier(bold)),
+                ]
+            })
+        };
         if items.is_empty() {
             return match &self.scan_state {
                 ScanState::Pending | ScanState::Running(_) => vec![
@@ -770,10 +789,14 @@ impl App {
                         Style::default().fg(roles.red),
                     ),
                 ],
-                _ => vec![Span::styled(
-                    "No addons yet",
-                    Style::default().fg(roles.text).add_modifier(bold),
-                )],
+                _ => {
+                    let mut spans = vec![Span::styled(
+                        "No addons yet",
+                        Style::default().fg(roles.text).add_modifier(bold),
+                    )];
+                    spans.extend(unknown_version().into_iter().flatten());
+                    spans
+                }
             };
         }
 
@@ -781,6 +804,10 @@ impl App {
             addon_count_label(items.len()),
             Style::default().fg(roles.text).add_modifier(bold),
         )];
+        if let Some(unknown_version) = unknown_version() {
+            spans.extend(unknown_version);
+            return spans;
+        }
         if let Some(job) = self
             .dashboard
             .job_ui()
@@ -1204,10 +1231,12 @@ impl App {
 
     /// The one time card while nothing is linked: every addon is "Not
     /// linked" and the card has not been hidden with `d`. Docked Details
-    /// and a filter hide it for the moment.
+    /// and a filter hide it for the moment, and so does a game version
+    /// LemonUp has no rules for: the card's keys find addons online.
     pub(super) fn first_run_card_visible(&self) -> bool {
         self.shell_mode == ShellMode::Dashboard
             && !self.config_pane.persisted.hide_first_run_card
+            && self.unknown_game_version.is_none()
             && !self.dashboard.items.is_empty()
             && self
                 .dashboard
@@ -1396,7 +1425,12 @@ impl App {
                     + install.iter().map(Span::width).sum::<usize>()
                     + 10
                     + settings.iter().map(Span::width).sum::<usize>();
-                if one_row <= usize::from(width) {
+                if self.unknown_game_version.is_some() {
+                    // `i` installs nothing on a game version LemonUp has no rules for.
+                    let mut only = vec![indent()];
+                    only.extend(settings);
+                    lines.push(Line::from(only));
+                } else if one_row <= usize::from(width) {
                     let mut spans = vec![indent()];
                     spans.extend(install);
                     spans.push(Span::raw(" ".repeat(10)));

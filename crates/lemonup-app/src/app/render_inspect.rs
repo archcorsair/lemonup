@@ -332,8 +332,17 @@ impl App {
             }
             _ => Vec::new(),
         };
+        // On a game version LemonUp has no rules for, the keys these lines name (`c` to
+        // try again, `u`, `f`) only say so. The line says it in their place.
+        let unknown_version = self.unknown_game_version_text();
+        let sentence = match &unknown_version {
+            Some(unknown_version) => vec![Span::styled(unknown_version.clone(), text)],
+            None => sentence,
+        };
 
-        let follow_up = if status == RowStatus::NotLinked {
+        let follow_up = if unknown_version.is_some() && status == RowStatus::NotLinked {
+            Vec::new()
+        } else if status == RowStatus::NotLinked {
             vec![vec![
                 Span::styled("Press ", text),
                 key("f"),
