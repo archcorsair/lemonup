@@ -137,8 +137,8 @@ GitHub, WoWInterface and TukUI links work without one.
 
 LemonUp looks after each game you play (Retail, WoW Forever, MoP Classic, TBC Anniversary and
 Classic Era), with its own addon list, backups of your game settings and game folder. If Setup
-finds both Retail and WoW Forever, its last step can set up the other one too ("Also set up", off
-until you turn it on). Press `p` on the addon list to switch games or to add another one; Add
+finds more than one game, it asks "Set up another game?" once the first one is set up: mark the
+games you want, or skip. Press `p` on the addon list to switch games or to add another one; Add
 another game finds the installs you haven't set up yet. In the same sheet, `x` removes a game
 you're not using from LemonUp after asking. Its addons, game settings and backups stay on disk.
 

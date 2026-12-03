@@ -7,7 +7,9 @@ use super::pictures::{PictureId, PictureSize};
 use super::render_dashboard::{WIDE_FRAME_MIN_WIDTH, shorten_path_middle};
 use super::sheet::wrap_lines;
 use super::*;
-use crate::onboarding::{FoundState, NotFoundChoice, NotFoundState, PreferenceField, TypingState};
+use crate::onboarding::{
+    FoundState, MoreGamesState, NotFoundChoice, NotFoundState, PreferenceField, TypingState,
+};
 
 /// Columns before every line of the page.
 const INDENT: &str = "   ";
@@ -94,8 +96,10 @@ impl App {
     /// The page row of the preview's first addon, while the pictures row is chosen.
     fn preview_first_row(&self) -> Option<u16> {
         let offered = self.pictures_offered();
-        // A problem saving takes the preview's place, so it always fits.
-        if self.onboarding.step != OnboardingStep::Preferences
+        // A problem saving takes the preview's place, so it always fits. "Set up another
+        // game?" comes after the last step and has no preview.
+        if self.onboarding.more_games.is_some()
+            || self.onboarding.step != OnboardingStep::Preferences
             || self.onboarding.preference != PreferenceField::AddonPictures
             || !offered
             || self.onboarding.problem.is_some()
@@ -131,7 +135,10 @@ impl App {
         let space = usize::from(height)
             .saturating_sub(lines.len())
             .saturating_sub(usize::from(BOTTOM_ROWS));
-        lines.extend(body.into_iter().take(space));
+        // More games than the page has rows: the list moves so the cursor's row shows.
+        let above = (self.onboarding.more_games.as_ref())
+            .map_or(0, |more| (more.selected + 1).saturating_sub(space));
+        lines.extend(body.into_iter().skip(above).take(space));
         let filled = usize::from(height.saturating_sub(BOTTOM_ROWS));
         while lines.len() < filled {
             lines.push(Line::from(""));
@@ -147,10 +154,18 @@ impl App {
     fn setup_header_lines(&self, width: u16) -> Vec<Line<'static>> {
         let roles = self.ui_theme.roles;
         // Adding a game is only the game step, with no welcome.
-        let welcome = if self.games.adding {
+        let welcome = if self.onboarding.more_games.is_some() {
             [
                 Span::styled(
-                    "Add another game.",
+                    format!("{} is set up.", self.game_client_label()),
+                    Style::default().fg(roles.text).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(" One more question.", roles.muted),
+            ]
+        } else if self.games.adding {
+            [
+                Span::styled(
+                    "Add another game.".to_string(),
                     Style::default().fg(roles.text).add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
@@ -161,14 +176,16 @@ impl App {
         } else {
             [
                 Span::styled(
-                    "Welcome.",
+                    "Welcome.".to_string(),
                     Style::default().fg(roles.text).add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(" Let's get your addons set up.", roles.muted),
             ]
         };
         let mut step = Vec::new();
-        if !self.games.adding {
+        // The steps are done once "Set up another game?" shows.
+        let stepping = !self.games.adding && self.onboarding.more_games.is_none();
+        if stepping {
             step.push(Span::styled(
                 format!(
                     "Step {} of {}",
@@ -178,7 +195,7 @@ impl App {
                 roles.muted,
             ));
         }
-        if !self.runtime.is_default_profile() && !self.games.adding {
+        if !self.runtime.is_default_profile() && stepping {
             step.push(Span::styled("   Profile: ", roles.muted));
             step.push(Span::styled(
                 self.runtime.profile_name.clone(),
@@ -210,7 +227,12 @@ impl App {
     /// `● Find your game  ───  ○ Wago.io  ───  ○ Preferences`.
     fn setup_stepper_line(&self) -> Line<'static> {
         let roles = self.ui_theme.roles;
-        let current = self.onboarding.step.index();
+        // Every step is done once "Set up another game?" shows.
+        let current = if self.onboarding.more_games.is_some() {
+            OnboardingStep::ALL.len()
+        } else {
+            self.onboarding.step.index()
+        };
         let mut spans = vec![Span::raw(INDENT)];
         // Adding a game has only the game step.
         let steps = if self.games.adding { 1 } else { usize::MAX };
@@ -240,10 +262,11 @@ impl App {
 
     /// The page's title and the lines under it, indented.
     fn setup_page(&self, width: u16) -> (String, Vec<Line<'static>>) {
-        let (title, body) = match self.onboarding.step {
-            OnboardingStep::FindGame => self.find_game_page(width),
-            OnboardingStep::Wago => self.wago_page(width),
-            OnboardingStep::Preferences => self.preferences_page(width),
+        let (title, body) = match (&self.onboarding.more_games, self.onboarding.step) {
+            (Some(more), _) => self.more_games_page(more, width),
+            (None, OnboardingStep::FindGame) => self.find_game_page(width),
+            (None, OnboardingStep::Wago) => self.wago_page(width),
+            (None, OnboardingStep::Preferences) => self.preferences_page(width),
         };
         let body = body
             .into_iter()
@@ -362,6 +385,73 @@ impl App {
         home_folder().is_some_and(|home| paths_match(&home, &self.onboarding.scan_root))
     }
 
+    /// "Set up another game?": the other games found, each with a box that
+    /// space marks, laid out like step 1's list.
+    fn more_games_page(&self, more: &MoreGamesState, width: u16) -> (String, Vec<Line<'static>>) {
+        let roles = self.ui_theme.roles;
+        let wide = width >= WIDE_FRAME_MIN_WIDTH;
+        let (name_width, gap) = if wide { (18, 6) } else { (16, 4) };
+        let count_width = more
+            .installs
+            .iter()
+            .map(|install| addon_count_label(install.addons).chars().count())
+            .max()
+            .unwrap_or(0);
+        // The cursor's bar, the box and a blank come before the name.
+        let path_room = usize::from(Self::setup_text_width(width))
+            .saturating_sub(2 + 4 + name_width + count_width + gap);
+        let mut lines = Vec::new();
+        for (index, install) in more.installs.iter().enumerate() {
+            let selected = more.selected == index;
+            let marked = more.marked.get(index).copied().unwrap_or(false);
+            let name = GameFlavor::detect_from_path(&install.addons_dir)
+                .map_or("AddOns", lemonup_core::profiles::game_name);
+            let game_dir = install
+                .addons_dir
+                .ancestors()
+                .nth(2)
+                .unwrap_or(&install.addons_dir);
+            let count = addon_count_label(install.addons);
+            let mut spans = self.setup_choice_marker(selected);
+            spans.push(if marked {
+                Span::styled("[x] ", Style::default().fg(roles.lemon))
+            } else {
+                Span::styled("[ ] ", roles.muted)
+            });
+            spans.push(Span::styled(
+                format!("{name:<name_width$}"),
+                self.setup_choice_style(selected),
+            ));
+            spans.push(Span::styled(
+                format!("{count:>count_width$}"),
+                if install.addons == 0 {
+                    roles.muted
+                } else {
+                    Style::default().fg(roles.text)
+                },
+            ));
+            spans.push(Span::raw(" ".repeat(gap)));
+            spans.push(Span::styled(
+                shorten_path_middle(&friendly_path(game_dir), path_room),
+                roles.muted,
+            ));
+            lines.push(Line::from(spans));
+        }
+        lines.push(Line::from(""));
+        lines.extend(self.setup_prose(
+            "Each game has its own addon list and backups. They share the Wago.io key and \
+             preferences you just chose.",
+            roles.muted,
+            width,
+        ));
+        lines.extend(self.setup_prose(
+            "You can also add a game later: press p on the addon list.",
+            roles.muted,
+            width,
+        ));
+        ("Set up another game?".to_string(), lines)
+    }
+
     fn found_lines(&self, found: &FoundState, width: u16) -> Vec<Line<'static>> {
         let roles = self.ui_theme.roles;
         let wide = width >= WIDE_FRAME_MIN_WIDTH;
@@ -433,7 +523,23 @@ impl App {
             ));
             lines.push(Line::from(""));
         }
-        if found.installs.len() > 1 {
+        let right_after = self.games_to_set_up_right_after(found);
+        if right_after > 0 {
+            // First setup: the others can be set up right after this one.
+            let muted = roles.muted;
+            lines.push(Line::from(Span::styled(
+                "Choose the game to set up first.",
+                muted,
+            )));
+            lines.push(Line::from(Span::styled(
+                if right_after > 1 {
+                    "You can add the others right after, or later."
+                } else {
+                    "You can add the other one right after, or later."
+                },
+                muted,
+            )));
+        } else if found.installs.len() > 1 {
             let muted = roles.muted;
             lines.push(Line::from(Span::styled(
                 "LemonUp looks after one game version at a time.",
@@ -578,7 +684,7 @@ impl App {
             let selected = field == self.onboarding.preference;
             let mut spans = self.setup_choice_marker(selected);
             spans.push(Span::styled(
-                format!("{:<label_width$}", self.setup_preference_label(field)),
+                format!("{:<label_width$}", field.label()),
                 self.setup_choice_style(selected),
             ));
             let arrow = Style::default().fg(roles.dim);
@@ -609,13 +715,6 @@ impl App {
             ));
             lines.extend(self.setup_prose(
                 "A backup lets you put them back if an update breaks something.",
-                roles.muted,
-                width,
-            ));
-        }
-        if self.onboarding.other_game.is_some() && !pictures_row {
-            lines.extend(self.setup_prose(
-                "Each game has its own addon list and backups. Switch games any time with p.",
                 roles.muted,
                 width,
             ));
@@ -667,30 +766,9 @@ impl App {
         lines
     }
 
-    /// A row's label: "Also set up" names the game it would set up.
-    fn setup_preference_label(&self, field: PreferenceField) -> String {
-        match (field, &self.onboarding.other_game) {
-            (PreferenceField::AlsoSetUp, Some(addon_dir)) => {
-                let name = GameFlavor::detect_from_path(addon_dir)
-                    .map(lemonup_core::profiles::game_name)
-                    .unwrap_or("my other game");
-                format!("Also set up {name}")
-            }
-            _ => field.label().to_string(),
-        }
-    }
-
     /// A preference's value, in the words the Settings sheet uses.
     fn setup_preference_value(&self, field: PreferenceField) -> String {
         let field = match field {
-            PreferenceField::AlsoSetUp => {
-                return if self.onboarding.set_up_other_game {
-                    "Yes"
-                } else {
-                    "No"
-                }
-                .to_string();
-            }
             PreferenceField::Theme => ConfigField::Theme,
             PreferenceField::AddonPictures => ConfigField::AddonPictures,
             PreferenceField::BackupWtf => ConfigField::BackupWtf,

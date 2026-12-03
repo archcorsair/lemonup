@@ -577,6 +577,15 @@ enum AppMessage {
     OnboardingPreferenceNext,
     OnboardingPreferencePrevious,
     OnboardingPreferenceChange(i16),
+    /// ↓ and ↑ on "Set up another game?".
+    OnboardingMoreGameNext,
+    OnboardingMoreGamePrevious,
+    /// Space on "Set up another game?": marks the game, or takes its mark away.
+    OnboardingMoreGameToggle,
+    /// Enter on "Set up another game?": sets up the marked games.
+    OnboardingMoreGamesDone,
+    /// Esc on "Set up another game?": sets up none.
+    OnboardingMoreGamesSkip,
     OnboardingInputChar(char),
     OnboardingBackspace,
     TocEdit(TocEditMessage),
@@ -3541,6 +3550,11 @@ pub struct App {
     follow_terminal: std::cell::Cell<bool>,
     shell_ui: ShellUiState,
     config_present: bool,
+    /// The AddOns folder this game's addon list was for when LemonUp opened, or since Setup
+    /// last saved one. Setup that picks another folder moves the list there rather than
+    /// setting the game up for the first time. None for a list with no addons: nothing
+    /// moves.
+    list_made_for: Option<PathBuf>,
     config_pane: ConfigPaneState,
     backup_pane: BackupPaneState,
     wago_api_key: Option<String>,
@@ -3672,6 +3686,7 @@ impl App {
         let backup_store = backup_root(&data_dir);
         let database = StateDatabase::open(state_db_file.clone())?;
         let addons = database.list_addons()?;
+        let list_made_for = database.bound_addon_dir()?.filter(|_| !addons.is_empty());
         let state_changes = StateChanges::watch(&state_db_file);
         let config_present = matches!(config_state, ConfigLoad::Loaded(_));
         let wago_env_key = environment_wago_api_key(process_env);
@@ -3794,6 +3809,7 @@ impl App {
             follow_terminal: std::cell::Cell::new(!runtime.display.truecolor),
             shell_ui: ShellUiState::default(),
             config_present,
+            list_made_for,
             config_pane: ConfigPaneState::new(loaded_config),
             backup_pane: BackupPaneState {
                 backups: list_backups(&backup_dir).unwrap_or_default(),
@@ -4354,6 +4370,7 @@ impl App {
                 .is_some_and(|flash| flash.kind == StatusKind::Problem)
         {
             self.shell_ui.status_flash = None;
+            self.games.setup_problem_unread = false;
         }
     }
 
@@ -5148,6 +5165,18 @@ impl App {
     fn onboarding_messages_for_key(&self, key: KeyEvent) -> Vec<AppMessage> {
         if let Some(messages) = self.question_messages_for_key(key) {
             return messages;
+        }
+        // The first game is set up: only the other games are left to answer.
+        if self.onboarding.more_games.is_some() {
+            return match key.code {
+                KeyCode::Down | KeyCode::Char('j') => vec![AppMessage::OnboardingMoreGameNext],
+                KeyCode::Up | KeyCode::Char('k') => vec![AppMessage::OnboardingMoreGamePrevious],
+                KeyCode::Char(' ') => vec![AppMessage::OnboardingMoreGameToggle],
+                KeyCode::Enter => vec![AppMessage::OnboardingMoreGamesDone],
+                // Setup is done by now, so `q` goes on to the addon list like esc.
+                KeyCode::Esc | KeyCode::Char('q') => vec![AppMessage::OnboardingMoreGamesSkip],
+                _ => vec![],
+            };
         }
         if self.onboarding.text_box_focused() {
             let typing = self.onboarding.step == OnboardingStep::FindGame;
@@ -6514,9 +6543,7 @@ impl App {
                     )],
                     Some(install) if self.is_guarded_path(&install.addons_dir) => vec![],
                     Some(install) => vec![AppAction::SetOnboardingState(
-                        self.onboarding
-                            .choose_install(&install.addons_dir)
-                            .with_other_game(self.other_game_to_offer(&install.addons_dir)),
+                        self.onboarding.choose_install(&install.addons_dir),
                     )],
                     None => vec![AppAction::SetOnboardingState(
                         self.onboarding.begin_typing(),
@@ -6579,6 +6606,23 @@ impl App {
                 _ => vec![AppAction::SetOnboardingState(
                     self.onboarding.previous_step(),
                 )],
+            },
+            AppMessage::OnboardingMoreGameNext => vec![AppAction::SetOnboardingState(
+                self.onboarding.move_more_game(true),
+            )],
+            AppMessage::OnboardingMoreGamePrevious => vec![AppAction::SetOnboardingState(
+                self.onboarding.move_more_game(false),
+            )],
+            AppMessage::OnboardingMoreGameToggle => vec![AppAction::SetOnboardingState(
+                self.onboarding.toggle_more_game(),
+            )],
+            AppMessage::OnboardingMoreGamesDone => match &self.onboarding.more_games {
+                Some(more) => vec![AppAction::Games(GamesAction::SetUpMore(more.marked_dirs()))],
+                None => vec![],
+            },
+            AppMessage::OnboardingMoreGamesSkip => match &self.onboarding.more_games {
+                Some(_) => vec![AppAction::Games(GamesAction::SetUpMore(Vec::new()))],
+                None => vec![],
             },
             AppMessage::OnboardingPreferenceNext => vec![AppAction::SetOnboardingState(
                 self.onboarding
@@ -7625,6 +7669,8 @@ impl App {
                 self.active_onboarding_cancel = None;
             }
             AppAction::SaveOnboardingConfig(config) => {
+                // Asked before the folder below becomes this game's own.
+                let rerun = self.setup_is_rerun();
                 let Some(path) = config.addon_dir.clone() else {
                     self.onboarding = self
                         .onboarding
@@ -7695,6 +7741,7 @@ impl App {
                         );
                         crate::github::use_saved_github_token(config.github_token.as_deref());
                         self.effective_addon_dir = Some(path.clone());
+                        self.list_made_for = Some(path.clone());
                         let backup_store = backup_root(&self.data_dir);
                         if let Err(error) = adopt_legacy_backups(&backup_store, &path) {
                             tracing::warn!(%error, "could not move legacy WTF backups into the client folder");
@@ -7703,6 +7750,7 @@ impl App {
                         self.backup_pane.backups =
                             list_backups(&self.backup_dir).unwrap_or_default();
                         self.backup_pane.selected_backup = 0;
+                        let moved = rebind.previous.is_some() && rebind.snapshot.is_some();
                         if let (Some(previous), Some(snapshot)) =
                             (&rebind.previous, &rebind.snapshot)
                         {
@@ -7723,18 +7771,18 @@ impl App {
                         }
                         self.shell_mode = ShellMode::Dashboard;
                         self.list_opened = false;
-                        if tokio::runtime::Handle::try_current().is_ok() {
-                            self.apply(AppAction::StartAddonScan(path));
+                        // A profile that moved says where its old list went, and that
+                        // message has to be read: no question comes before it. Setup run
+                        // again asks nothing either: step 1 said the others come later.
+                        let more_games = if moved || rerun {
+                            Vec::new()
                         } else {
-                            self.scan_state = ScanState::Pending;
-                            self.status_line = self.dashboard_status_for(
-                                StatusKind::Done,
-                                self.dashboard.detail_mode,
-                                &format!(
-                                    "saved onboarding config {} | scan queued",
-                                    path.display()
-                                ),
-                            );
+                            self.more_games_to_offer(&path)
+                        };
+                        // With a question to answer first, the list is read once it is
+                        // answered, so what the scan has to say is not lost behind it.
+                        if more_games.is_empty() {
+                            self.start_setup_scan(&path);
                         }
                         // On a fresh install there was no `shared.toml` when the TUI
                         // started, so the game it opened with wasn't remembered then.
@@ -7744,7 +7792,7 @@ impl App {
                         ) {
                             tracing::warn!(%error, "couldn't remember the last used game");
                         }
-                        self.set_up_other_game_after_save();
+                        self.ask_about_more_games(more_games);
                     }
                     Err(error) => {
                         // The config still names the old folder, so the binding must
@@ -8046,7 +8094,17 @@ impl App {
                         summary.upserted_addons, summary.removed_addons
                     ),
                 );
-                if let Some(text) = scan_warning_text(&summary) {
+                // A game "Set up another game?" couldn't set up is said once, and this
+                // warning comes back with every scan: it waits while that message is up.
+                let keep_setup_problem = std::mem::take(&mut self.games.setup_problem_unread)
+                    && self
+                        .shell_ui
+                        .status_flash
+                        .as_ref()
+                        .is_some_and(|flash| flash.kind == StatusKind::Problem);
+                if let Some(text) = scan_warning_text(&summary)
+                    && !keep_setup_problem
+                {
                     self.shell_ui.status_flash = Some(StatusFlash {
                         text: truncate_text(&text, 160),
                         kind: StatusKind::Problem,
@@ -8057,6 +8115,8 @@ impl App {
             }
             AppAction::FailAddonScan(error) => {
                 self.scan_state = ScanState::Failed(error.clone());
+                // The scan the message waited for has reported.
+                self.games.setup_problem_unread = false;
                 self.status_line = self.dashboard_status_for(
                     StatusKind::Problem,
                     self.dashboard.detail_mode,
@@ -10804,6 +10864,7 @@ mod tests {
             follow_terminal: std::cell::Cell::new(false),
             shell_ui: ShellUiState::default(),
             config_present: true,
+            list_made_for: None,
             config_pane: ConfigPaneState::new({
                 let mut config = config.clone();
                 config.wago_api_key = Some("test-wago-key".to_string());
@@ -17261,7 +17322,11 @@ pick = "A Pick from TukUI."
                 .expect("forever");
             assert!(forever_row.contains("0 addons"), "{forever_row}");
             assert!(text.contains("Somewhere else…"), "{text}");
-            assert!(text.contains("LemonUp looks after one game version at a time."));
+            assert!(text.contains("Choose the game to set up first."), "{text}");
+            assert!(
+                text.contains("You can add the other one right after, or later."),
+                "{text}"
+            );
             assert!(text.contains("● Find your game  ───  ○ Wago.io  ───  ○ Preferences"));
             assert!(text.contains("Step 1 of 3"), "{text}");
             assert!(
@@ -17320,7 +17385,10 @@ pick = "A Pick from TukUI."
             });
             assert!(listed.is_sorted(), "{listed:?}");
             let text = rows.join("\n");
-            assert!(text.contains("You can add the others later"), "{text}");
+            assert!(
+                text.contains("You can add the others right after, or later."),
+                "{text}"
+            );
         }
     }
 
@@ -18161,6 +18229,49 @@ pick = "A Pick from TukUI."
         assert_eq!(snapshots, 1);
         assert_eq!(app.backup_dir, backup_root(&data_dir).join("forever"));
         assert_eq!(app.effective_addon_dir, Some(forever));
+    }
+
+    #[test]
+    fn setup_that_moves_a_profile_says_so_and_asks_nothing_first() {
+        let temp = tempdir().expect("tempdir");
+        let (paths, retail, forever) = two_client_profile(temp.path());
+        {
+            let database = StateDatabase::open(&paths.state_db_file).expect("open");
+            database.bind_addon_dir(&retail).expect("bind retail");
+            database
+                .upsert_addon(&AddonRecord::new(
+                    "GitAddon",
+                    "GitAddon",
+                    SourceKind::GitHub,
+                ))
+                .expect("seed");
+        }
+        let mut app = App::bootstrap(
+            paths,
+            AppRuntime::new(DEFAULT_PROFILE.to_string(), None, Vec::new()),
+        )
+        .expect("bootstrap");
+        // Setup's search found both games; Retail would be the one to ask about.
+        app.onboarding = app.onboarding.begin_quick_check();
+        let actions = app.update(AppMessage::BackgroundTask(AppTaskEvent::Onboarding(
+            crate::onboarding::OnboardingTaskEvent::QuickCheckFinished(vec![
+                retail.clone(),
+                forever.clone(),
+            ]),
+        )));
+        apply_actions(&mut app, actions);
+        assert!(matches!(app.onboarding.phase, OnboardingPhase::Found(_)));
+
+        let mut config = app.config_pane.draft.clone();
+        config.addon_dir = Some(forever.clone());
+        app.apply(AppAction::SaveOnboardingConfig(config));
+
+        // Where the old list went has to be read, so no question comes before it.
+        assert_eq!(app.onboarding.more_games, None);
+        assert_eq!(app.shell_mode, ShellMode::Dashboard);
+        let (message, _) = app.status_line_message().expect("a message");
+        assert!(message.starts_with("Moved profile from "), "{message}");
+        assert!(matches!(app.scan_state, ScanState::Pending));
     }
 
     #[test]
@@ -26028,7 +26139,7 @@ pick = "A Pick from TukUI."
         use super::*;
         use crate::app::games::{GameEntry, check_other_game};
         use crate::app::{GamesAction, GamesMessage};
-        use crate::onboarding::{OnboardingStep, OnboardingTaskEvent, PreferenceField};
+        use crate::onboarding::{OnboardingStep, OnboardingTaskEvent};
         use crate::theme::Symbols;
         use lemonup_core::OtherGamesCheck;
         use lemonup_core::profiles::{list_profiles, profile_exists, tui_profile};
@@ -26678,14 +26789,23 @@ pick = "A Pick from TukUI."
             assert_eq!(app.onboarding.step, OnboardingStep::Preferences);
         }
 
-        /// On the last step: the cursor goes down to "Also set up" and
-        /// changes it.
-        fn turn_also_set_up(app: &mut App) {
-            for _ in 0..3 {
-                press_key(app, KeyCode::Down);
-            }
-            assert_eq!(app.onboarding.preference, PreferenceField::AlsoSetUp);
-            press_key(app, KeyCode::Right);
+        /// Finishes Setup's last step. With other games found, "Set up
+        /// another game?" is up next.
+        fn finish_setup(app: &mut App) {
+            to_last_step(app);
+            press_key(app, KeyCode::Enter);
+        }
+
+        /// A list long enough for a three-digit position on the status line.
+        fn many_addons() -> DashboardState {
+            DashboardState::from_addons(
+                (0..120)
+                    .map(|index| {
+                        let name = format!("Addon{index}");
+                        AddonRecord::new(name.clone(), name, SourceKind::Manual)
+                    })
+                    .collect(),
+            )
         }
 
         fn saved_config(roots: &lemonup_core::ProfileRoots, profile: &str) -> Option<AppConfig> {
@@ -26698,87 +26818,190 @@ pick = "A Pick from TukUI."
             }
         }
 
-        #[test]
-        fn setup_with_both_games_found_offers_the_other_one_and_starts_off() {
-            let run = first_run();
-            let mut app = setup_that_found(&run, vec![run.retail.clone(), run.forever.clone()]);
-            to_last_step(&mut app);
-
-            assert_eq!(
-                app.onboarding.preference_fields(false).last(),
-                Some(&PreferenceField::AlsoSetUp)
-            );
-            assert!(!app.onboarding.set_up_other_game, "off until chosen");
-            let shown = screen(&mut app, 120, 30);
-            let row = shown
-                .lines()
-                .find(|line| line.contains("Also set up WoW Forever"))
-                .unwrap_or_else(|| panic!("no row:\n{shown}"));
-            assert!(row.contains("No"), "{row}");
-
-            // The same keys that change the other rows turn it on and off.
-            turn_also_set_up(&mut app);
-            assert!(app.onboarding.set_up_other_game);
-            let shown = screen(&mut app, 120, 30);
-            let row = shown
-                .lines()
-                .find(|line| line.contains("Also set up WoW Forever"))
-                .unwrap_or_else(|| panic!("no row:\n{shown}"));
-            assert!(row.contains("Yes"), "{row}");
-            press_key(&mut app, KeyCode::Left);
-            assert!(!app.onboarding.set_up_other_game);
+        fn offered_names(app: &App) -> Vec<&'static str> {
+            let more = app.onboarding.more_games.as_ref().expect("asked");
+            more.installs
+                .iter()
+                .map(|install| {
+                    lemonup_core::GameFlavor::detect_from_path(&install.addons_dir)
+                        .map(lemonup_core::profiles::game_name)
+                        .expect("a game")
+                })
+                .collect()
         }
 
         #[test]
-        fn setup_offers_retail_when_forever_is_the_game_chosen() {
+        fn setup_asks_to_set_up_the_other_games_it_found_with_none_marked() {
+            let run = first_run();
+            let era = install(run._temp.path(), "_classic_era_");
+            let mut app = setup_that_found(
+                &run,
+                vec![run.retail.clone(), run.forever.clone(), era.clone()],
+            );
+            to_last_step(&mut app);
+            // The last step has only its settings rows, and enter doesn't promise the
+            // addon list while a question comes first.
+            let shown = screen(&mut app, 120, 30);
+            assert!(!shown.contains("Also set up"), "{shown}");
+            assert!(!shown.contains("Set up another game?"), "{shown}");
+            assert!(shown.contains("enter finish   esc back"), "{shown}");
+            press_key(&mut app, KeyCode::Enter);
+
+            // The first game is saved before the question shows.
+            assert!(saved_config(&run.roots, DEFAULT_PROFILE).is_some());
+            assert_eq!(app.shell_mode, ShellMode::Onboarding);
+            assert_eq!(offered_names(&app), vec!["WoW Forever", "Classic Era"]);
+            let more = app.onboarding.more_games.as_ref().expect("asked");
+            assert_eq!(more.marked, vec![false, false], "nothing marked at first");
+            assert_eq!(more.selected, 0);
+
+            let shown = screen(&mut app, 120, 30);
+            for text in [
+                "Retail is set up.",
+                "Set up another game?",
+                "[ ] WoW Forever",
+                "[ ] Classic Era",
+                "They share the Wago.io key and preferences you just chose.",
+                "press p on the addon list",
+                "space select",
+                "enter show my addons",
+                "esc skip",
+            ] {
+                assert!(shown.contains(text), "no {text:?}:\n{shown}");
+            }
+            assert!(!shown.contains("Step "), "{shown}");
+            assert!(!shown.contains("[x]"), "{shown}");
+        }
+
+        #[test]
+        fn setup_asks_about_retail_when_another_game_is_the_one_chosen() {
             let run = first_run();
             let mut app = setup_that_found(&run, vec![run.forever.clone(), run.retail.clone()]);
-            to_last_step(&mut app);
+            finish_setup(&mut app);
+            assert_eq!(offered_names(&app), vec!["Retail"]);
             let shown = screen(&mut app, 120, 30);
-            assert!(shown.contains("Also set up Retail"), "{shown}");
+            assert!(shown.contains("WoW Forever is set up."), "{shown}");
         }
 
         #[test]
-        fn setup_with_one_game_found_offers_no_other_game() {
+        fn setup_with_one_game_found_goes_straight_to_the_addon_list() {
+            let run = first_run();
+            let mut app = setup_that_found(&run, vec![run.retail.clone()]);
+            finish_setup(&mut app);
+
+            assert_eq!(app.onboarding.more_games, None);
+            assert_eq!(app.shell_mode, ShellMode::Dashboard);
+        }
+
+        #[test]
+        fn setups_last_step_promises_the_addon_list_only_with_one_game_found() {
             let run = first_run();
             let mut app = setup_that_found(&run, vec![run.retail.clone()]);
             to_last_step(&mut app);
-
-            assert_eq!(app.onboarding.other_game, None);
-            assert_eq!(app.onboarding.preference_fields(false).len(), 3);
             let shown = screen(&mut app, 120, 30);
-            assert!(!shown.contains("Also set up"), "{shown}");
-            // The cursor stops at the last settings row.
-            for _ in 0..5 {
-                press_key(&mut app, KeyCode::Down);
-            }
-            assert_eq!(app.onboarding.preference, PreferenceField::BackupRetention);
+            assert!(shown.contains("enter finish and show my addons"), "{shown}");
         }
 
         #[test]
-        fn setup_does_not_offer_a_game_that_is_already_set_up() {
+        fn setup_does_not_ask_about_a_game_that_is_already_set_up() {
             let run = first_run();
             lemonup_core::profiles::create_profile(&run.roots, &run.forever, None)
                 .expect("forever is a game");
             let mut app = setup_that_found(&run, vec![run.retail.clone(), run.forever.clone()]);
-            to_last_step(&mut app);
+            finish_setup(&mut app);
 
-            assert_eq!(app.onboarding.other_game, None);
-            let shown = screen(&mut app, 120, 30);
-            assert!(!shown.contains("Also set up"), "{shown}");
+            assert_eq!(app.onboarding.more_games, None);
+            assert_eq!(app.shell_mode, ShellMode::Dashboard);
         }
 
         #[test]
-        fn add_another_game_never_offers_a_second_one() {
+        fn add_another_game_never_asks_to_set_up_more() {
             let run = first_run();
             let mut app = setup_that_found(&run, vec![run.retail.clone(), run.forever.clone()]);
-            assert!(app.other_game_to_offer(&run.retail).is_some());
+            app.onboarding.draft.addon_dir = Some(run.retail.clone());
+            assert_eq!(app.more_games_to_offer(&run.retail).len(), 1);
+            assert!(app.setup_found_more_games());
             app.games.adding = true;
-            assert_eq!(app.other_game_to_offer(&run.retail), None);
+            assert!(app.more_games_to_offer(&run.retail).is_empty());
+            assert!(!app.setup_found_more_games());
         }
 
         #[test]
-        fn finishing_setup_with_also_set_up_on_creates_both_games_and_opens_the_first() {
+        fn the_keys_of_set_up_another_game_mark_games_and_say_what_enter_does() {
+            let run = first_run();
+            let era = install(run._temp.path(), "_classic_era_");
+            let mut app =
+                setup_that_found(&run, vec![run.retail.clone(), run.forever.clone(), era]);
+            finish_setup(&mut app);
+            let marks = |app: &App| {
+                app.onboarding
+                    .more_games
+                    .as_ref()
+                    .expect("asked")
+                    .marked
+                    .clone()
+            };
+            let cursor = |app: &App| app.onboarding.more_games.as_ref().expect("asked").selected;
+
+            press_key(&mut app, KeyCode::Char(' '));
+            assert_eq!(marks(&app), vec![true, false]);
+            let shown = screen(&mut app, 120, 30);
+            assert!(shown.contains("[x] WoW Forever"), "{shown}");
+            assert!(shown.contains("space unselect"), "{shown}");
+            assert!(shown.contains("enter set up 1 game"), "{shown}");
+
+            // The cursor wraps at both ends, with the arrows and with j and k.
+            press_key(&mut app, KeyCode::Down);
+            assert_eq!(cursor(&app), 1);
+            let shown = screen(&mut app, 120, 30);
+            assert!(shown.contains("space select"), "{shown}");
+            press_key(&mut app, KeyCode::Char('j'));
+            assert_eq!(cursor(&app), 0);
+            press_key(&mut app, KeyCode::Char('k'));
+            assert_eq!(cursor(&app), 1);
+            press_key(&mut app, KeyCode::Up);
+            assert_eq!(cursor(&app), 0);
+            press_key(&mut app, KeyCode::Down);
+            press_key(&mut app, KeyCode::Char(' '));
+            assert_eq!(marks(&app), vec![true, true]);
+            let shown = screen(&mut app, 120, 30);
+            assert!(shown.contains("enter set up 2 games"), "{shown}");
+            press_key(&mut app, KeyCode::Char(' '));
+            assert_eq!(marks(&app), vec![true, false]);
+
+            // Every key on the line does something, and no other key does.
+            for hint in app.key_table(120) {
+                for code in hint.codes {
+                    assert!(
+                        !app.messages_for_key(KeyEvent::from(*code)).is_empty(),
+                        "{} {} does nothing",
+                        hint.key,
+                        hint.label
+                    );
+                }
+            }
+            for code in [
+                KeyCode::Char('p'),
+                KeyCode::Char('y'),
+                KeyCode::Left,
+                KeyCode::Right,
+                KeyCode::Tab,
+                KeyCode::Backspace,
+            ] {
+                assert_eq!(
+                    app.messages_for_key(KeyEvent::from(code)),
+                    vec![],
+                    "{code:?}"
+                );
+            }
+            assert_eq!(
+                app.messages_for_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+                vec![AppMessage::QuitRequested]
+            );
+        }
+
+        #[test]
+        fn marking_a_game_sets_it_up_with_the_same_settings_and_opens_the_first() {
             let run = first_run();
             let mut app = setup_that_found(&run, vec![run.retail.clone(), run.forever.clone()]);
             to_last_step(&mut app);
@@ -26787,9 +27010,15 @@ pick = "A Pick from TukUI."
             press_key(&mut app, KeyCode::Right);
             let theme = app.onboarding.draft.theme;
             assert_ne!(theme, before);
-            turn_also_set_up(&mut app);
+            press_key(&mut app, KeyCode::Enter);
+            assert!(
+                !profile_exists(&run.roots, "forever"),
+                "not before it is marked"
+            );
+            press_key(&mut app, KeyCode::Char(' '));
             press_key(&mut app, KeyCode::Enter);
 
+            assert_eq!(app.onboarding.more_games, None);
             assert_eq!(app.shell_mode, ShellMode::Dashboard);
             assert_eq!(app.runtime.profile_name, DEFAULT_PROFILE);
             assert_eq!(
@@ -26810,18 +27039,85 @@ pick = "A Pick from TukUI."
             assert_eq!(names, vec!["Retail", "WoW Forever"]);
             let (message, kind) = app.status_line_message().expect("a message");
             assert_eq!(kind, StatusKind::Done);
-            assert!(message.contains("Also set up WoW Forever"), "{message}");
+            assert!(
+                message.contains("Also set up WoW Forever. Press p to switch."),
+                "{message}"
+            );
         }
 
         #[test]
-        fn also_set_up_creates_the_addons_folder_of_a_game_never_started() {
+        fn marking_two_games_sets_up_both_and_names_them() {
+            let run = first_run();
+            let era = install(run._temp.path(), "_classic_era_");
+            let mut app = setup_that_found(
+                &run,
+                vec![run.retail.clone(), run.forever.clone(), era.clone()],
+            );
+            finish_setup(&mut app);
+            press_key(&mut app, KeyCode::Char(' '));
+            press_key(&mut app, KeyCode::Down);
+            press_key(&mut app, KeyCode::Char(' '));
+            press_key(&mut app, KeyCode::Enter);
+
+            assert_eq!(app.runtime.profile_name, DEFAULT_PROFILE);
+            let forever = saved_config(&run.roots, "forever").expect("WoW Forever");
+            assert_eq!(forever.addon_dir.as_deref(), Some(run.forever.as_path()));
+            let classic_era = saved_config(&run.roots, "classic_era").expect("Classic Era");
+            assert_eq!(classic_era.addon_dir.as_deref(), Some(era.as_path()));
+            assert_eq!(app.games.games.len(), 3);
+            let (message, kind) = app.status_line_message().expect("a message");
+            assert_eq!(kind, StatusKind::Done);
+            assert!(
+                message.contains("Also set up WoW Forever and Classic Era. Press p to switch."),
+                "{message}"
+            );
+            // The whole line fits beside the list's position at 80 columns.
+            app.dashboard = many_addons();
+            let rows = render_rows(&mut app, 80, 24);
+            assert!(
+                rows.iter().any(|row| row.contains("Press p to switch.")),
+                "{}",
+                rows.join("\n")
+            );
+        }
+
+        #[test]
+        fn more_than_two_games_set_up_are_counted_not_named() {
+            let run = first_run();
+            let mut found = vec![run.retail.clone(), run.forever.clone()];
+            for client in ["_classic_", "_anniversary_", "_classic_era_"] {
+                found.push(install(run._temp.path(), client));
+            }
+            let mut app = setup_that_found(&run, found);
+            finish_setup(&mut app);
+            for _ in 0..4 {
+                press_key(&mut app, KeyCode::Char(' '));
+                press_key(&mut app, KeyCode::Down);
+            }
+            press_key(&mut app, KeyCode::Enter);
+
+            assert_eq!(app.games.games.len(), 5);
+            for profile in ["forever", "classic", "anniversary", "classic_era"] {
+                assert!(profile_exists(&run.roots, profile), "{profile}");
+            }
+            let (message, kind) = app.status_line_message().expect("a message");
+            assert_eq!(kind, StatusKind::Done);
+            assert!(
+                message.contains("Also set up 4 games. Press p to switch."),
+                "{message}"
+            );
+        }
+
+        #[test]
+        fn a_marked_game_never_started_gets_its_addons_folder() {
             let run = first_run();
             // WoW Forever was installed but never started: no Interface folder yet.
             let interface = run.forever.parent().expect("Interface").to_path_buf();
             std::fs::remove_dir_all(&interface).expect("remove Interface");
             let mut app = setup_that_found(&run, vec![run.retail.clone(), run.forever.clone()]);
-            to_last_step(&mut app);
-            turn_also_set_up(&mut app);
+            finish_setup(&mut app);
+            assert!(!run.forever.is_dir(), "not before it is marked");
+            press_key(&mut app, KeyCode::Char(' '));
             press_key(&mut app, KeyCode::Enter);
 
             assert!(run.forever.is_dir());
@@ -26832,83 +27128,646 @@ pick = "A Pick from TukUI."
         }
 
         #[test]
-        fn finishing_setup_with_also_set_up_off_creates_only_the_first_game() {
-            let run = first_run();
-            let mut app = setup_that_found(&run, vec![run.retail.clone(), run.forever.clone()]);
-            to_last_step(&mut app);
-            press_key(&mut app, KeyCode::Enter);
+        fn esc_q_or_enter_with_nothing_marked_sets_up_only_the_first_game() {
+            for key in [KeyCode::Esc, KeyCode::Char('q'), KeyCode::Enter] {
+                let run = first_run();
+                let mut app = setup_that_found(&run, vec![run.retail.clone(), run.forever.clone()]);
+                finish_setup(&mut app);
+                // A mark taken off again is not a game to set up.
+                press_key(&mut app, KeyCode::Char(' '));
+                press_key(&mut app, KeyCode::Char(' '));
+                press_key(&mut app, key);
 
-            assert_eq!(app.shell_mode, ShellMode::Dashboard);
-            assert!(saved_config(&run.roots, DEFAULT_PROFILE).is_some());
-            assert!(!profile_exists(&run.roots, "forever"));
-            assert_eq!(app.games.games.len(), 1);
+                assert_eq!(app.onboarding.more_games, None, "{key:?}");
+                assert_eq!(app.shell_mode, ShellMode::Dashboard, "{key:?}");
+                assert!(saved_config(&run.roots, DEFAULT_PROFILE).is_some());
+                assert!(!profile_exists(&run.roots, "forever"), "{key:?}");
+                assert_eq!(app.games.games.len(), 1, "{key:?}");
+                if let Some((message, _)) = app.status_line_message() {
+                    assert!(!message.contains("Also set up"), "{key:?}: {message}");
+                }
+            }
         }
 
         #[test]
-        fn a_failure_setting_up_the_second_game_leaves_the_first_working_and_says_so() {
+        fn esc_and_q_skip_the_games_that_were_marked() {
+            for key in [KeyCode::Esc, KeyCode::Char('q')] {
+                let run = first_run();
+                let mut app = setup_that_found(&run, vec![run.retail.clone(), run.forever.clone()]);
+                finish_setup(&mut app);
+                press_key(&mut app, KeyCode::Char(' '));
+                press_key(&mut app, key);
+
+                // On the addon list, LemonUp still open.
+                assert_eq!(app.shell_mode, ShellMode::Dashboard, "{key:?}");
+                assert!(!app.quit_requested, "{key:?}");
+                assert!(!profile_exists(&run.roots, "forever"), "{key:?}");
+            }
+        }
+
+        /// The cursor of Setup's last step can stay on "Addon icons", whose preview
+        /// has pictures. They must not be drawn over the question that follows.
+        #[test]
+        fn set_up_another_game_has_no_preview_pictures_over_it() {
+            use ratatui::{Terminal, backend::TestBackend};
+            // The cells a picture is drawn in hold kitty's placeholder character.
+            let picture_cells = |app: &mut App| {
+                let mut terminal = Terminal::new(TestBackend::new(120, 30)).expect("terminal");
+                terminal.draw(|frame| app.draw(frame)).expect("draw");
+                (terminal.backend().buffer().content().iter())
+                    .filter(|cell| cell.symbol().contains('\u{10EEEE}'))
+                    .count()
+            };
             let run = first_run();
             let mut app = setup_that_found(&run, vec![run.retail.clone(), run.forever.clone()]);
+            app.pictures.assume_kitty();
             to_last_step(&mut app);
-            turn_also_set_up(&mut app);
-            // The second install goes away before Setup finishes. (A missing AddOns
+            app.onboarding.draft.addon_pictures = true;
+            while app.onboarding.preference != crate::onboarding::PreferenceField::AddonPictures {
+                press_key(&mut app, KeyCode::Down);
+            }
+            // The preview's ElvUI and Dungeon Journal pictures have arrived.
+            for id in [
+                crate::app::pictures::PictureId::Tukui("elvui".to_string()),
+                crate::app::pictures::PictureId::Wago("BKpE3yGE".to_string()),
+            ] {
+                app.pictures.assume_ready(&id);
+            }
+            assert!(picture_cells(&mut app) > 0, "the preview has pictures");
+
+            press_key(&mut app, KeyCode::Enter);
+            assert!(app.onboarding.more_games.is_some());
+            assert_eq!(picture_cells(&mut app), 0);
+            let shown = screen(&mut app, 120, 30);
+            assert!(shown.contains("[ ] WoW Forever"), "{shown}");
+        }
+
+        #[test]
+        fn a_list_longer_than_the_page_keeps_the_cursors_row_on_it() {
+            let run = first_run();
+            let mut found = vec![run.retail.clone()];
+            // Fourteen more installs, each in a folder of its own.
+            for index in 0..14 {
+                let root = run._temp.path().join(format!("drive{index:02}"));
+                found.push(install(&root, "_classic_era_"));
+            }
+            let mut app = setup_that_found(&run, found);
+            finish_setup(&mut app);
+            assert_eq!(offered_names(&app).len(), 14);
+            let cursor_shows = |app: &mut App| {
+                let rows = render_rows(app, 80, 24);
+                assert_eq!(rows.len(), 24);
+                rows.iter().any(|row| row.contains("▌ [ ] Classic Era"))
+            };
+            // Down to the last game and back up: the cursor's row is always on the page.
+            for step in 0..28 {
+                assert!(cursor_shows(&mut app), "step {step}");
+                press_key(
+                    &mut app,
+                    if step < 14 {
+                        KeyCode::Down
+                    } else {
+                        KeyCode::Up
+                    },
+                );
+            }
+        }
+
+        #[test]
+        fn a_game_that_cant_be_set_up_leaves_the_others_working_and_says_so() {
+            let run = first_run();
+            let era = install(run._temp.path(), "_classic_era_");
+            let mut app = setup_that_found(
+                &run,
+                vec![run.retail.clone(), run.forever.clone(), era.clone()],
+            );
+            finish_setup(&mut app);
+            press_key(&mut app, KeyCode::Char(' '));
+            press_key(&mut app, KeyCode::Down);
+            press_key(&mut app, KeyCode::Char(' '));
+            // WoW Forever's install goes away before the answer. (A missing AddOns
             // folder alone is a game never started, which Setup creates.)
             let client = run.forever.ancestors().nth(2).expect("_forever_");
             std::fs::remove_dir_all(client).expect("remove the install");
             press_key(&mut app, KeyCode::Enter);
 
             assert_eq!(app.shell_mode, ShellMode::Dashboard);
+            assert_eq!(app.onboarding.more_games, None);
             assert_eq!(app.runtime.profile_name, DEFAULT_PROFILE);
             let first = saved_config(&run.roots, DEFAULT_PROFILE).expect("first game works");
             assert_eq!(first.addon_dir.as_deref(), Some(run.retail.as_path()));
             assert!(!profile_exists(&run.roots, "forever"));
+            assert!(saved_config(&run.roots, "classic_era").is_some());
+            assert_eq!(app.games.games.len(), 2);
+            let (message, kind) = app.status_line_message().expect("a message");
+            assert_eq!(kind, StatusKind::Problem);
+            // What failed and what to do come first, the reason last.
+            assert!(
+                message.starts_with(
+                    "LemonUp couldn't set up WoW Forever (add it later with p). Also set up \
+                     Classic Era. WoW Forever: "
+                ),
+                "{message}"
+            );
+            // Beside the list's position at 80 columns the game and the advice still show.
+            app.dashboard = many_addons();
+            let rows = render_rows(&mut app, 80, 24);
+            assert!(
+                rows.iter()
+                    .any(|row| row
+                        .contains("LemonUp couldn't set up WoW Forever (add it later with p)")),
+                "{}",
+                rows.join("\n")
+            );
+        }
+
+        /// Runs what the background sends until the first game's addon list is read.
+        async fn until_scanned(app: &mut App) {
+            for _ in 0..1000 {
+                app.process_background_events();
+                if matches!(app.scan_state, ScanState::Succeeded { .. }) {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            panic!("the addon list was never read: {:?}", app.scan_state);
+        }
+
+        #[tokio::test]
+        async fn what_was_set_up_is_still_said_once_the_first_games_list_is_read() {
+            let run = first_run();
+            let mut app = setup_that_found(&run, vec![run.retail.clone(), run.forever.clone()]);
+            finish_setup(&mut app);
+            press_key(&mut app, KeyCode::Char(' '));
+            press_key(&mut app, KeyCode::Enter);
+            assert!(matches!(app.scan_state, ScanState::Running(_)));
+            until_scanned(&mut app).await;
+
+            let (message, kind) = app.status_line_message().expect("a message");
+            assert_eq!(kind, StatusKind::Done);
+            assert!(
+                message.contains("Also set up WoW Forever. Press p to switch."),
+                "{message}"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_game_that_cant_be_set_up_is_still_said_when_the_first_games_scan_warns() {
+            let run = first_run();
+            // Left by an update that was cut short: every scan of Retail warns about it.
+            std::fs::create_dir_all(run.retail.join(".lemonup-staging-old")).expect("leftover");
+            let mut app = setup_that_found(&run, vec![run.retail.clone(), run.forever.clone()]);
+            finish_setup(&mut app);
+            press_key(&mut app, KeyCode::Char(' '));
+            let client = run.forever.ancestors().nth(2).expect("_forever_");
+            std::fs::remove_dir_all(client).expect("remove the install");
+            press_key(&mut app, KeyCode::Enter);
+            until_scanned(&mut app).await;
+
+            let (message, kind) = app.status_line_message().expect("a message");
+            assert_eq!(kind, StatusKind::Problem);
+            assert!(
+                message.starts_with("LemonUp couldn't set up WoW Forever (add it later with p)."),
+                "{message}"
+            );
+
+            // The warning comes back with the next scan, and shows then.
+            app.apply(AppAction::StartAddonScan(run.retail.clone()));
+            until_scanned(&mut app).await;
+            let (message, kind) = app.status_line_message().expect("a message");
+            assert_eq!(kind, StatusKind::Problem);
+            assert!(
+                message.contains("leftover update staging folder"),
+                "{message}"
+            );
+        }
+
+        /// The message about a game that couldn't be set up outranks one scan warning
+        /// only: once it was read, or the scan it waited for failed, warnings show again.
+        #[test]
+        fn a_scan_warning_shows_again_once_the_failed_game_was_read_or_the_scan_failed() {
+            let warning = |app: &mut App, retail: &Path| {
+                // Another problem is on the status line when a scan with a warning ends.
+                app.apply(AppAction::SetStatus(app.dashboard_status_for(
+                    StatusKind::Problem,
+                    app.dashboard.detail_mode,
+                    "Something else went wrong.",
+                )));
+                app.apply(AppAction::CompleteAddonScan {
+                    path: retail.to_path_buf(),
+                    summary: ScanSummary {
+                        leftover_staging: vec![".lemonup-staging-old".to_string()],
+                        ..Default::default()
+                    },
+                });
+                app.status_line_message().expect("a message").0
+            };
+            for read_first in [true, false] {
+                let run = first_run();
+                let mut app = setup_that_found(&run, vec![run.retail.clone(), run.forever.clone()]);
+                finish_setup(&mut app);
+                press_key(&mut app, KeyCode::Char(' '));
+                let client = run.forever.ancestors().nth(2).expect("_forever_");
+                std::fs::remove_dir_all(client).expect("remove the install");
+                press_key(&mut app, KeyCode::Enter);
+                assert!(app.games.setup_problem_unread);
+
+                if read_first {
+                    app.clear_problem_on_key_press(&TerminalEvent::Key(KeyEvent::from(
+                        KeyCode::Down,
+                    )));
+                } else {
+                    app.apply(AppAction::FailAddonScan("no folder".to_string()));
+                }
+                assert!(!app.games.setup_problem_unread, "read first: {read_first}");
+                let message = warning(&mut app, &run.retail);
+                assert!(
+                    message.contains("leftover update staging folder"),
+                    "read first: {read_first}: {message}"
+                );
+            }
+        }
+
+        /// The game had a folder before (it is gone, so Setup opened by itself). Picking
+        /// another one moves the game and asks nothing, so step 1 doesn't promise it.
+        #[test]
+        fn step_1_promises_nothing_right_after_for_a_game_that_moves() {
+            let run = first_run();
+            let paths = run.roots.paths(DEFAULT_PROFILE).expect("paths");
+            std::fs::create_dir_all(&paths.data_dir).expect("data dir");
+            let gone = run._temp.path().join("Old/_retail_/Interface/AddOns");
+            {
+                let mut database = StateDatabase::open(&paths.state_db_file).expect("db");
+                database.bind_addon_dir(&gone).expect("bind");
+                database
+                    .record_managed_addon(&AddonRecord::new("Foo", "Foo", SourceKind::Wago))
+                    .expect("a linked addon");
+            }
+            let mut app = setup_that_found(&run, vec![run.retail.clone(), run.forever.clone()]);
+            let shown = screen(&mut app, 80, 24);
+            assert!(!shown.contains("right after"), "{shown}");
+            assert!(
+                shown.contains("You can add the other one later: "),
+                "{shown}"
+            );
+
+            finish_setup(&mut app);
+            assert_eq!(app.onboarding.more_games, None);
+            assert_eq!(app.shell_mode, ShellMode::Dashboard);
+            let (message, _) = app.status_line_message().expect("a message");
+            assert!(message.contains("Moved profile from"), "{message}");
+        }
+
+        /// A game bound to a folder that is gone, with no addons on its list: nothing
+        /// moves, so the question comes and step 1 says so.
+        #[test]
+        fn step_1_still_says_right_after_for_a_game_with_nothing_to_move() {
+            let run = first_run();
+            let paths = run.roots.paths(DEFAULT_PROFILE).expect("paths");
+            std::fs::create_dir_all(&paths.data_dir).expect("data dir");
+            let gone = run._temp.path().join("Old/_retail_/Interface/AddOns");
+            StateDatabase::open(&paths.state_db_file)
+                .expect("db")
+                .bind_addon_dir(&gone)
+                .expect("bind");
+            let mut app = setup_that_found(&run, vec![run.retail.clone(), run.forever.clone()]);
+            let shown = screen(&mut app, 80, 24);
+            assert!(shown.contains("right after"), "{shown}");
+
+            finish_setup(&mut app);
+            assert!(app.onboarding.more_games.is_some());
+        }
+
+        /// Setup opened again in the same run, after the folder it saved went away.
+        #[test]
+        fn step_1_promises_nothing_right_after_once_setup_saved_a_folder_in_this_run() {
+            let run = first_run();
+            let mut app = setup_that_found(&run, vec![run.retail.clone()]);
+            finish_setup(&mut app);
+            assert_eq!(app.shell_mode, ShellMode::Dashboard);
+
+            let client = run.retail.ancestors().nth(2).expect("_retail_");
+            std::fs::remove_dir_all(client).expect("remove the install");
+            let era = install(run._temp.path(), "_classic_era_");
+            app.apply(AppAction::ReenterOnboarding);
+            app.onboarding = app.onboarding.begin_quick_check();
+            send(
+                &mut app,
+                AppMessage::BackgroundTask(AppTaskEvent::Onboarding(
+                    OnboardingTaskEvent::QuickCheckFinished(vec![run.forever.clone(), era]),
+                )),
+            );
+            let shown = screen(&mut app, 80, 24);
+            assert!(!shown.contains("right after"), "{shown}");
+            assert!(
+                shown.contains("You can add the other one later: "),
+                "{shown}"
+            );
+        }
+
+        #[test]
+        fn each_game_that_cant_be_set_up_is_named_with_its_own_reason() {
+            let run = first_run();
+            let era = install(run._temp.path(), "_classic_era_");
+            let mut app = setup_that_found(
+                &run,
+                vec![run.retail.clone(), run.forever.clone(), era.clone()],
+            );
+            finish_setup(&mut app);
+            press_key(&mut app, KeyCode::Char(' '));
+            press_key(&mut app, KeyCode::Down);
+            press_key(&mut app, KeyCode::Char(' '));
+            // One install goes away; the other AddOns folder turns into a file.
+            let client = run.forever.ancestors().nth(2).expect("_forever_");
+            std::fs::remove_dir_all(client).expect("remove the install");
+            std::fs::remove_dir(&era).expect("remove AddOns");
+            std::fs::write(&era, "").expect("a file in its place");
+            press_key(&mut app, KeyCode::Enter);
+
+            assert_eq!(app.shell_mode, ShellMode::Dashboard);
             assert_eq!(app.games.games.len(), 1);
             let (message, kind) = app.status_line_message().expect("a message");
             assert_eq!(kind, StatusKind::Problem);
             assert!(
-                message.contains("Your game is ready. LemonUp couldn't set up WoW Forever"),
+                message.starts_with(
+                    "LemonUp couldn't set up 2 games (add them later with p). WoW Forever: "
+                ),
                 "{message}"
             );
-            assert!(message.contains("add it later with p"), "{message}");
-            // Setup's save does not run again for it.
-            assert_eq!(app.onboarding.other_game, None);
+            // Beside the list's position at 80 columns the advice still shows.
+            app.dashboard = many_addons();
+            let rows = render_rows(&mut app, 80, 24);
+            assert!(
+                rows.iter()
+                    .any(|row| row
+                        .contains("LemonUp couldn't set up 2 games (add them later with p).")),
+                "{}",
+                rows.join("\n")
+            );
+            // The whole message, before the status line cuts it, has both reasons.
+            assert!(
+                app.status_line.text.contains(". Classic Era: "),
+                "{}",
+                app.status_line.text
+            );
+            assert!(!app.status_line.text.contains("Also set up"));
         }
 
         #[test]
-        fn setups_last_step_fits_80x24_and_keeps_its_size_with_the_other_game_row() {
+        fn the_first_games_list_is_read_once_the_question_is_answered() {
+            for key in [KeyCode::Esc, KeyCode::Enter] {
+                let run = first_run();
+                let mut app = setup_that_found(&run, vec![run.retail.clone(), run.forever.clone()]);
+                finish_setup(&mut app);
+                // What the scan reports would be lost behind the question.
+                assert!(matches!(app.scan_state, ScanState::Idle), "{key:?}");
+                press_key(&mut app, key);
+                assert!(matches!(app.scan_state, ScanState::Pending), "{key:?}");
+            }
+            // With no question, it is read right away.
+            let run = first_run();
+            let mut app = setup_that_found(&run, vec![run.retail.clone()]);
+            finish_setup(&mut app);
+            assert!(matches!(app.scan_state, ScanState::Pending));
+        }
+
+        #[test]
+        fn a_game_this_profile_may_not_use_is_not_offered() {
+            let run = first_run();
+            let mut app = setup_that_found(&run, vec![run.retail.clone(), run.forever.clone()]);
+            app.onboarding.draft.addon_dir = Some(run.retail.clone());
+            assert_eq!(app.more_games_to_offer(&run.retail).len(), 1);
+            assert!(app.setup_found_more_games());
+            // A test profile is kept away from the main AddOns folders.
+            app.runtime = AppRuntime::new("dev".to_string(), None, vec![run.forever.clone()]);
+            assert!(app.more_games_to_offer(&run.retail).is_empty());
+            assert!(!app.setup_found_more_games());
+        }
+
+        #[test]
+        fn step_1_says_right_after_only_when_the_question_will_come() {
+            let right_after = "You can add the other one right after, or later.";
+            let later = "You can add the other one later: ";
+            // A first setup that found two games.
+            let run = first_run();
+            let mut app = setup_that_found(&run, vec![run.retail.clone(), run.forever.clone()]);
+            let shown = screen(&mut app, 80, 24);
+            assert!(shown.contains(right_after), "{shown}");
+
+            // The other game is one this profile may not use.
+            let main = std::mem::replace(
+                &mut app.runtime,
+                AppRuntime::new("dev".to_string(), None, vec![run.forever.clone()]),
+            );
+            let games = std::mem::take(&mut app.games.games);
+            let shown = screen(&mut app, 80, 24);
+            assert!(!shown.contains("right after"), "{shown}");
+            assert!(shown.contains(later), "{shown}");
+            app.runtime = main;
+            app.games.games = games;
+            assert!(screen(&mut app, 80, 24).contains(right_after));
+
+            // On "Somewhere else…" the folder to type replaces what was found.
+            press_key(&mut app, KeyCode::Down);
+            press_key(&mut app, KeyCode::Down);
+            let shown = screen(&mut app, 80, 24);
+            assert!(
+                matches!(&app.onboarding.phase, OnboardingPhase::Found(found)
+                    if found.selected_install().is_none())
+            );
+            assert!(!shown.contains("right after"), "{shown}");
+            assert!(shown.contains(later), "{shown}");
+            press_key(&mut app, KeyCode::Up);
+            press_key(&mut app, KeyCode::Up);
+            assert!(screen(&mut app, 80, 24).contains(right_after));
+
+            // "Add another game" sets up one game and asks nothing after it.
+            app.games.adding = true;
+            let shown = screen(&mut app, 80, 24);
+            assert!(!shown.contains("right after"), "{shown}");
+            assert!(shown.contains(later), "{shown}");
+            app.games.adding = false;
+            assert!(screen(&mut app, 80, 24).contains(right_after));
+
+            // Setup run again for a game that has its folder: it may move the game instead.
+            app.effective_addon_dir = Some(run.retail.clone());
+            let shown = screen(&mut app, 80, 24);
+            assert!(!shown.contains("right after"), "{shown}");
+            assert!(shown.contains(later), "{shown}");
+
+            // Three games found, one of them not for this profile: one game comes after.
+            let run = first_run();
+            let era = install(run._temp.path(), "_classic_era_");
+            let mut app =
+                setup_that_found(&run, vec![run.retail.clone(), run.forever.clone(), era]);
+            assert!(
+                screen(&mut app, 80, 24).contains("You can add the others right after, or later.")
+            );
+            app.runtime = AppRuntime::new("dev".to_string(), None, vec![run.forever.clone()]);
+            app.games.games.clear();
+            let shown = screen(&mut app, 80, 24);
+            assert!(shown.contains(right_after), "{shown}");
+
+            // The other game is set up already.
+            let run = first_run();
+            lemonup_core::profiles::create_profile(&run.roots, &run.forever, None)
+                .expect("forever is a game");
+            let mut app = setup_that_found(&run, vec![run.retail.clone(), run.forever.clone()]);
+            let shown = screen(&mut app, 80, 24);
+            assert!(!shown.contains("right after"), "{shown}");
+            assert!(shown.contains(later), "{shown}");
+        }
+
+        #[test]
+        fn setup_run_again_asks_nothing() {
+            let run = first_run();
+            let mut app = setup_that_found(&run, vec![run.retail.clone(), run.forever.clone()]);
+            finish_setup(&mut app);
+            press_key(&mut app, KeyCode::Esc);
+            assert_eq!(app.shell_mode, ShellMode::Dashboard);
+
+            // Settings > change game folder, and the same game is kept.
+            send(&mut app, AppMessage::ConfigRunOnboarding);
+            let OnboardingPhase::Found(found) = &app.onboarding.phase else {
+                panic!("found: {:?}", app.onboarding.phase);
+            };
+            assert_eq!(found.installs.len(), 2);
+            assert!(!screen(&mut app, 80, 24).contains("right after"));
+            to_last_step(&mut app);
+            // Nothing comes before the list, and the key line says so.
+            assert!(!app.setup_found_more_games());
+            assert!(screen(&mut app, 120, 30).contains("enter finish and show my addons"));
+            press_key(&mut app, KeyCode::Enter);
+
+            assert_eq!(app.onboarding.more_games, None);
+            assert_eq!(app.shell_mode, ShellMode::Dashboard);
+            assert!(!profile_exists(&run.roots, "forever"));
+        }
+
+        #[test]
+        fn a_game_on_a_version_without_rules_is_not_offered() {
+            let run = first_run();
+            // `_classic_` moved on to an expansion this LemonUp doesn't know.
+            let classic = install(run._temp.path(), "_classic_");
+            std::fs::write(
+                run._temp
+                    .path()
+                    .join("World of Warcraft")
+                    .join(".build.info"),
+                "Branch!STRING:0|Active!DEC:1|Version!STRING:0|Product!STRING:0\n\
+                 us|1|6.0.1.80000|wow_classic\n",
+            )
+            .expect("build info");
+            assert_eq!(lemonup_core::GameFlavor::detect_from_path(&classic), None);
+
+            let found = vec![run.retail.clone(), run.forever.clone(), classic.clone()];
+            let mut app = setup_that_found(&run, found);
+            // Step 1 counts one game to come, not two.
+            assert!(
+                screen(&mut app, 80, 24)
+                    .contains("You can add the other one right after, or later.")
+            );
+            finish_setup(&mut app);
+            let offered = app
+                .onboarding
+                .more_games
+                .as_ref()
+                .expect("the question")
+                .installs
+                .iter()
+                .map(|install| install.addons_dir.clone())
+                .collect::<Vec<_>>();
+            assert_eq!(offered, vec![run.forever.clone()]);
+
+            // With no other game beside it, there is no question at all.
+            let run = first_run();
+            let classic = install(run._temp.path(), "_classic_");
+            std::fs::write(
+                run._temp
+                    .path()
+                    .join("World of Warcraft")
+                    .join(".build.info"),
+                "Branch!STRING:0|Active!DEC:1|Version!STRING:0|Product!STRING:0\n\
+                 us|1|6.0.1.80000|wow_classic\n",
+            )
+            .expect("build info");
+            let mut app = setup_that_found(&run, vec![run.retail.clone(), classic]);
+            assert!(!screen(&mut app, 80, 24).contains("right after"));
+            to_last_step(&mut app);
+            assert!(!app.setup_found_more_games());
+            press_key(&mut app, KeyCode::Enter);
+            assert_eq!(app.onboarding.more_games, None);
+            assert_eq!(app.shell_mode, ShellMode::Dashboard);
+        }
+
+        #[test]
+        fn games_that_cant_be_listed_are_not_offered_as_not_set_up() {
+            let run = first_run();
+            let mut app = setup_that_found(&run, vec![run.retail.clone(), run.forever.clone()]);
+            assert_eq!(app.more_games_to_offer(&run.retail).len(), 1);
+            // Another game's settings can't be read: it may be the one using that folder.
+            let broken = run.roots.paths("forever").expect("paths");
+            std::fs::create_dir_all(&broken.config_dir).expect("config dir");
+            std::fs::write(&broken.config_file, "addon_dir = [").expect("broken config");
+            assert!(app.more_games_to_offer(&run.retail).is_empty());
+            finish_setup(&mut app);
+            assert_eq!(app.onboarding.more_games, None);
+            assert_eq!(app.shell_mode, ShellMode::Dashboard);
+        }
+
+        #[test]
+        fn set_up_another_game_fits_80x24_with_every_game_found() {
+            let run = first_run();
+            let mut found = vec![run.retail.clone(), run.forever.clone()];
+            for client in ["_classic_", "_anniversary_", "_classic_era_"] {
+                found.push(install(run._temp.path(), client));
+            }
+            let mut app = setup_that_found(&run, found);
+            finish_setup(&mut app);
+            press_key(&mut app, KeyCode::Char(' '));
+            for (width, height) in [(80, 24), (120, 30)] {
+                let rows = render_rows(&mut app, width, height);
+                assert_eq!(rows.len(), usize::from(height));
+                let joined = rows.join("\n");
+                for shown in [
+                    "Retail is set up.",
+                    "Set up another game?",
+                    "[x] WoW Forever",
+                    "[ ] MoP Classic",
+                    "[ ] TBC Anniversary",
+                    "[ ] Classic Era",
+                    "Each game has its own addon list and backups.",
+                    "press p on the addon list",
+                ] {
+                    assert!(
+                        joined.contains(shown),
+                        "no {shown:?} at {width}x{height}:\n{joined}"
+                    );
+                }
+                let keys = rows.last().expect("key line");
+                for shown in ["choose", "unselect", "set up", "skip"] {
+                    assert!(keys.contains(shown), "no {shown:?} at {width}: {keys}");
+                }
+            }
+        }
+
+        #[test]
+        fn setups_last_step_fits_80x24() {
             let run = first_run();
             let mut app = setup_that_found(&run, vec![run.retail.clone(), run.forever.clone()]);
             to_last_step(&mut app);
             for (width, height) in [(80, 24), (120, 30)] {
-                let off = render_rows(&mut app, width, height);
-                assert_eq!(off.len(), usize::from(height));
-                let label = off
-                    .iter()
-                    .position(|row| row.contains("Also set up WoW Forever"))
-                    .unwrap_or_else(|| panic!("no row at {width}x{height}:\n{}", off.join("\n")));
-                let joined = off.join("\n");
-                for shown in ["Theme", "Backups to keep", "Switch games any time with p"] {
+                let rows = render_rows(&mut app, width, height);
+                assert_eq!(rows.len(), usize::from(height));
+                let joined = rows.join("\n");
+                for shown in ["Theme", "Backups to keep"] {
                     assert!(joined.contains(shown), "no {shown:?}:\n{joined}");
                 }
+                assert!(!joined.contains("Also set up"), "{joined}");
                 assert!(
-                    off.last().is_some_and(|row| row.contains("finish")),
+                    rows.last().is_some_and(|row| row.contains("finish")),
                     "{joined}"
                 );
-
-                // Turning it on changes the value, not the layout.
-                app.onboarding.set_up_other_game = true;
-                let on = render_rows(&mut app, width, height);
-                app.onboarding.set_up_other_game = false;
-                assert_eq!(on.len(), off.len());
-                assert_eq!(
-                    on.iter()
-                        .position(|row| row.contains("Also set up WoW Forever")),
-                    Some(label)
-                );
-                for (index, (before, after)) in off.iter().zip(&on).enumerate() {
-                    if index != label {
-                        assert_eq!(before, after, "row {index} moved at {width}x{height}");
-                    }
-                }
             }
         }
 
@@ -26922,7 +27781,7 @@ pick = "A Pick from TukUI."
                 .with_problem("LemonUp couldn't save your setup: the disk is full.");
             let rows = render_rows(&mut app, 80, 24);
             let joined = rows.join("\n");
-            assert!(joined.contains("Also set up WoW Forever"), "{joined}");
+            assert!(joined.contains("Backups to keep"), "{joined}");
             assert!(joined.contains("the disk is full"), "{joined}");
             assert!(
                 rows.last().is_some_and(|row| row.contains("finish")),
@@ -26949,7 +27808,7 @@ pick = "A Pick from TukUI."
             app.onboarding.problem = None;
             for _ in 0..2 {
                 let joined = render_rows(&mut app, 80, 24).join("\n");
-                assert!(joined.contains("Also set up WoW Forever"), "{joined}");
+                assert!(joined.contains("Backups to keep"), "{joined}");
                 assert!(joined.contains("will look like this"), "{joined}");
                 assert!(joined.contains("Dungeon Journal"), "{joined}");
                 assert!(
