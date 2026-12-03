@@ -735,9 +735,9 @@ impl App {
         let Some(picked) = found.selected_install() else {
             return 0;
         };
-        // A game that had another folder moves to the one picked, and says where its
-        // old list went: no question comes before that message.
-        let moves = self.bound_at_start.as_deref().is_some_and(|bound| {
+        // A game whose list was for another folder moves to the one picked, and says where
+        // its old list went: no question comes before that message.
+        let moves = self.list_made_for.as_deref().is_some_and(|bound| {
             !lemonup_core::paths::same_addons_folder(bound, &picked.addons_dir)
         });
         if self.setup_is_rerun()

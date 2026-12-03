@@ -3550,9 +3550,11 @@ pub struct App {
     follow_terminal: std::cell::Cell<bool>,
     shell_ui: ShellUiState,
     config_present: bool,
-    /// The AddOns folder this game was bound to when LemonUp opened, if any. Setup for a
-    /// game that had one moves it rather than setting it up for the first time.
-    bound_at_start: Option<PathBuf>,
+    /// The AddOns folder this game's addon list was for when LemonUp opened, or since Setup
+    /// last saved one. Setup that picks another folder moves the list there rather than
+    /// setting the game up for the first time. None for a list with no addons: nothing
+    /// moves.
+    list_made_for: Option<PathBuf>,
     config_pane: ConfigPaneState,
     backup_pane: BackupPaneState,
     wago_api_key: Option<String>,
@@ -3684,7 +3686,7 @@ impl App {
         let backup_store = backup_root(&data_dir);
         let database = StateDatabase::open(state_db_file.clone())?;
         let addons = database.list_addons()?;
-        let bound_at_start = database.bound_addon_dir()?;
+        let list_made_for = database.bound_addon_dir()?.filter(|_| !addons.is_empty());
         let state_changes = StateChanges::watch(&state_db_file);
         let config_present = matches!(config_state, ConfigLoad::Loaded(_));
         let wago_env_key = environment_wago_api_key(process_env);
@@ -3807,7 +3809,7 @@ impl App {
             follow_terminal: std::cell::Cell::new(!runtime.display.truecolor),
             shell_ui: ShellUiState::default(),
             config_present,
-            bound_at_start,
+            list_made_for,
             config_pane: ConfigPaneState::new(loaded_config),
             backup_pane: BackupPaneState {
                 backups: list_backups(&backup_dir).unwrap_or_default(),
@@ -7739,6 +7741,7 @@ impl App {
                         );
                         crate::github::use_saved_github_token(config.github_token.as_deref());
                         self.effective_addon_dir = Some(path.clone());
+                        self.list_made_for = Some(path.clone());
                         let backup_store = backup_root(&self.data_dir);
                         if let Err(error) = adopt_legacy_backups(&backup_store, &path) {
                             tracing::warn!(%error, "could not move legacy WTF backups into the client folder");
@@ -10861,7 +10864,7 @@ mod tests {
             follow_terminal: std::cell::Cell::new(false),
             shell_ui: ShellUiState::default(),
             config_present: true,
-            bound_at_start: None,
+            list_made_for: None,
             config_pane: ConfigPaneState::new({
                 let mut config = config.clone();
                 config.wago_api_key = Some("test-wago-key".to_string());
@@ -27413,6 +27416,53 @@ pick = "A Pick from TukUI."
             assert_eq!(app.shell_mode, ShellMode::Dashboard);
             let (message, _) = app.status_line_message().expect("a message");
             assert!(message.contains("Moved profile from"), "{message}");
+        }
+
+        /// A game bound to a folder that is gone, with no addons on its list: nothing
+        /// moves, so the question comes and step 1 says so.
+        #[test]
+        fn step_1_still_says_right_after_for_a_game_with_nothing_to_move() {
+            let run = first_run();
+            let paths = run.roots.paths(DEFAULT_PROFILE).expect("paths");
+            std::fs::create_dir_all(&paths.data_dir).expect("data dir");
+            let gone = run._temp.path().join("Old/_retail_/Interface/AddOns");
+            StateDatabase::open(&paths.state_db_file)
+                .expect("db")
+                .bind_addon_dir(&gone)
+                .expect("bind");
+            let mut app = setup_that_found(&run, vec![run.retail.clone(), run.forever.clone()]);
+            let shown = screen(&mut app, 80, 24);
+            assert!(shown.contains("right after"), "{shown}");
+
+            finish_setup(&mut app);
+            assert!(app.onboarding.more_games.is_some());
+        }
+
+        /// Setup opened again in the same run, after the folder it saved went away.
+        #[test]
+        fn step_1_promises_nothing_right_after_once_setup_saved_a_folder_in_this_run() {
+            let run = first_run();
+            let mut app = setup_that_found(&run, vec![run.retail.clone()]);
+            finish_setup(&mut app);
+            assert_eq!(app.shell_mode, ShellMode::Dashboard);
+
+            let client = run.retail.ancestors().nth(2).expect("_retail_");
+            std::fs::remove_dir_all(client).expect("remove the install");
+            let era = install(run._temp.path(), "_classic_era_");
+            app.apply(AppAction::ReenterOnboarding);
+            app.onboarding = app.onboarding.begin_quick_check();
+            send(
+                &mut app,
+                AppMessage::BackgroundTask(AppTaskEvent::Onboarding(
+                    OnboardingTaskEvent::QuickCheckFinished(vec![run.forever.clone(), era]),
+                )),
+            );
+            let shown = screen(&mut app, 80, 24);
+            assert!(!shown.contains("right after"), "{shown}");
+            assert!(
+                shown.contains("You can add the other one later: "),
+                "{shown}"
+            );
         }
 
         #[test]
