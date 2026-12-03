@@ -247,7 +247,7 @@ fn validate_install_layout(path: &Path) -> std::result::Result<(), String> {
         [.., interface, addons]
             if interface.eq_ignore_ascii_case("Interface") && addons.eq_ignore_ascii_case("AddOns")
     ) {
-        return Err("path must contain Interface/AddOns".to_string());
+        return Err("path must end in Interface/AddOns".to_string());
     }
 
     // The install is asked for its version only once the path has an AddOns folder's shape.
@@ -762,7 +762,7 @@ mod tests {
         fs::create_dir_all(&account).expect("create WTF");
         assert_eq!(
             validate_addons_path(&account),
-            Err("path must contain Interface/AddOns".to_string())
+            Err("path must end in Interface/AddOns".to_string())
         );
     }
 
@@ -788,7 +788,7 @@ mod tests {
             fs::create_dir_all(&inside).expect("create folder");
             assert_eq!(
                 validate_addons_path(&inside),
-                Err("path must contain Interface/AddOns".to_string()),
+                Err("path must end in Interface/AddOns".to_string()),
                 "{}",
                 inside.display()
             );
