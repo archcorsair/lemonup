@@ -520,8 +520,13 @@ games = ["forever", "retail"]
 
     #[test]
     fn a_game_must_be_a_known_flavor() {
-        let text = "[[addon]]\nname = \"A\"\ncurseforge_only = true\ngames = [\"titan\"]\n";
-        assert!(parse_known_addons(text).is_err());
+        // `classic` names no game: it could mean Classic Era, the `_classic_` folder (MoP
+        // Classic) or every Classic game.
+        for game in ["titan", "classic"] {
+            let text =
+                format!("[[addon]]\nname = \"A\"\ncurseforge_only = true\ngames = [\"{game}\"]\n");
+            assert!(parse_known_addons(&text).is_err(), "{game}");
+        }
     }
 
     #[test]

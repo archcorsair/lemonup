@@ -240,23 +240,26 @@ fn validate_install_layout(path: &Path) -> std::result::Result<(), String> {
     if Client::of_addons_dir(path).is_none() {
         return Err(NOT_A_GAME_FOLDER.to_string());
     }
-    if !parts
-        .iter()
-        .any(|part| part.eq_ignore_ascii_case("Interface"))
-        || !parts.iter().any(|part| part.eq_ignore_ascii_case("AddOns"))
-    {
-        return Err("path must contain Interface/AddOns".to_string());
-    }
-
-    if parts.len() < 3 {
-        return Err("path is too short to be a WoW AddOns directory".to_string());
+    // Below the client folder come `Interface` and `AddOns`, in that order and nothing else.
+    // Those names anywhere else in the path don't count.
+    if !matches!(
+        parts.as_slice(),
+        [.., interface, addons]
+            if interface.eq_ignore_ascii_case("Interface") && addons.eq_ignore_ascii_case("AddOns")
+    ) {
+        return Err("path must end in Interface/AddOns".to_string());
     }
 
     // The install is asked for its version only once the path has an AddOns folder's shape.
-    if let GameDetection::Unsupported { version, .. } = detect_game(path) {
-        return Err(format!(
-            "LemonUp doesn't support game version {version} yet. Update LemonUp, then try again."
-        ));
+    match detect_game(path) {
+        GameDetection::Supported(_) => {}
+        GameDetection::Unsupported { version, .. } => {
+            return Err(format!(
+                "LemonUp doesn't support game version {version} yet. Update LemonUp, then try \
+                 again."
+            ));
+        }
+        GameDetection::NotAClient => return Err(NOT_A_GAME_FOLDER.to_string()),
     }
 
     let wow_root =
@@ -759,8 +762,38 @@ mod tests {
         fs::create_dir_all(&account).expect("create WTF");
         assert_eq!(
             validate_addons_path(&account),
-            Err("path must contain Interface/AddOns".to_string())
+            Err("path must end in Interface/AddOns".to_string())
         );
+    }
+
+    /// `Interface` and `AddOns` further up the path, or the wrong way around, don't make a
+    /// folder two below a client folder an AddOns folder.
+    #[test]
+    fn only_interface_then_addons_below_the_client_folder_is_an_addons_folder() {
+        let temp = tempdir().expect("tempdir");
+        // The whole install sits below folders with those names.
+        let root = temp.path().join("Interface").join("AddOns");
+        let addons = create_wow_install(&root);
+        assert!(validate_addons_path(&addons).is_ok());
+        let client = addons
+            .parent()
+            .and_then(Path::parent)
+            .expect("client folder");
+
+        for inside in [
+            client.join("WTF").join("Account"),
+            client.join("AddOns").join("Interface"),
+            client.join("Interface").join("Cache"),
+        ] {
+            fs::create_dir_all(&inside).expect("create folder");
+            assert_eq!(
+                validate_addons_path(&inside),
+                Err("path must end in Interface/AddOns".to_string()),
+                "{}",
+                inside.display()
+            );
+            assert!(validate_addons_location(&inside).is_err());
+        }
     }
 
     #[test]
