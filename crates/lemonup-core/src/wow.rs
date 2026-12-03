@@ -513,7 +513,8 @@ pub fn resolve_install_addons_paths(path: &Path) -> Vec<PathBuf> {
             if validate_addons_location(&addons).is_ok() {
                 return vec![addons];
             }
-            continue;
+            // Not a client after all: the install's own folder may be named this way
+            // (`D:\_wow_`), so it is looked into like any other.
         }
         let found = addons_dirs_in(folder);
         if !found.is_empty() {
@@ -1306,6 +1307,28 @@ mod tests {
         // A trailing separator changes nothing.
         let with_slash = PathBuf::from(format!("{}/", game.join("_retail_").display()));
         assert_eq!(resolve_install_addons_paths(&with_slash), vec![retail]);
+    }
+
+    /// An install whose own folder is named as client folders are is looked into like any
+    /// other: its name alone doesn't make it a client.
+    #[test]
+    fn an_install_in_a_folder_named_like_a_client_resolves_to_its_games() {
+        let temp = tempdir().expect("tempdir");
+        create_wow_client(temp.path(), "_retail_");
+        create_wow_client(temp.path(), "_forever_");
+        let game = temp.path().join("_wow_");
+        fs::rename(temp.path().join("World of Warcraft"), &game).expect("rename the install");
+        let addons = |client: &str| game.join(client).join("Interface").join("AddOns");
+        let both = vec![addons("_retail_"), addons("_forever_")];
+
+        assert_eq!(resolve_install_addons_paths(&game), both);
+        assert_eq!(resolve_install_addons_paths(&game.join("Data")), both);
+        assert_eq!(
+            resolve_install_addons_paths(&addons("_forever_")),
+            vec![addons("_forever_")]
+        );
+        let found = search_for_wow_installs(temp.path(), || false, |_| {}).expect("search");
+        assert_eq!(found, both);
     }
 
     #[test]
