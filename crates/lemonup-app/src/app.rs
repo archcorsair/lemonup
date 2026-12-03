@@ -3550,6 +3550,9 @@ pub struct App {
     follow_terminal: std::cell::Cell<bool>,
     shell_ui: ShellUiState,
     config_present: bool,
+    /// The AddOns folder this game was bound to when LemonUp opened, if any. Setup for a
+    /// game that had one moves it rather than setting it up for the first time.
+    bound_at_start: Option<PathBuf>,
     config_pane: ConfigPaneState,
     backup_pane: BackupPaneState,
     wago_api_key: Option<String>,
@@ -3681,6 +3684,7 @@ impl App {
         let backup_store = backup_root(&data_dir);
         let database = StateDatabase::open(state_db_file.clone())?;
         let addons = database.list_addons()?;
+        let bound_at_start = database.bound_addon_dir()?;
         let state_changes = StateChanges::watch(&state_db_file);
         let config_present = matches!(config_state, ConfigLoad::Loaded(_));
         let wago_env_key = environment_wago_api_key(process_env);
@@ -3803,6 +3807,7 @@ impl App {
             follow_terminal: std::cell::Cell::new(!runtime.display.truecolor),
             shell_ui: ShellUiState::default(),
             config_present,
+            bound_at_start,
             config_pane: ConfigPaneState::new(loaded_config),
             backup_pane: BackupPaneState {
                 backups: list_backups(&backup_dir).unwrap_or_default(),
@@ -4363,6 +4368,7 @@ impl App {
                 .is_some_and(|flash| flash.kind == StatusKind::Problem)
         {
             self.shell_ui.status_flash = None;
+            self.games.setup_problem_unread = false;
         }
     }
 
@@ -8106,6 +8112,8 @@ impl App {
             }
             AppAction::FailAddonScan(error) => {
                 self.scan_state = ScanState::Failed(error.clone());
+                // The scan the message waited for has reported.
+                self.games.setup_problem_unread = false;
                 self.status_line = self.dashboard_status_for(
                     StatusKind::Problem,
                     self.dashboard.detail_mode,
@@ -10853,6 +10861,7 @@ mod tests {
             follow_terminal: std::cell::Cell::new(false),
             shell_ui: ShellUiState::default(),
             config_present: true,
+            bound_at_start: None,
             config_pane: ConfigPaneState::new({
                 let mut config = config.clone();
                 config.wago_api_key = Some("test-wago-key".to_string());
@@ -27328,6 +27337,82 @@ pick = "A Pick from TukUI."
                 message.contains("leftover update staging folder"),
                 "{message}"
             );
+        }
+
+        /// The message about a game that couldn't be set up outranks one scan warning
+        /// only: once it was read, or the scan it waited for failed, warnings show again.
+        #[test]
+        fn a_scan_warning_shows_again_once_the_failed_game_was_read_or_the_scan_failed() {
+            let warning = |app: &mut App, retail: &Path| {
+                // Another problem is on the status line when a scan with a warning ends.
+                app.apply(AppAction::SetStatus(app.dashboard_status_for(
+                    StatusKind::Problem,
+                    app.dashboard.detail_mode,
+                    "Something else went wrong.",
+                )));
+                app.apply(AppAction::CompleteAddonScan {
+                    path: retail.to_path_buf(),
+                    summary: ScanSummary {
+                        leftover_staging: vec![".lemonup-staging-old".to_string()],
+                        ..Default::default()
+                    },
+                });
+                app.status_line_message().expect("a message").0
+            };
+            for read_first in [true, false] {
+                let run = first_run();
+                let mut app = setup_that_found(&run, vec![run.retail.clone(), run.forever.clone()]);
+                finish_setup(&mut app);
+                press_key(&mut app, KeyCode::Char(' '));
+                let client = run.forever.ancestors().nth(2).expect("_forever_");
+                std::fs::remove_dir_all(client).expect("remove the install");
+                press_key(&mut app, KeyCode::Enter);
+                assert!(app.games.setup_problem_unread);
+
+                if read_first {
+                    app.clear_problem_on_key_press(&TerminalEvent::Key(KeyEvent::from(
+                        KeyCode::Down,
+                    )));
+                } else {
+                    app.apply(AppAction::FailAddonScan("no folder".to_string()));
+                }
+                assert!(!app.games.setup_problem_unread, "read first: {read_first}");
+                let message = warning(&mut app, &run.retail);
+                assert!(
+                    message.contains("leftover update staging folder"),
+                    "read first: {read_first}: {message}"
+                );
+            }
+        }
+
+        /// The game had a folder before (it is gone, so Setup opened by itself). Picking
+        /// another one moves the game and asks nothing, so step 1 doesn't promise it.
+        #[test]
+        fn step_1_promises_nothing_right_after_for_a_game_that_moves() {
+            let run = first_run();
+            let paths = run.roots.paths(DEFAULT_PROFILE).expect("paths");
+            std::fs::create_dir_all(&paths.data_dir).expect("data dir");
+            let gone = run._temp.path().join("Old/_retail_/Interface/AddOns");
+            {
+                let mut database = StateDatabase::open(&paths.state_db_file).expect("db");
+                database.bind_addon_dir(&gone).expect("bind");
+                database
+                    .record_managed_addon(&AddonRecord::new("Foo", "Foo", SourceKind::Wago))
+                    .expect("a linked addon");
+            }
+            let mut app = setup_that_found(&run, vec![run.retail.clone(), run.forever.clone()]);
+            let shown = screen(&mut app, 80, 24);
+            assert!(!shown.contains("right after"), "{shown}");
+            assert!(
+                shown.contains("You can add the other one later: "),
+                "{shown}"
+            );
+
+            finish_setup(&mut app);
+            assert_eq!(app.onboarding.more_games, None);
+            assert_eq!(app.shell_mode, ShellMode::Dashboard);
+            let (message, _) = app.status_line_message().expect("a message");
+            assert!(message.contains("Moved profile from"), "{message}");
         }
 
         #[test]
