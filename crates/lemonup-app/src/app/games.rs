@@ -8,8 +8,8 @@
 
 use lemonup_core::ProfileRoots;
 use lemonup_core::profiles::{
-    ProfileError, create_profile, game_name, list_profiles, profile_name_for, remember_last_used,
-    remove_profile,
+    ProfileError, create_profile, game_name_at, list_profiles, profile_name_for,
+    remember_last_used, remove_profile,
 };
 
 use super::render_dashboard::fit_spans;
@@ -819,7 +819,7 @@ impl App {
         let mut added = Vec::new();
         let mut failed = Vec::new();
         for addon_dir in addon_dirs {
-            let name = game_name(GameFlavor::for_addons_dir(addon_dir));
+            let name = game_name_at(addon_dir, GameFlavor::for_addons_dir(addon_dir));
             let created = self.create_new_addons_dir(addon_dir).and_then(|()| {
                 create_numbered_profile(&self.roots, addon_dir).map_err(|error| error.to_string())
             });
@@ -831,25 +831,39 @@ impl App {
         if !added.is_empty() {
             self.reload_games();
         }
-        // Up to two names fit the status line at 80 columns beside the list's position;
-        // more are counted.
-        let also = match added.as_slice() {
-            [] => None,
-            [_] | [_, _] => Some(format!("Also set up {}.", list_names(&added))),
-            more => Some(format!("Also set up {} games.", more.len())),
+        // The games are named while the line fits the status line at 80 columns beside the
+        // list's position: one or two, unless test clients make the names long. Otherwise
+        // they are counted.
+        let named = format!("Also set up {}.", list_names(&added));
+        let also = match added.len() {
+            0 => None,
+            1 | 2 if named.chars().count() + SWITCH_HINT.len() < STATUS_ROOM => Some(named),
+            count => Some(format!("Also set up {count} games.")),
         };
         let status: (StatusKind, String) = match failed.as_slice() {
             [] => (
                 StatusKind::Done,
-                format!("{} Press p to switch.", also.unwrap_or_default()),
+                format!("{} {SWITCH_HINT}", also.unwrap_or_default()),
             ),
             // What failed and what to do come first, the reasons last: the end of a long
             // line is cut.
             failed => {
-                let names = failed.iter().map(|(name, _)| *name).collect::<Vec<_>>();
-                // One name fits beside the list's position at 80 columns; more are counted.
+                let names = failed
+                    .iter()
+                    .map(|(name, _)| name.as_str())
+                    .collect::<Vec<_>>();
+                // One name fits beside the list's position at 80 columns, unless it is a
+                // long test client's; more are counted.
                 let head = match names.as_slice() {
-                    [name] => format!("LemonUp couldn't set up {name} (add it later with p)."),
+                    [name] => {
+                        let named =
+                            format!("LemonUp couldn't set up {name} (add it later with p).");
+                        if named.chars().count() <= STATUS_ROOM {
+                            named
+                        } else {
+                            "LemonUp couldn't set up a game (add it later with p).".to_string()
+                        }
+                    }
                     more => format!(
                         "LemonUp couldn't set up {} games (add them later with p).",
                         more.len()
@@ -1103,11 +1117,18 @@ fn as_sentence(text: &str) -> String {
     }
 }
 
+/// What the status line says after the games Setup also set up.
+const SWITCH_HINT: &str = "Press p to switch.";
+
+/// The room a sentence has on the status line at 80 columns, beside the position in a list
+/// of hundreds of addons ("120 of 120").
+const STATUS_ROOM: usize = 65;
+
 /// "Retail", "Retail and Classic Era", "Retail, MoP Classic and Classic Era".
-fn list_names(names: &[&str]) -> String {
+fn list_names(names: &[String]) -> String {
     match names {
         [] => String::new(),
-        [only] => (*only).to_string(),
+        [only] => only.clone(),
         [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
     }
 }
@@ -1118,7 +1139,7 @@ fn create_numbered_profile(
     roots: &ProfileRoots,
     addon_dir: &Path,
 ) -> std::result::Result<String, ProfileError> {
-    let base = profile_name_for(addon_dir).unwrap_or("game");
+    let base = profile_name_for(addon_dir).unwrap_or_else(|| "game".to_string());
     let mut last_error = None;
     for number in 1..=9 {
         let name = if number == 1 {

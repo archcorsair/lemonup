@@ -4,7 +4,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::thread;
 
-use crate::client::{CLIENTS, Client, GameDetection, detect_game, game_files_in};
+use crate::client::{
+    GameDetection, client_dirs_in, client_folder_name, detect_game, game_files_in,
+    is_client_folder_name, is_test_client,
+};
 use crate::domain::GameFlavor;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,77 +52,87 @@ pub fn suggested_scan_roots() -> Vec<PathBuf> {
     dedupe_paths(suggestions)
 }
 
-/// Client folders LemonUp manages, in the order Setup lists them: Retail, WoW Forever, then
-/// the Classic clients.
-const CLIENT_FOLDERS: [&str; CLIENTS.len()] = {
-    let mut folders = [""; CLIENTS.len()];
-    let mut index = 0;
-    while index < CLIENTS.len() {
-        folders[index] = CLIENTS[index].folder;
-        index += 1;
-    }
-    folders
-};
+/// Why a path that isn't in a client folder is refused.
+pub(crate) const NOT_A_GAME_FOLDER: &str =
+    "path must point to the AddOns folder of a WoW game, such as _retail_/Interface/AddOns";
 
-/// Why a path that isn't in a client folder LemonUp manages is refused.
-pub(crate) const NOT_A_GAME_FOLDER: &str = "path must point to the AddOns folder of Retail, WoW Forever, MoP Classic, TBC Anniversary or Classic Era";
+/// Whether `folder` is named as client folders are.
+fn named_as_a_client(folder: &Path) -> bool {
+    folder
+        .file_name()
+        .is_some_and(|name| is_client_folder_name(&name.to_string_lossy()))
+}
+
+/// The AddOns folders of the games right inside the install folder `install` that LemonUp
+/// can set up, in Setup's order. One that was never started doesn't exist yet.
+fn addons_dirs_in(install: &Path) -> Vec<PathBuf> {
+    client_dirs_in(install)
+        .iter()
+        .map(|client_dir| client_addons_dir(client_dir))
+        .filter(|addons| validate_addons_location(addons).is_ok())
+        .collect()
+}
 
 pub fn detect_known_addons_path() -> Option<PathBuf> {
     detect_known_addons_paths().into_iter().next()
 }
 
 /// Every valid AddOns folder found at the well-known install locations, in Setup's order
-/// (Retail first) for each install.
+/// (Retail first) for each install, test clients last.
 pub fn detect_known_addons_paths() -> Vec<PathBuf> {
-    let candidates = if cfg!(windows) {
-        let mut candidates = Vec::new();
-        for root in suggested_scan_roots() {
-            let root_str = root.display().to_string();
-            if root_str.len() == 3 && root_str.ends_with(":\\") {
-                let drive = &root_str[0..1];
-                for template in windows_relative_candidates() {
-                    candidates.push(PathBuf::from(format!(r"{drive}:\{template}")));
-                }
-            }
-        }
-        candidates
+    let installs = if cfg!(windows) {
+        suggested_scan_roots()
+            .into_iter()
+            .filter(|root| {
+                let root = root.display().to_string();
+                root.len() == 3 && root.ends_with(":\\")
+            })
+            .flat_map(|drive| known_installs_below(&drive))
+            .collect()
     } else if cfg!(target_os = "macos") {
-        addons_candidates(&[PathBuf::from("/Applications/World of Warcraft")])
+        known_installs_below(Path::new("/"))
     } else {
         let Some(home) = env::var_os("HOME").map(PathBuf::from) else {
             return Vec::new();
         };
-        addons_candidates(&[
-            home.join("Games/world-of-warcraft/drive_c/Program Files (x86)/World of Warcraft"),
-            home.join(".wine/drive_c/Program Files (x86)/World of Warcraft"),
-            home.join(
-                ".var/app/com.usebottles.bottles/data/bottles/bottles/World-of-Warcraft/drive_c/Program Files (x86)/World of Warcraft",
-            ),
-            home.join(".local/share/Steam/steamapps/common/World of Warcraft"),
-            home.join(
-                ".var/app/com.valvesoftware.Steam/.local/share/Steam/steamapps/common/World of Warcraft",
-            ),
-        ])
+        [
+            "Games/world-of-warcraft/drive_c/Program Files (x86)/World of Warcraft",
+            ".wine/drive_c/Program Files (x86)/World of Warcraft",
+            ".var/app/com.usebottles.bottles/data/bottles/bottles/World-of-Warcraft/drive_c/Program Files (x86)/World of Warcraft",
+            ".local/share/Steam/steamapps/common/World of Warcraft",
+            ".var/app/com.valvesoftware.Steam/.local/share/Steam/steamapps/common/World of Warcraft",
+        ]
+        .map(|install| home.join(install))
+        .to_vec()
     };
 
-    dedupe_paths(
-        candidates
-            .into_iter()
-            .map(|candidate| spelled_as_on_disk(&candidate))
-            .filter(|candidate| validate_addons_location(candidate).is_ok())
+    addons_dirs_of(&installs)
+}
+
+/// The AddOns folders of `installs`, each install's in Setup's order, with the test clients
+/// of every install after the games of all of them: Setup's first pick is the first one
+/// listed, and it is never a test client while a game was found.
+fn addons_dirs_of(installs: &[PathBuf]) -> Vec<PathBuf> {
+    let mut found = dedupe_paths(
+        installs
+            .iter()
+            .flat_map(|install| addons_dirs_in(install))
             .collect(),
-    )
+    );
+    found.sort_by_key(|addons| is_test_client(addons));
+    found
 }
 
 pub fn quick_check_common_paths(root: &Path) -> Option<PathBuf> {
-    for candidate in common_relative_candidates() {
-        let full_path = root.join(candidate);
-        if validate_addons_path(&full_path).is_ok() {
-            return Some(full_path);
-        }
-    }
-
-    None
+    let mut found = known_installs_below(root)
+        .iter()
+        .flat_map(|install| client_dirs_in(install))
+        .map(|client_dir| client_addons_dir(&client_dir))
+        .collect::<Vec<_>>();
+    found.sort_by_key(|addons| is_test_client(addons));
+    found
+        .into_iter()
+        .find(|addons| validate_addons_path(addons).is_ok())
 }
 
 pub fn validate_addons_path(path: &Path) -> std::result::Result<(), String> {
@@ -176,14 +189,9 @@ pub fn held_game_version(path: &Path) -> Option<String> {
 pub fn unknown_game_version_at(path: &Path) -> Option<String> {
     // A folder with a client's name that doesn't hold the game is not one: a version folder
     // an uninstall left behind, or a folder of that name inside a real client.
-    let client_dir = path.ancestors().find(|folder| {
-        folder.file_name().is_some_and(|name| {
-            let name = name.to_string_lossy();
-            CLIENT_FOLDERS
-                .iter()
-                .any(|client| name.eq_ignore_ascii_case(client))
-        }) && holds_the_game(folder)
-    })?;
+    let client_dir = path
+        .ancestors()
+        .find(|folder| named_as_a_client(folder) && holds_the_game(folder))?;
     unknown_game_version(&client_addons_dir(client_dir))
 }
 
@@ -191,11 +199,10 @@ pub fn unknown_game_version_at(path: &Path) -> Option<String> {
 /// no rules for it. Setup says so for a typed install folder with no game it can set up,
 /// instead of searching it and finding nothing.
 pub fn unknown_game_version_below(install: &Path) -> Option<String> {
-    CLIENT_FOLDERS
+    client_dirs_in(install)
         .iter()
-        .filter_map(|client| child_dir_ignore_case(install, client))
         .filter(|client_dir| holds_the_game(client_dir))
-        .find_map(|client_dir| unknown_game_version(&client_addons_dir(&client_dir)))
+        .find_map(|client_dir| unknown_game_version(&client_addons_dir(client_dir)))
 }
 
 /// Like [`validate_addons_path`], but the AddOns folder may not exist yet: a game
@@ -312,7 +319,7 @@ fn install_layout_checks(
         .collect::<Vec<_>>();
 
     // Same rule as flavor detection: the client folder is the AddOns dir's grandparent.
-    if Client::of_addons_dir(path).is_none() {
+    if client_folder_name(path).is_none() {
         return Err(NOT_A_GAME_FOLDER.to_string());
     }
     // Below the client folder come `Interface` and `AddOns`, in that order and nothing else.
@@ -462,16 +469,14 @@ where
             child_dirs.push((file_name, full_path));
         }
 
-        let found = CLIENT_FOLDERS
+        let found = if child_dirs
             .iter()
-            .filter_map(|client| {
-                child_dirs
-                    .iter()
-                    .find(|(name, _)| name.eq_ignore_ascii_case(client))
-            })
-            .map(|(_, client_dir)| client_addons_dir(client_dir))
-            .filter(|addons_path| validate_addons_location(addons_path).is_ok())
-            .collect::<Vec<_>>();
+            .any(|(name, _)| is_client_folder_name(name))
+        {
+            addons_dirs_in(&current_dir)
+        } else {
+            Vec::new()
+        };
         if !found.is_empty() {
             return Ok(found);
         }
@@ -502,45 +507,19 @@ pub fn addon_count(addons_dir: &Path) -> usize {
 /// version was never started. Empty when `path` is in no install.
 pub fn resolve_install_addons_paths(path: &Path) -> Vec<PathBuf> {
     for folder in path.ancestors() {
-        let is_client = folder.file_name().is_some_and(|name| {
-            let name = name.to_string_lossy();
-            CLIENT_FOLDERS
-                .iter()
-                .any(|client| name.eq_ignore_ascii_case(client))
-        });
-        if is_client {
+        if named_as_a_client(folder) {
             let addons = client_addons_dir(folder);
             if validate_addons_location(&addons).is_ok() {
                 return vec![addons];
             }
             continue;
         }
-        let found = CLIENT_FOLDERS
-            .iter()
-            .filter_map(|client| child_dir_ignore_case(folder, client))
-            .map(|client_dir| client_addons_dir(&client_dir))
-            .filter(|addons| validate_addons_location(addons).is_ok())
-            .collect::<Vec<_>>();
+        let found = addons_dirs_in(folder);
         if !found.is_empty() {
             return found;
         }
     }
     Vec::new()
-}
-
-/// `<root>/<client>/Interface/AddOns` with the client, Interface and AddOns
-/// folders spelled the way they are on disk, so a missing AddOns folder is
-/// never created beside one spelled differently.
-fn spelled_as_on_disk(addons: &Path) -> PathBuf {
-    let (Some(client_dir), Some(root)) = (addons.ancestors().nth(2), addons.ancestors().nth(3))
-    else {
-        return addons.to_path_buf();
-    };
-    let client_dir = client_dir
-        .file_name()
-        .and_then(|name| child_dir_ignore_case(root, &name.to_string_lossy()))
-        .unwrap_or_else(|| client_dir.to_path_buf());
-    client_addons_dir(&client_dir)
 }
 
 /// `<client>/Interface/AddOns`, using the folders' own spelling on disk.
@@ -569,49 +548,25 @@ fn child_dir_ignore_case(parent: &Path, name: &str) -> Option<PathBuf> {
         .map(|entry| entry.path())
 }
 
-fn common_relative_candidates() -> Vec<PathBuf> {
-    if cfg!(windows) {
-        windows_relative_candidates()
-            .into_iter()
-            .map(PathBuf::from)
-            .collect()
+/// The install folders at the usual places below `root` (a drive, the home folder or `/`).
+fn known_installs_below(root: &Path) -> Vec<PathBuf> {
+    let installs: &[&str] = if cfg!(windows) {
+        &[
+            r"Program Files (x86)\World of Warcraft",
+            r"Program Files\World of Warcraft",
+            r"Games\World of Warcraft",
+            r"World of Warcraft",
+        ]
     } else if cfg!(target_os = "macos") {
-        addons_candidates(&[PathBuf::from("Applications/World of Warcraft")])
+        &["Applications/World of Warcraft"]
     } else {
-        addons_candidates(&[
-            PathBuf::from("Games/world-of-warcraft/drive_c/Program Files (x86)/World of Warcraft"),
-            PathBuf::from(".wine/drive_c/Program Files (x86)/World of Warcraft"),
-            PathBuf::from(".local/share/Steam/steamapps/common/World of Warcraft"),
-        ])
-    }
-}
-
-/// Expands WoW install roots into `<root>/<client>/Interface/AddOns` for every client folder.
-fn addons_candidates(wow_roots: &[PathBuf]) -> Vec<PathBuf> {
-    wow_roots
-        .iter()
-        .flat_map(|wow_root| {
-            CLIENT_FOLDERS
-                .iter()
-                .map(move |client| wow_root.join(client).join("Interface").join("AddOns"))
-        })
-        .collect()
-}
-
-fn windows_relative_candidates() -> Vec<String> {
-    [
-        r"Program Files (x86)\World of Warcraft",
-        r"Program Files\World of Warcraft",
-        r"Games\World of Warcraft",
-        r"World of Warcraft",
-    ]
-    .into_iter()
-    .flat_map(|wow_root| {
-        CLIENT_FOLDERS
-            .iter()
-            .map(move |client| format!(r"{wow_root}\{client}\Interface\AddOns"))
-    })
-    .collect()
+        &[
+            "Games/world-of-warcraft/drive_c/Program Files (x86)/World of Warcraft",
+            ".wine/drive_c/Program Files (x86)/World of Warcraft",
+            ".local/share/Steam/steamapps/common/World of Warcraft",
+        ]
+    };
+    installs.iter().map(|install| root.join(install)).collect()
 }
 
 fn ignored_dirs() -> HashSet<&'static str> {
@@ -665,11 +620,13 @@ mod tests {
     use tempfile::tempdir;
 
     use super::{
-        addon_count, create_missing_addons_dir, held_game_version, quick_check_common_paths,
-        refuse_unknown_game_version, resolve_install_addons_paths, search_for_wow,
-        search_for_wow_installs, spelled_as_on_disk, suggested_scan_roots, unknown_game_version_at,
-        unknown_game_version_below, validate_addons_location, validate_addons_path,
+        addon_count, addons_dirs_in, addons_dirs_of, create_missing_addons_dir, held_game_version,
+        known_installs_below, quick_check_common_paths, refuse_unknown_game_version,
+        resolve_install_addons_paths, search_for_wow, search_for_wow_installs,
+        suggested_scan_roots, unknown_game_version_at, unknown_game_version_below,
+        validate_addons_location, validate_addons_path,
     };
+    use crate::domain::GameFlavor;
 
     /// A Mac install whose `client` folder was never started: the game made no
     /// `Interface` or `WTF` folder yet. Returns where its AddOns folder goes.
@@ -739,13 +696,199 @@ mod tests {
         assert_eq!(error, super::NOT_A_GAME_FOLDER);
     }
 
+    /// A folder named as client folders are is not a game by its name alone: its install
+    /// has to say which product it holds, on a version LemonUp has rules for.
     #[test]
-    fn rejects_unknown_client_folder() {
+    fn rejects_a_client_folder_nothing_is_known_about() {
         let temp = tempdir().expect("tempdir");
         let addons = create_wow_client(temp.path(), "_classic_titan_");
 
         let error = validate_addons_path(&addons).expect_err("titan is not supported");
         assert_eq!(error, super::NOT_A_GAME_FOLDER);
+    }
+
+    /// A client folder with the game `executable` in it, its `.flavor.info` naming `product`
+    /// and that product's `version` in the install's `.build.info`. Returns its AddOns
+    /// folder.
+    fn create_client(
+        root: &Path,
+        client: &str,
+        executable: &str,
+        product: &str,
+        version: &str,
+    ) -> PathBuf {
+        let addons = create_classic_client(root, client, product, version);
+        let client_dir = addons.ancestors().nth(2).expect("client");
+        fs::remove_file(client_dir.join("WowClassic.exe")).expect("remove");
+        fs::write(client_dir.join(executable), "wow").expect("write the game");
+        addons
+    }
+
+    /// With the game installed in two places, a test client in the first is still listed
+    /// after the game in the second: Setup's first pick is never a test client then.
+    #[test]
+    fn a_test_client_of_one_install_is_listed_after_the_games_of_another() {
+        let temp = tempdir().expect("tempdir");
+        let (first, second) = (temp.path().join("first"), temp.path().join("second"));
+        let ptr = create_client(&first, "_ptr_", "WowT.exe", "wowt", "12.1.7.71240");
+        let beta = create_client(&second, "_beta_", "WowB.exe", "wow_beta", "12.2.0.71300");
+        let retail = create_client(&second, "_retail_", "Wow.exe", "wow", "12.1.7.71240");
+        let installs = [first, second].map(|root| root.join("World of Warcraft"));
+
+        assert_eq!(
+            addons_dirs_of(&installs),
+            [retail, ptr.clone(), beta.clone()]
+        );
+        // Only test clients found: they are listed as they were found.
+        assert_eq!(addons_dirs_of(&installs[..1]), [ptr]);
+    }
+
+    /// The same for the first game found at the usual places, where a system has more than
+    /// one of them.
+    #[test]
+    fn the_first_game_at_the_usual_places_is_not_a_test_client_while_there_is_a_game() {
+        let temp = tempdir().expect("tempdir");
+        let installs = known_installs_below(temp.path());
+        let [first, .., last] = installs.as_slice() else {
+            return;
+        };
+        let parent = |install: &Path| install.parent().expect("parent").to_path_buf();
+        let ptr = create_client(&parent(first), "_ptr_", "WowT.exe", "wowt", "12.1.7.71240");
+        assert_eq!(quick_check_common_paths(temp.path()), Some(ptr));
+        let retail = create_client(&parent(last), "_retail_", "Wow.exe", "wow", "12.1.7.71240");
+        assert_eq!(quick_check_common_paths(temp.path()), Some(retail));
+    }
+
+    /// Test clients are games of their own, and so is a folder Blizzard adds later. Setup
+    /// lists the games first, then folders it doesn't know by name, then test clients.
+    #[test]
+    fn test_clients_and_folders_added_later_are_found_after_the_games() {
+        let temp = tempdir().expect("tempdir");
+        let root = temp.path().join("search-root");
+        // Made in another order than Setup lists them.
+        let classic_beta = create_client(
+            &root,
+            "_classic_beta_",
+            "WowClassicB.exe",
+            "wow_classic_beta",
+            "1.60.1.71139",
+        );
+        let ptr = create_client(&root, "_ptr_", "WowT.exe", "wowt", "12.1.7.71240");
+        let era = create_classic_client(&root, "_classic_era_", "wow_classic_era", "1.15.9.1");
+        let era_ptr = create_client(
+            &root,
+            "_classic_era_ptr_",
+            "WowClassicT.exe",
+            "wow_classic_era_ptr",
+            "2.5.6.70577",
+        );
+        let next = create_client(&root, "_next_", "Wow.exe", "wow_next", "5.5.4.70631");
+        let xptr = create_client(&root, "_xptr_", "WowT.exe", "wowxptr", "12.1.5.70000");
+        let retail = create_client(&root, "_retail_", "Wow.exe", "wow", "12.1.7.71240");
+        // Left out: Titan Reforged is on a version without rules, one folder doesn't say
+        // which product it holds, and one says a product the install doesn't list.
+        let titan = create_client(
+            &root,
+            "_classic_titan_",
+            "WowClassic.exe",
+            "wow_classic_titan",
+            "3.80.2.70522",
+        );
+        let silent = create_client(&root, "_silent_", "Wow.exe", "wow", "12.1.7.71240");
+        fs::remove_file(
+            silent
+                .ancestors()
+                .nth(2)
+                .expect("client")
+                .join(".flavor.info"),
+        )
+        .expect("remove");
+        let unlisted = create_client(&root, "_unlisted_", "Wow.exe", "wow_other", "1.0.0.1");
+        let game = root.join("World of Warcraft");
+        let table = fs::read_to_string(game.join(".build.info")).expect("read");
+        fs::write(
+            game.join(".build.info"),
+            table.replace("|wow_other\n", "|wow_gone\n"),
+        )
+        .expect("write");
+
+        let expected = vec![
+            retail.clone(),
+            era.clone(),
+            next.clone(),
+            ptr.clone(),
+            xptr.clone(),
+            classic_beta.clone(),
+            era_ptr.clone(),
+        ];
+        for addons in &expected {
+            assert_eq!(validate_addons_path(addons), Ok(()), "{}", addons.display());
+        }
+        assert_eq!(resolve_install_addons_paths(&game), expected);
+        assert_eq!(
+            resolve_install_addons_paths(&ptr.join("Details")),
+            vec![ptr]
+        );
+        let found = search_for_wow_installs(&root, || false, |_| {}).expect("search");
+        assert_eq!(found, expected);
+        for (addons, game) in [
+            (&classic_beta, GameFlavor::Forever),
+            (&era_ptr, GameFlavor::Tbc),
+            (&xptr, GameFlavor::Retail),
+            (&next, GameFlavor::Mists),
+        ] {
+            assert_eq!(GameFlavor::detect_from_path(addons), Some(game));
+        }
+
+        assert_eq!(
+            validate_addons_path(&titan),
+            Err(
+                "LemonUp doesn't support game version 3.80.2 yet. Update LemonUp, then try again."
+                    .to_string()
+            )
+        );
+        assert_eq!(unknown_game_version_at(&titan).as_deref(), Some("3.80.2"));
+        for addons in [&silent, &unlisted] {
+            assert_eq!(
+                validate_addons_path(addons),
+                Err(super::NOT_A_GAME_FOLDER.to_string()),
+                "{}",
+                addons.display()
+            );
+            assert_eq!(unknown_game_version_at(addons), None);
+        }
+    }
+
+    /// A test client that was never started is found by its test build of the game.
+    #[test]
+    fn a_test_client_never_started_is_found() {
+        let temp = tempdir().expect("tempdir");
+        let wow_root = temp.path().join("World of Warcraft");
+        fs::create_dir_all(wow_root.join("Data")).expect("create Data");
+        fs::write(wow_root.join(".build.info"), "build").expect("write .build.info");
+        let mut expected = Vec::new();
+        for (client, game) in [
+            ("_ptr_", "World of Warcraft Test.app"),
+            ("_classic_ptr_", "WowClassicT.exe"),
+        ] {
+            let client_dir = wow_root.join(client);
+            if game.ends_with(".app") {
+                fs::create_dir_all(client_dir.join(game).join("Contents")).expect("app");
+            } else {
+                fs::create_dir_all(&client_dir).expect("client");
+                fs::write(client_dir.join(game), "wow").expect("exe");
+            }
+            let addons = client_dir.join("Interface").join("AddOns");
+            assert_eq!(validate_addons_location(&addons), Ok(()), "{client}");
+            expected.push(addons);
+        }
+        assert_eq!(resolve_install_addons_paths(&wow_root), expected);
+
+        // A game's own folder holds no test build: one found there is not that game.
+        let retail = wow_root.join("_retail_");
+        fs::create_dir_all(&retail).expect("client");
+        fs::write(retail.join("WowT.exe"), "wow").expect("exe");
+        assert!(validate_addons_location(&retail.join("Interface").join("AddOns")).is_err());
     }
 
     #[test]
@@ -1000,7 +1143,7 @@ mod tests {
             create_classic_client(&root, "_anniversary_", "wow_anniversary", "2.5.6.1");
         let classic = create_classic_client(&root, "_classic_", "wow_classic", "5.5.4.1");
         let retail = create_wow_client(&root, "_retail_");
-        // A client LemonUp does not look after is left out.
+        // A folder nothing is known about is left out.
         create_wow_client(&root, "_classic_titan_");
 
         let result = search_for_wow_installs(&root, || false, |_| {}).expect("search");
@@ -1265,7 +1408,7 @@ mod tests {
         assert_eq!(resolve_install_addons_paths(&game), expected);
         let found = search_for_wow_installs(temp.path(), || false, |_| {}).expect("search");
         assert_eq!(found, expected);
-        assert_eq!(vec![spelled_as_on_disk(&addons)], expected);
+        assert_eq!(addons_dirs_in(&game), expected);
     }
 
     #[test]

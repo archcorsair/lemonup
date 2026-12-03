@@ -7694,6 +7694,7 @@ impl App {
                 let mut config = self.config_pane.draft.clone();
                 config.addon_dir = self.effective_addon_dir.clone();
                 self.onboarding = OnboardingState::from_config(config);
+                self.onboarding.from_the_list = true;
                 // The game versions of the install in use, the current one
                 // chosen. Without one, setup looks for the game again.
                 if let Some(current) = self.effective_addon_dir.clone() {
@@ -8949,7 +8950,11 @@ impl App {
     /// Setup was opened again from Settings, so quitting it goes back to
     /// the list rather than closing LemonUp.
     fn setup_is_rerun(&self) -> bool {
+        // The list Setup was opened from is there whatever happened to the game since:
+        // patched meanwhile to a version without rules, the folder no longer passes the
+        // check below, and what the list read about the version is from before.
         self.games.adding
+            || self.onboarding.from_the_list
             || self.unknown_game_version.is_some()
             || self.effective_addon_dir.as_deref().is_some_and(|path| {
                 validate_addons_path(path).is_ok() && !self.is_guarded_path(path)
@@ -8963,11 +8968,12 @@ impl App {
             // On a game version LemonUp has no rules for, the folder keeps the name of the
             // game it last ran: that is the game its addon list is for.
             Some(path) if self.unknown_game_version.is_some() => {
-                lemonup_core::profiles::game_name(GameFlavor::for_addons_dir(path)).to_string()
+                lemonup_core::profiles::game_name_at(path, GameFlavor::for_addons_dir(path))
             }
-            Some(path) => GameFlavor::detect_from_path(path)
-                .map_or("AddOns", lemonup_core::profiles::game_name)
-                .to_string(),
+            Some(path) => GameFlavor::detect_from_path(path).map_or_else(
+                || "AddOns".to_string(),
+                |game| lemonup_core::profiles::game_name_at(path, game),
+            ),
         }
     }
 
@@ -27431,6 +27437,288 @@ pick = "A Pick from TukUI."
             );
         }
 
+        /// A test client's folder at `client`, its install saying it runs `version` of
+        /// `product`. Every client made this way so far stays in the install's table.
+        fn test_client(root: &Path, client: &str, product: &str, version: &str) -> PathBuf {
+            let addons = install(root, client);
+            let wow = root.join("World of Warcraft");
+            std::fs::write(
+                wow.join(client).join(".flavor.info"),
+                format!("Product Flavor!STRING:0\n{product}\n"),
+            )
+            .expect("flavor info");
+            let table = std::fs::read_to_string(wow.join(".build.info"))
+                .unwrap_or_else(|_| "Active!DEC:1|Version!STRING:0|Product!STRING:0\n".to_string());
+            std::fs::write(
+                wow.join(".build.info"),
+                format!("{table}1|{version}|{product}\n"),
+            )
+            .expect("build info");
+            addons
+        }
+
+        /// Test clients are games of their own: Setup names each after the game it runs
+        /// now, with "PTR" or "Beta", and so do the question after Setup, the status line
+        /// and the header.
+        #[test]
+        fn setup_names_test_clients_after_their_game_and_sets_them_up_as_games() {
+            let run = first_run();
+            let root = run._temp.path();
+            let ptr = test_client(root, "_ptr_", "wowt", "12.1.7.71240");
+            let beta = test_client(root, "_classic_beta_", "wow_classic_beta", "1.60.1.71139");
+            let era_ptr = test_client(
+                root,
+                "_classic_era_ptr_",
+                "wow_classic_era_ptr",
+                "2.5.6.70577",
+            );
+            let mut app = setup_that_found(
+                &run,
+                vec![
+                    run.retail.clone(),
+                    ptr.clone(),
+                    beta.clone(),
+                    era_ptr.clone(),
+                ],
+            );
+            let OnboardingPhase::Found(found) = &app.onboarding.phase else {
+                panic!("found: {:?}", app.onboarding.phase);
+            };
+            assert_eq!(found.selected, 0, "the game, not a test client");
+
+            let named = [
+                ("Retail PTR", "_ptr_"),
+                ("WoW Forever Beta", "_classic_beta_"),
+                ("TBC Anniversary PTR", "_classic_era_ptr_"),
+            ];
+            for (width, height) in [(80, 24), (120, 36)] {
+                let rows = render_rows(&mut app, width, height);
+                let text = rows.join("\n");
+                assert!(rows.iter().any(|row| row.contains("▌ Retail ")), "{text}");
+                for (name, folder) in named {
+                    let row = rows
+                        .iter()
+                        .find(|row| row.contains(&format!(" {name} ")))
+                        .unwrap_or_else(|| panic!("no {name} at {width}:\n{text}"));
+                    assert!(row.contains("0 addons"), "{row}");
+                    assert!(row.contains(folder), "{row}");
+                }
+            }
+
+            finish_setup(&mut app);
+            for (width, height) in [(80, 24), (120, 36)] {
+                let shown = screen(&mut app, width, height);
+                assert!(shown.contains("Retail is set up."), "{shown}");
+                for (name, folder) in named {
+                    assert!(shown.contains(&format!("[ ] {name} ")), "{name}:\n{shown}");
+                    assert!(shown.contains(folder), "{folder}:\n{shown}");
+                }
+            }
+            press_key(&mut app, KeyCode::Char(' '));
+            press_key(&mut app, KeyCode::Down);
+            press_key(&mut app, KeyCode::Char(' '));
+            press_key(&mut app, KeyCode::Enter);
+
+            let ptr_config = saved_config(&run.roots, "ptr").expect("the PTR");
+            assert_eq!(ptr_config.addon_dir.as_deref(), Some(ptr.as_path()));
+            let beta_config = saved_config(&run.roots, "classic_beta").expect("the beta");
+            assert_eq!(beta_config.addon_dir.as_deref(), Some(beta.as_path()));
+            assert!(!profile_exists(&run.roots, "classic_era_ptr"), "not marked");
+            let (message, kind) = app.status_line_message().expect("a message");
+            assert_eq!(kind, StatusKind::Done);
+            assert!(
+                message.contains("Also set up Retail PTR and WoW Forever Beta. Press p to switch."),
+                "{message}"
+            );
+            // The whole line fits beside the list's position at 80 columns, at its longest.
+            app.dashboard = many_addons();
+            press_key(&mut app, KeyCode::End);
+            let rows = render_rows(&mut app, 80, 24);
+            assert!(
+                rows.iter()
+                    .any(|row| row.contains("Press p to switch.") && row.contains("120 of 120")),
+                "{}",
+                rows.join("\n")
+            );
+
+            let names = app
+                .games
+                .games
+                .iter()
+                .map(|game| game.display_name.as_str())
+                .collect::<Vec<_>>();
+            assert_eq!(names, ["Retail", "WoW Forever Beta", "Retail PTR"]);
+        }
+
+        /// With only test clients found, the first one is offered and nothing is set up
+        /// until it is chosen.
+        #[test]
+        fn setup_with_only_test_clients_offers_the_first_and_names_it() {
+            let run = first_run();
+            let root = run._temp.path();
+            let ptr = test_client(root, "_ptr_", "wowt", "12.1.7.71240");
+            let beta = test_client(root, "_classic_beta_", "wow_classic_beta", "1.60.1.71139");
+            let mut app = setup_that_found(&run, vec![ptr.clone(), beta]);
+            let OnboardingPhase::Found(found) = &app.onboarding.phase else {
+                panic!("found: {:?}", app.onboarding.phase);
+            };
+            assert_eq!(found.selected, 0);
+            assert_eq!(saved_config(&run.roots, DEFAULT_PROFILE), None);
+
+            finish_setup(&mut app);
+            let saved = saved_config(&run.roots, DEFAULT_PROFILE).expect("saved");
+            assert_eq!(saved.addon_dir.as_deref(), Some(ptr.as_path()));
+            for (width, height) in [(80, 24), (120, 36)] {
+                let shown = screen(&mut app, width, height);
+                assert!(shown.contains("Retail PTR is set up."), "{shown}");
+                assert!(shown.contains("[ ] WoW Forever Beta "), "{shown}");
+            }
+        }
+
+        /// With test clients an install has more games than Setup has rows at 80x24. Both
+        /// lists move with the cursor, and the words under "Set up another game?" are
+        /// left out rather than cut short.
+        #[test]
+        fn setups_lists_follow_the_cursor_through_more_games_than_fit() {
+            // Retail and `others` more games, Setup's search done.
+            let setup_with = |others: usize| {
+                let run = first_run();
+                let mut found = vec![run.retail.clone()];
+                for number in 1..=others {
+                    found.push(test_client(
+                        run._temp.path(),
+                        &format!("_game{number}_"),
+                        &format!("wow_game{number}"),
+                        "12.1.7.71240",
+                    ));
+                }
+                let app = setup_that_found(&run, found);
+                (run, app)
+            };
+            let (_run, mut app) = setup_with(13);
+            let cursor_row = |app: &mut App| {
+                let rows = render_rows(app, 80, 24);
+                rows.iter()
+                    .find(|row| row.starts_with("   ▌ "))
+                    .cloned()
+                    .unwrap_or_else(|| panic!("no cursor:\n{}", rows.join("\n")))
+            };
+            assert!(cursor_row(&mut app).contains("_retail_"));
+            for _ in 0..13 {
+                press_key(&mut app, KeyCode::Down);
+            }
+            assert!(cursor_row(&mut app).contains("_game13_"));
+            press_key(&mut app, KeyCode::Down);
+            assert!(cursor_row(&mut app).contains("Somewhere else…"));
+            for _ in 0..14 {
+                press_key(&mut app, KeyCode::Up);
+            }
+            assert!(cursor_row(&mut app).contains("_retail_"));
+
+            // Eleven other games leave one row under them at 80x24: not enough for the
+            // words that go there.
+            let (_run, mut app) = setup_with(11);
+            finish_setup(&mut app);
+            let shown = screen(&mut app, 80, 24);
+            assert!(shown.contains("_game11_"), "{shown}");
+            assert!(!shown.contains("Each game has its own"), "{shown}");
+            assert!(!shown.contains("You can also add a game later"), "{shown}");
+            // A taller window has room for them.
+            let shown = screen(&mut app, 120, 36);
+            assert!(
+                shown.contains("They share the Wago.io key and preferences you just chose."),
+                "{shown}"
+            );
+            assert!(shown.contains("press p on the addon list"), "{shown}");
+        }
+
+        /// Two test clients with long names don't fit the status line at 80 columns beside
+        /// the list's position, so they are counted. So is one that couldn't be set up.
+        #[test]
+        fn games_whose_names_dont_fit_the_status_line_are_counted() {
+            let run = first_run();
+            let root = run._temp.path();
+            let beta = test_client(root, "_classic_beta_", "wow_classic_beta", "1.60.1.71139");
+            let era_ptr = test_client(
+                root,
+                "_classic_era_ptr_",
+                "wow_classic_era_ptr",
+                "2.5.6.70577",
+            );
+            let mut app = setup_that_found(
+                &run,
+                vec![run.retail.clone(), beta.clone(), era_ptr.clone()],
+            );
+            finish_setup(&mut app);
+            press_key(&mut app, KeyCode::Char(' '));
+            press_key(&mut app, KeyCode::Down);
+            press_key(&mut app, KeyCode::Char(' '));
+            press_key(&mut app, KeyCode::Enter);
+
+            assert_eq!(app.games.games.len(), 3);
+            let (message, kind) = app.status_line_message().expect("a message");
+            assert_eq!(kind, StatusKind::Done);
+            assert!(
+                message.contains("Also set up 2 games. Press p to switch."),
+                "{message}"
+            );
+            // The header of a test client's list names it as Setup did.
+            press_key(&mut app, KeyCode::Char('p'));
+            press_key(&mut app, KeyCode::Down);
+            press_key(&mut app, KeyCode::Down);
+            press_key(&mut app, KeyCode::Enter);
+            assert_eq!(app.runtime.profile_name, "classic_era_ptr");
+            for (width, height) in [(80, 24), (120, 36)] {
+                let rows = render_rows(&mut app, width, height);
+                assert!(
+                    rows[0].contains(" TBC Anniversary PTR "),
+                    "{}",
+                    rows.join("\n")
+                );
+            }
+            // So does the list of its backups, on as many rows as the sentence needs.
+            app.apply(AppAction::SetDetailMode(DetailMode::Backup));
+            for (width, height) in [(80, 24), (120, 36)] {
+                let rows = render_rows(&mut app, width, height);
+                let words = rows
+                    .iter()
+                    .flat_map(|row| row.split_whitespace())
+                    .filter(|word| *word != "│")
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                assert!(
+                    words.contains("addon setups for TBC Anniversary PTR (the game's WTF folder)."),
+                    "{}",
+                    rows.join("\n")
+                );
+            }
+
+            let run = first_run();
+            let era_ptr = test_client(
+                run._temp.path(),
+                "_classic_era_ptr_",
+                "wow_classic_era_ptr",
+                "2.5.6.70577",
+            );
+            let mut app = setup_that_found(&run, vec![run.retail.clone(), era_ptr.clone()]);
+            finish_setup(&mut app);
+            press_key(&mut app, KeyCode::Char(' '));
+            // Its AddOns folder is gone and can't be made again.
+            let interface = era_ptr.parent().expect("Interface");
+            std::fs::remove_dir_all(interface).expect("remove Interface");
+            std::fs::write(interface, "not a folder").expect("a file in its place");
+            press_key(&mut app, KeyCode::Enter);
+
+            let (message, kind) = app.status_line_message().expect("a message");
+            assert_eq!(kind, StatusKind::Problem);
+            assert!(
+                message.starts_with(
+                    "LemonUp couldn't set up a game (add it later with p). TBC Anniversary PTR: "
+                ),
+                "{message}"
+            );
+        }
+
         #[test]
         fn more_than_two_games_set_up_are_counted_not_named() {
             let run = first_run();
@@ -28938,6 +29226,32 @@ pick = "A Pick from TukUI."
             assert_eq!(app.unknown_game_version, None);
         }
 
+        /// Setup is open, from a list on a version LemonUp knows, when the game is patched to
+        /// one it doesn't. The list is still there: leaving Setup goes back to it, where the
+        /// next look says the version.
+        #[test]
+        fn setup_goes_back_to_the_list_of_a_game_patched_while_setup_is_open() {
+            let games = games(false);
+            let (profile, _anniversary) = anniversary_game(&games);
+            let mut app = open_app(&games, &profile);
+            assert_eq!(app.unknown_game_version, None);
+
+            app.apply(AppAction::ReenterOnboarding);
+            anniversary_version(games._temp.path(), "6.0.1.65000");
+            assert_eq!(app.unknown_game_version, None);
+            assert!(app.setup_is_rerun());
+            assert_eq!(
+                app.update(AppMessage::OnboardingQuitConfirmed),
+                vec![AppAction::LeaveOnboarding]
+            );
+
+            app.apply(AppAction::LeaveOnboarding);
+            assert_eq!(app.shell_mode, ShellMode::Dashboard);
+            app.apply(AppAction::ReloadIfStateChanged);
+            app.apply(AppAction::ReloadIfStateChanged);
+            assert_eq!(app.unknown_game_version.as_deref(), Some("6.0.1"));
+        }
+
         /// Switching to a game on a version without rules opens its list the same way.
         #[test]
         fn switching_to_a_game_on_a_version_without_rules_opens_its_list() {
@@ -29093,6 +29407,45 @@ pick = "A Pick from TukUI."
             assert_eq!(noted(), Some(GameFlavor::Wrath));
             let rows = StateDatabase::read_addons(&state_db_file).expect("rows");
             assert!(rows.iter().all(|row| row.flavor == GameFlavor::Wrath));
+        }
+
+        /// A test client patched to a version without rules is held like any other game,
+        /// under the name of the game it last ran.
+        #[test]
+        fn a_test_client_on_a_version_without_rules_is_held_under_its_name() {
+            let games = games(false);
+            let root = games._temp.path();
+            let era_ptr = test_client(
+                root,
+                "_classic_era_ptr_",
+                "wow_classic_era_ptr",
+                "2.5.6.70577",
+            );
+            let created = lemonup_core::profiles::create_profile(&games.roots, &era_ptr, None)
+                .expect("create the PTR");
+            StateDatabase::open(&created.paths.state_db_file)
+                .expect("db")
+                .upsert_addon(&linked("Linked", "1.0", "2.0", true))
+                .expect("upsert");
+            let profile = created.paths.profile;
+            assert_eq!(profile, "classic_era_ptr");
+            // LemonUp saw the folder run TBC, which is not its usual game.
+            drop(open_app(&games, &profile));
+
+            std::fs::write(
+                root.join("World of Warcraft").join(".build.info"),
+                "Active!DEC:1|Version!STRING:0|Product!STRING:0\n\
+                 1|6.0.1.80000|wow_classic_era_ptr\n",
+            )
+            .expect("build info");
+            let mut app = open_app(&games, &profile);
+            assert_eq!(app.shell_mode, ShellMode::Dashboard);
+            assert_eq!(app.unknown_game_version.as_deref(), Some("6.0.1"));
+            assert_eq!(app.game_client_label(), "TBC Anniversary PTR");
+            for (width, height) in [(80, 24), (120, 36)] {
+                let shown = screen(&mut app, width, height);
+                assert!(shown.contains(UNKNOWN_VERSION), "{shown}");
+            }
         }
 
         /// Setup says why a typed folder of a game on a version without rules can't be
