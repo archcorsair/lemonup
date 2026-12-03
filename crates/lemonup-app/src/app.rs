@@ -9530,6 +9530,9 @@ async fn run_transfer_import_task(
     input_path: &Path,
     wago_api_key: Option<String>,
 ) -> std::result::Result<TransferImportOutcome, String> {
+    // Said before anything is read or downloaded: the game may have been patched since
+    // enter was pressed.
+    lemonup_core::refuse_unknown_game_version(addon_dir)?;
     let transfer = parse_import_file(input_path).map_err(|error| error.to_string())?;
     let mut database = StateDatabase::open(state_db_file).map_err(|error| error.to_string())?;
     let tracked = database.list_addons().map_err(|error| error.to_string())?;
@@ -9746,6 +9749,14 @@ fn run_held_updates_task(
         .iter()
         .map(|update| (update.folder.clone(), update.name.clone()))
         .collect();
+    // The question may have been open when the game was patched to a version LemonUp
+    // has no rules for: none of the updates is placed.
+    if let Err(error) = lemonup_core::refuse_unknown_game_version(addon_dir) {
+        for update in updates {
+            update.discard();
+        }
+        return Err(error);
+    }
     let run = match StateDatabase::open(state_db_file) {
         Ok(mut database) => apply_held_updates(&mut database, addon_dir, updates),
         Err(error) => {
@@ -28981,8 +28992,8 @@ pick = "A Pick from TukUI."
         }
 
         /// The game was patched to a version without rules between a key press and the job
-        /// it started, or while Find was open. The job says so before it does anything
-        /// else, also when it would have had nothing to ask a source.
+        /// it started, or while Find or a question was open. The job says so before it
+        /// does anything else, also when it would have had nothing to ask a source.
         #[tokio::test]
         async fn a_job_started_as_the_game_is_patched_stops_before_anything_else() {
             const REFUSAL: &str =
@@ -28993,6 +29004,10 @@ pick = "A Pick from TukUI."
             let state_db_file = temp.path().join("state.sqlite");
             let database = StateDatabase::open(&state_db_file).expect("db");
             database.bind_addon_dir(&anniversary).expect("bind");
+            // Game settings an update would back up first.
+            let wtf = temp.path().join("World of Warcraft/_anniversary_/WTF");
+            std::fs::create_dir_all(&wtf).expect("WTF");
+            std::fs::write(wtf.join("Config.wtf"), "SET x \"1\"\n").expect("settings");
             anniversary_version(temp.path(), "6.0.1.65000");
 
             let checked = crate::app::run_dashboard_check_task(
@@ -29024,11 +29039,30 @@ pick = "A Pick from TukUI."
                 |_| {},
             )
             .await;
+            assert!(!backup_dir.exists(), "nothing is backed up for it");
             let Err(error) = updated else {
                 panic!("updated on a game version without rules");
             };
             assert_eq!(error, REFUSAL);
-            assert!(!backup_dir.exists(), "nothing is backed up for it either");
+
+            // Updates that waited on a question, and an addon list read from a file.
+            let Err(error) =
+                crate::app::run_held_updates_task(&state_db_file, &anniversary, Vec::new())
+            else {
+                panic!("placed held updates on a game version without rules");
+            };
+            assert_eq!(error, REFUSAL);
+            let imported = crate::app::run_transfer_import_task(
+                &state_db_file,
+                &anniversary,
+                &temp.path().join("addons.json"),
+                None,
+            )
+            .await;
+            let Err(error) = imported else {
+                panic!("imported on a game version without rules");
+            };
+            assert_eq!(error, REFUSAL);
 
             let Err(error) =
                 crate::app::find_sheet::link_found(&state_db_file, &anniversary, &[], &[])
