@@ -1544,10 +1544,7 @@ pub(crate) fn determine_update_status(addon: &AddonRecord) -> (UpdateStatus, Opt
 
 /// [`determine_update_status`] for an addon in an AddOns folder that runs `game`, which is
 /// the row's own game once a scan has seen it there.
-pub(crate) fn update_status_in_game(
-    addon: &AddonRecord,
-    game: GameFlavor,
-) -> (UpdateStatus, Option<String>) {
+fn update_status_in_game(addon: &AddonRecord, game: GameFlavor) -> (UpdateStatus, Option<String>) {
     if addon.source == lemonup_core::SourceKind::Manual {
         return (
             UpdateStatus::Unknown,
