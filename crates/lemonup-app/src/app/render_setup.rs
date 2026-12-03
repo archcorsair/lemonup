@@ -37,6 +37,28 @@ fn preview_addons() -> [(&'static str, PictureId); 3] {
     ]
 }
 
+/// The names of the found games as Setup lists them, and the width of their column: the
+/// game each folder runs, with "PTR" or "Beta" for a test client. The column is `usual`
+/// wide, or wider for a longer name ("TBC Anniversary PTR").
+fn setup_game_names(installs: &[FoundInstall], usual: usize) -> (Vec<String>, usize) {
+    let names = installs
+        .iter()
+        .map(|install| {
+            GameFlavor::detect_from_path(&install.addons_dir).map_or_else(
+                || "AddOns".to_string(),
+                |game| lemonup_core::profiles::game_name_at(&install.addons_dir, game),
+            )
+        })
+        .collect::<Vec<_>>();
+    let width = names
+        .iter()
+        .map(|name| name.chars().count() + 1)
+        .max()
+        .unwrap_or(0)
+        .max(usual);
+    (names, width)
+}
+
 impl App {
     pub(super) fn draw_setup_frame(&mut self, frame: &mut Frame<'_>) {
         let roles = self.ui_theme.roles;
@@ -117,7 +139,7 @@ impl App {
             "─".repeat(usize::from(width)),
             Style::default().fg(roles.dim),
         ));
-        let (title, body) = self.setup_page(width);
+        let (title, mut body) = self.setup_page(width);
         let mut lines = self.setup_header_lines(width);
         lines.push(Line::from(""));
         lines.push(self.setup_stepper_line());
@@ -136,8 +158,23 @@ impl App {
             .saturating_sub(lines.len())
             .saturating_sub(usize::from(BOTTOM_ROWS));
         // More games than the page has rows: the list moves so the cursor's row shows.
-        let above = (self.onboarding.more_games.as_ref())
-            .map_or(0, |more| (more.selected + 1).saturating_sub(space));
+        let cursor = match (&self.onboarding.more_games, &self.onboarding.phase) {
+            (Some(more), _) => {
+                // The words under a list that leaves them no room are left out rather
+                // than cut in the middle of a sentence.
+                if body.len() > space {
+                    body.truncate(more.installs.len());
+                }
+                Some(more.selected)
+            }
+            (None, OnboardingPhase::Found(found))
+                if self.onboarding.step == OnboardingStep::FindGame =>
+            {
+                Some(found.selected)
+            }
+            _ => None,
+        };
+        let above = cursor.map_or(0, |row| (row + 1).saturating_sub(space));
         lines.extend(body.into_iter().skip(above).take(space));
         let filled = usize::from(height.saturating_sub(BOTTOM_ROWS));
         while lines.len() < filled {
@@ -391,6 +428,7 @@ impl App {
         let roles = self.ui_theme.roles;
         let wide = width >= WIDE_FRAME_MIN_WIDTH;
         let (name_width, gap) = if wide { (18, 6) } else { (16, 4) };
+        let (names, name_width) = setup_game_names(&more.installs, name_width);
         let count_width = more
             .installs
             .iter()
@@ -404,8 +442,7 @@ impl App {
         for (index, install) in more.installs.iter().enumerate() {
             let selected = more.selected == index;
             let marked = more.marked.get(index).copied().unwrap_or(false);
-            let name = GameFlavor::detect_from_path(&install.addons_dir)
-                .map_or("AddOns", lemonup_core::profiles::game_name);
+            let name = &names[index];
             let game_dir = install
                 .addons_dir
                 .ancestors()
@@ -456,6 +493,7 @@ impl App {
         let roles = self.ui_theme.roles;
         let wide = width >= WIDE_FRAME_MIN_WIDTH;
         let (name_width, gap) = if wide { (18, 6) } else { (16, 4) };
+        let (names, name_width) = setup_game_names(&found.installs, name_width);
         let count_width = found
             .installs
             .iter()
@@ -468,8 +506,7 @@ impl App {
         for (index, install) in found.installs.iter().enumerate() {
             let selected = found.selected == index;
             let guarded = self.is_guarded_path(&install.addons_dir);
-            let client = GameFlavor::detect_from_path(&install.addons_dir)
-                .map_or("AddOns", lemonup_core::profiles::game_name);
+            let client = &names[index];
             let game_dir = install
                 .addons_dir
                 .ancestors()

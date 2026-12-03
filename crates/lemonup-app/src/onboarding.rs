@@ -219,6 +219,8 @@ pub struct OnboardingState {
     pub problem: Option<String>,
     /// The usual install places were checked this time.
     pub checked_usual_places: bool,
+    /// Setup was opened from the addon list, which is still there to go back to.
+    pub from_the_list: bool,
 }
 
 /// Debug output never shows the Wago.io key in the key box.
@@ -237,6 +239,7 @@ impl std::fmt::Debug for OnboardingState {
             .field("quit_question", &self.quit_question)
             .field("problem", &self.problem)
             .field("checked_usual_places", &self.checked_usual_places)
+            .field("from_the_list", &self.from_the_list)
             .finish()
     }
 }
@@ -265,6 +268,7 @@ impl OnboardingState {
             quit_question: false,
             problem: None,
             checked_usual_places: false,
+            from_the_list: false,
         }
     }
 

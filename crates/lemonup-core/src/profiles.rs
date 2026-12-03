@@ -9,7 +9,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use crate::client::Client;
+use crate::client::{client_folder_name, test_client_label};
 use crate::config::{AppConfig, ConfigLoad, ConfigStore};
 use crate::domain::GameFlavor;
 use crate::error::LemonupError;
@@ -33,12 +33,23 @@ pub fn game_name(flavor: GameFlavor) -> &'static str {
     }
 }
 
+/// The name of the game in the AddOns folder at `addon_dir` as users see it: the game it
+/// runs, and "PTR", "PTR 2" or "Beta" after it for a test client ("Retail PTR",
+/// "MoP Classic PTR", "WoW Forever Beta").
+pub fn game_name_at(addon_dir: &Path, flavor: GameFlavor) -> String {
+    let game = game_name(flavor);
+    match client_folder_name(addon_dir).and_then(|folder| test_client_label(&folder)) {
+        Some(test) => format!("{game} {test}"),
+        None => game.to_string(),
+    }
+}
+
 /// The profile name a new game gets unless the caller gives one: its client folder without
-/// the underscores around it (`retail`, `forever`, `classic_era`, `anniversary`, `classic`).
-/// The name follows the folder, not the game, so it stays right when the folder moves to
-/// another expansion.
-pub fn profile_name_for(addon_dir: &Path) -> Option<&'static str> {
-    Client::of_addons_dir(addon_dir).map(|client| client.folder.trim_matches('_'))
+/// the underscores around it (`retail`, `forever`, `classic_era`, `anniversary`, `classic`,
+/// `ptr`). The name follows the folder, not the game, so it stays right when the folder
+/// moves to another expansion.
+pub fn profile_name_for(addon_dir: &Path) -> Option<String> {
+    client_folder_name(addon_dir).map(|folder| folder.trim_matches('_').to_string())
 }
 
 /// One profile as the list of games shows it.
@@ -143,20 +154,28 @@ pub fn list_profiles(roots: &ProfileRoots) -> crate::Result<Vec<ProfileSummary>>
         });
     }
 
-    let flavors = summaries
+    // A test client is a game of its own: "Retail PTR" beside "Retail" needs no profile
+    // name to tell them apart.
+    let game_names = summaries
         .iter()
-        .map(|summary| summary.flavor)
+        .map(|summary| {
+            let flavor = summary.flavor?;
+            Some(match summary.addon_dir.as_deref() {
+                Some(addon_dir) => game_name_at(addon_dir, flavor),
+                None => game_name(flavor).to_string(),
+            })
+        })
         .collect::<Vec<_>>();
-    for summary in &mut summaries {
-        if let Some(flavor) = summary.flavor {
-            let same_version = flavors
+    for (summary, game) in summaries.iter_mut().zip(&game_names) {
+        if let Some(game) = game {
+            let same_name = game_names
                 .iter()
-                .filter(|other| **other == Some(flavor))
+                .filter(|other| other.as_ref() == Some(game))
                 .count();
-            summary.display_name = if same_version > 1 {
-                format!("{} ({})", game_name(flavor), summary.name)
+            summary.display_name = if same_name > 1 {
+                format!("{game} ({})", summary.name)
             } else {
-                game_name(flavor).to_string()
+                game.clone()
             };
         }
     }
@@ -261,9 +280,7 @@ pub fn create_profile(
     let flavor = GameFlavor::detect_from_path(&addon_dir).ok_or_else(not_a_game)?;
     let name = match name {
         Some(name) => name.to_string(),
-        None => profile_name_for(&addon_dir)
-            .ok_or_else(not_a_game)?
-            .to_string(),
+        None => profile_name_for(&addon_dir).ok_or_else(not_a_game)?,
     };
     let paths = roots.paths(&name)?;
     if name == DEFAULT_PROFILE
@@ -442,8 +459,8 @@ mod tests {
     use tempfile::tempdir;
 
     use super::{
-        ProfileError, create_profile, list_profiles, profile_name_for, remember_last_used,
-        remove_profile, tui_profile,
+        ProfileError, create_profile, game_name_at, list_profiles, profile_name_for,
+        remember_last_used, remove_profile, tui_profile,
     };
     use crate::config::{AppConfig, ConfigLoad, ConfigStore, ThemeMode};
     use crate::domain::{AddonKind, AddonRecord, GameFlavor, SourceKind};
@@ -578,7 +595,7 @@ mod tests {
         assert_eq!(shown(), "Cata Classic");
         build_info("5.5.4.66000");
         assert_eq!(shown(), "MoP Classic");
-        assert_eq!(profile_name_for(&classic), Some("classic"));
+        assert_eq!(profile_name_for(&classic).as_deref(), Some("classic"));
     }
 
     #[test]
@@ -617,6 +634,65 @@ mod tests {
             .map(|summary| summary.display_name)
             .collect::<Vec<_>>();
         assert_eq!(names, ["Retail (default)", "Retail (ptr)"]);
+    }
+
+    /// A test client is a game of its own: it is named after the game it runs with "PTR",
+    /// "PTR 2" or "Beta" after it, and its profile after its folder.
+    #[test]
+    fn test_clients_are_named_after_their_game_and_their_folder() {
+        let temp = tempdir().expect("tempdir");
+        let roots = test_roots(temp.path());
+        set_up_default(&roots, &install(temp.path(), "_retail_"), 0);
+        for (client, profile) in [
+            ("_ptr_", "ptr"),
+            ("_xptr_", "xptr"),
+            ("_beta_", "beta"),
+            ("_classic_ptr_", "classic_ptr"),
+            ("_classic_era_ptr_", "classic_era_ptr"),
+        ] {
+            let created =
+                create_profile(&roots, &install(temp.path(), client), None).expect("create");
+            assert_eq!(created.paths.profile, profile);
+        }
+
+        let rows = list_profiles(&roots)
+            .expect("list")
+            .into_iter()
+            .map(|summary| (summary.name, summary.display_name))
+            .collect::<Vec<_>>();
+        let row = |name: &str, shown: &str| (name.to_string(), shown.to_string());
+        // "Retail" and "Retail PTR" are told apart by name, so neither adds its profile.
+        assert_eq!(
+            rows,
+            [
+                row("default", "Retail"),
+                row("beta", "Retail Beta"),
+                row("classic_era_ptr", "Classic Era PTR"),
+                row("classic_ptr", "MoP Classic PTR"),
+                row("ptr", "Retail PTR"),
+                row("xptr", "Retail PTR 2"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_test_client_is_named_after_the_game_it_runs_now() {
+        let at = |client: &str| Path::new("/wow").join(client).join("Interface/AddOns");
+        for (client, game, name) in [
+            ("_classic_beta_", GameFlavor::Forever, "WoW Forever Beta"),
+            ("_classic_beta_", GameFlavor::Mists, "MoP Classic Beta"),
+            ("_classic_era_ptr_", GameFlavor::Tbc, "TBC Anniversary PTR"),
+            ("_PTR_", GameFlavor::Retail, "Retail PTR"),
+            ("_retail_", GameFlavor::Retail, "Retail"),
+            // A folder added later is named by its game alone.
+            ("_next_", GameFlavor::Retail, "Retail"),
+        ] {
+            assert_eq!(game_name_at(&at(client), game), name, "{client}");
+        }
+        assert_eq!(
+            game_name_at(Path::new("/somewhere/AddOns"), GameFlavor::Retail),
+            "Retail"
+        );
     }
 
     #[test]

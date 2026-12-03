@@ -11,6 +11,11 @@
 //! When those can't be read, the folder counts as the game it last ran (see
 //! [`remember_last_known_game`]), or as its usual game when LemonUp never saw it run one.
 //! `_retail_` and `_forever_` always run their own game, so nothing is read for them.
+//!
+//! Test clients (`_ptr_`, `_classic_beta_`, ...) are client folders like any other, and get
+//! reused for another game more often. A folder LemonUp doesn't know by name is taken too,
+//! when it is named as client folders are and its install reports a version with rules, so
+//! a folder Blizzard adds later needs no new LemonUp.
 
 use std::fs;
 use std::io::Read;
@@ -20,7 +25,7 @@ use std::sync::Mutex;
 use crate::domain::GameFlavor;
 use crate::paths::same_addons_folder;
 
-/// A client folder LemonUp manages.
+/// A client folder LemonUp knows by name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Client {
     /// The folder's name in the install (`_classic_era_`).
@@ -31,7 +36,7 @@ pub struct Client {
     usual: GameFlavor,
 }
 
-/// The client folders LemonUp manages, in the order Setup lists and picks them.
+/// The games' own client folders, in the order Setup lists and picks them.
 pub const CLIENTS: [Client; 5] = [
     Client {
         folder: "_retail_",
@@ -60,38 +65,130 @@ pub const CLIENTS: [Client; 5] = [
     },
 ];
 
+/// The test clients LemonUp knows by name, in the order Setup lists them, after the games.
+/// Their product and usual game only stand in when the install doesn't say.
+const TEST_CLIENTS: [Client; 6] = [
+    Client {
+        folder: "_ptr_",
+        product: "wowt",
+        usual: GameFlavor::Retail,
+    },
+    Client {
+        folder: "_xptr_",
+        product: "wowxptr",
+        usual: GameFlavor::Retail,
+    },
+    Client {
+        folder: "_beta_",
+        product: "wow_beta",
+        usual: GameFlavor::Retail,
+    },
+    Client {
+        folder: "_classic_ptr_",
+        product: "wow_classic_ptr",
+        usual: GameFlavor::Mists,
+    },
+    Client {
+        folder: "_classic_beta_",
+        product: "wow_classic_beta",
+        usual: GameFlavor::Mists,
+    },
+    Client {
+        folder: "_classic_era_ptr_",
+        product: "wow_classic_era_ptr",
+        usual: GameFlavor::ClassicEra,
+    },
+];
+
 impl Client {
     /// The client whose folder is named `name`, in any case.
     pub fn named(name: &str) -> Option<&'static Self> {
         CLIENTS
             .iter()
+            .chain(&TEST_CLIENTS)
             .find(|client| client.folder.eq_ignore_ascii_case(name))
     }
 
-    /// The client an AddOns path belongs to. The client folder is the AddOns directory's
-    /// grandparent (`<client>/Interface/AddOns`); only that component is considered, never
-    /// other parts of the path.
-    pub fn of_addons_dir(addons_dir: &Path) -> Option<&'static Self> {
-        let rendered = addons_dir.to_string_lossy();
-        let folder = rendered
-            .split(['/', '\\'])
-            .filter(|part| !part.is_empty())
-            .rev()
-            .nth(2)?;
-        Self::named(folder)
-    }
-
     /// Whether the folder's game can change with a patch. Such a folder's version is read
-    /// from the install.
+    /// from the install. Only the Retail and WoW Forever folders always run their own game.
     fn changes_game(&self) -> bool {
-        changes_with_patches(self.usual)
+        !matches!(self.folder, "_retail_" | "_forever_")
     }
 }
 
-/// Whether `game` is one a client folder moves on from with patches: the Classic games. A
-/// Retail or WoW Forever folder always runs that game, so nothing needs to remember it.
-pub(crate) fn changes_with_patches(game: GameFlavor) -> bool {
-    !matches!(game, GameFlavor::Retail | GameFlavor::Forever)
+/// Whether `name` is named as client folders are: underscores around letters, digits and
+/// single underscores (`_retail_`, `_classic_era_ptr_`).
+pub fn is_client_folder_name(name: &str) -> bool {
+    let Some(inner) = name
+        .strip_prefix('_')
+        .and_then(|rest| rest.strip_suffix('_'))
+    else {
+        return false;
+    };
+    !inner.is_empty()
+        && inner.len() <= 40
+        && inner
+            .split('_')
+            .all(|word| !word.is_empty() && word.chars().all(|value| value.is_ascii_alphanumeric()))
+}
+
+/// The name of the client folder an AddOns path is in (`_classic_era_`), in lower case,
+/// when it is named as client folders are. The client folder is the AddOns directory's
+/// grandparent (`<client>/Interface/AddOns`); only that component is considered, never
+/// other parts of the path.
+pub fn client_folder_name(addons_dir: &Path) -> Option<String> {
+    let rendered = addons_dir.to_string_lossy();
+    let folder = rendered
+        .split(['/', '\\'])
+        .filter(|part| !part.is_empty())
+        .rev()
+        .nth(2)?;
+    is_client_folder_name(folder).then(|| folder.to_ascii_lowercase())
+}
+
+/// What a test client's folder adds to its game's name: "PTR", "PTR 2" or "Beta", by the
+/// words of the folder's name (`_ptr_`, `_classic_era_ptr_`, `_xptr_`, `_classic_beta_`).
+/// `None` for a game's own folder.
+pub fn test_client_label(folder: &str) -> Option<&'static str> {
+    folder
+        .to_ascii_lowercase()
+        .split('_')
+        .find_map(|word| match word {
+            "ptr" => Some("PTR"),
+            "xptr" => Some("PTR 2"),
+            "beta" => Some("Beta"),
+            _ => None,
+        })
+}
+
+/// Where Setup lists the AddOns folder at `addons_dir` among those of every install it
+/// found: 0 for a game's own folder, 1 for a folder LemonUp doesn't know by name, 2 for a
+/// test client (see [`setup_order`]).
+pub(crate) fn setup_group(addons_dir: &Path) -> u8 {
+    client_folder_name(addons_dir).map_or(1, |folder| setup_order(&folder).0)
+}
+
+/// Whether the client folder an AddOns path is in can move to another game with a patch:
+/// every client folder but Retail's and WoW Forever's own. The addon list of such a folder
+/// remembers the game it last ran.
+pub(crate) fn folder_changes_game(addons_dir: &Path) -> bool {
+    client_folder_name(addons_dir)
+        .is_some_and(|folder| Client::named(&folder).is_none_or(Client::changes_game))
+}
+
+/// Where Setup lists the client folder named `folder`: the games' own folders first, in
+/// their order, then folders LemonUp doesn't know by name, then test clients. Setup's first
+/// pick is the first one listed, so it is never a test client while the install has a game.
+pub(crate) fn setup_order(folder: &str) -> (u8, usize, String) {
+    let folder = folder.to_ascii_lowercase();
+    let place = |clients: &[Client]| clients.iter().position(|client| client.folder == folder);
+    if let Some(index) = place(&CLIENTS) {
+        return (0, index, folder);
+    }
+    if test_client_label(&folder).is_none() {
+        return (1, 0, folder);
+    }
+    (2, place(&TEST_CLIENTS).unwrap_or(usize::MAX), folder)
 }
 
 /// What an AddOns path's install says about the game it belongs to.
@@ -116,26 +213,31 @@ pub enum GameDetection {
 /// can't be read, the folder counts as the game it last ran, or as its usual game, and a
 /// version without rules reported earlier in this run still holds. Never fails.
 pub fn detect_game(addons_dir: &Path) -> GameDetection {
-    let Some(client) = Client::of_addons_dir(addons_dir) else {
+    let Some(folder) = client_folder_name(addons_dir) else {
         return GameDetection::NotAClient;
     };
-    if !client.changes_game() {
+    let client = Client::named(&folder);
+    if let Some(client) = client.filter(|client| !client.changes_game()) {
         return GameDetection::Supported(client.usual);
     }
-    let stand_in = || last_known_game(addons_dir).unwrap_or(client.usual);
+    // A folder LemonUp doesn't know by name has no usual game.
+    let stand_in = || last_known_game(addons_dir).or(client.map(|client| client.usual));
     let Some(version) = installed_version(addons_dir, client) else {
         // The install can't say right now, as while a patch is being written. A version
         // without rules that it reported earlier in this run still holds: a failed read
         // never makes the folder a game LemonUp may work on.
-        return match last_unknown_version(addons_dir) {
-            Some(version) => GameDetection::Unsupported {
+        return match (last_unknown_version(addons_dir), stand_in()) {
+            (Some(version), counts_as) => GameDetection::Unsupported {
                 version,
-                counts_as: stand_in(),
+                counts_as: counts_as.unwrap_or(GameFlavor::Retail),
             },
-            None => GameDetection::Supported(stand_in()),
+            (None, Some(game)) => GameDetection::Supported(game),
+            // Nothing says this folder is a game: not its name, its install or its list.
+            (None, None) => GameDetection::NotAClient,
         };
     };
-    match classic_flavor_for_version(version.major, version.minor) {
+    let stand_in = || stand_in().unwrap_or(GameFlavor::Retail);
+    match game_for_version(client, version.major, version.minor) {
         Some(flavor) => {
             // What the install said now stands in for the rest of this run, should it stop
             // saying.
@@ -157,9 +259,12 @@ pub fn detect_game(addons_dir: &Path) -> GameDetection {
 /// nothing was read: a folder whose game never changes, install files that are missing or
 /// can't be read, or a version LemonUp has no rules for.
 pub fn game_the_install_reports(addons_dir: &Path) -> Option<GameFlavor> {
-    let client = Client::of_addons_dir(addons_dir).filter(|client| client.changes_game())?;
+    if !folder_changes_game(addons_dir) {
+        return None;
+    }
+    let client = client_folder_name(addons_dir).and_then(|folder| Client::named(&folder));
     let version = installed_version(addons_dir, client)?;
-    classic_flavor_for_version(version.major, version.minor)
+    game_for_version(client, version.major, version.minor)
 }
 
 /// The game each AddOns folder last ran, as its addon list recorded it. Kept for this run
@@ -256,13 +361,32 @@ fn classic_flavor_for_version(major: u32, minor: u32) -> Option<GameFlavor> {
     }
 }
 
-/// The version of the product in `addons_dir`'s client folder, when the install says.
-fn installed_version(addons_dir: &Path, client: &Client) -> Option<InstalledVersion> {
+/// The game that runs version `major.minor` in the folder of `client` (`None` for a folder
+/// LemonUp doesn't know by name). A Classic game's own folder only ever runs a Classic
+/// game. A test client or an unknown folder may also run WoW Forever (1.60 and later within
+/// 1.x) or Retail (12 and later: Retail today and its next patch or expansion, which the
+/// Retail rules cover).
+fn game_for_version(client: Option<&Client>, major: u32, minor: u32) -> Option<GameFlavor> {
+    let classic = classic_flavor_for_version(major, minor);
+    if classic.is_some() || client.is_some_and(|client| CLIENTS.contains(client)) {
+        return classic;
+    }
+    match major {
+        1 if minor >= 60 => Some(GameFlavor::Forever),
+        12.. => Some(GameFlavor::Retail),
+        _ => None,
+    }
+}
+
+/// The version of the product in `addons_dir`'s client folder, when the install says. The
+/// product is the one the folder's `.flavor.info` names, else the one `client` usually
+/// holds; a folder LemonUp doesn't know by name has only the first.
+fn installed_version(addons_dir: &Path, client: Option<&Client>) -> Option<InstalledVersion> {
     let client_dir = addons_dir.parent()?.parent()?;
     let install_dir = client_dir.parent()?;
     let product = read_small_file(&client_dir.join(".flavor.info"))
         .and_then(|text| parse_flavor_info(&text))
-        .unwrap_or_else(|| client.product.to_string());
+        .or_else(|| client.map(|client| client.product.to_string()))?;
     let build_info = read_small_file(&install_dir.join(".build.info"))?;
     parse_build_info_version(&build_info, &product)
 }
@@ -387,23 +511,45 @@ enum GameFile {
     App,
 }
 
-/// Whether a file or folder name in a client folder is the game itself, in any case. For
-/// Retail and WoW Forever that is `Wow.exe`, its 64-bit or Arm build (Windows and Wine), or
-/// `World of Warcraft.app` (macOS). A Classic client (`classic`) may also hold
-/// `WowClassic.exe`, its builds, or `World of Warcraft Classic.app`. Launchers and other
-/// tools don't count.
-fn game_file(name: &str, classic: bool) -> Option<GameFile> {
+/// Which builds of the game a client folder may hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Builds {
+    /// Retail's and WoW Forever's own folders: `Wow.exe`, `World of Warcraft.app`.
+    Mainline,
+    /// A Classic game's own folder: those, or `WowClassic.exe`,
+    /// `World of Warcraft Classic.app`.
+    Classic,
+    /// A test client, or a folder LemonUp doesn't know by name: any of those, or a test
+    /// build (`WowT.exe`, `WowClassicB.exe`, `World of Warcraft Classic Test.app`).
+    Any,
+}
+
+/// Whether a file or folder name in a client folder is the game itself, in any case: an
+/// executable of one of `builds` or its 64-bit or Arm build (Windows and Wine), or its app
+/// (macOS). Launchers and other tools don't count.
+fn game_file(name: &str, builds: Builds) -> Option<GameFile> {
     let name = name.to_ascii_lowercase();
+    let classic = builds != Builds::Mainline;
+    let test = builds == Builds::Any;
     if let Some(stem) = name.strip_suffix(".exe") {
         let stem = stem
             .strip_suffix("-arm64")
             .or_else(|| stem.strip_suffix("arm64"))
             .or_else(|| stem.strip_suffix("-64"))
             .unwrap_or(stem);
+        let stem = match stem.strip_suffix(['t', 'b']) {
+            Some(live) if test => live,
+            _ => stem,
+        };
         return (stem == "wow" || (classic && stem == "wowclassic"))
             .then_some(GameFile::Executable);
     }
     let stem = name.strip_suffix(".app")?;
+    let stem = [" public test", " test", " beta"]
+        .into_iter()
+        .filter(|_| test)
+        .find_map(|kind| stem.strip_suffix(kind))
+        .unwrap_or(stem);
     (stem == "world of warcraft" || (classic && stem == "world of warcraft classic"))
         .then_some(GameFile::App)
 }
@@ -411,10 +557,14 @@ fn game_file(name: &str, classic: bool) -> Option<GameFile> {
 /// How many entries of the client folder `client_dir` are the game itself, by the rules of
 /// the client the folder is named for. Zero when the folder can't be read.
 pub(crate) fn game_files_in(client_dir: &Path) -> usize {
-    let classic = client_dir
+    let client = client_dir
         .file_name()
-        .and_then(|name| Client::named(&name.to_string_lossy()))
-        .is_some_and(Client::changes_game);
+        .and_then(|name| Client::named(&name.to_string_lossy()));
+    let builds = match client {
+        Some(client) if !client.changes_game() => Builds::Mainline,
+        Some(client) if CLIENTS.contains(client) => Builds::Classic,
+        _ => Builds::Any,
+    };
     let Ok(entries) = fs::read_dir(client_dir) else {
         return 0;
     };
@@ -422,13 +572,32 @@ pub(crate) fn game_files_in(client_dir: &Path) -> usize {
         .flatten()
         .filter(|entry| {
             let path = entry.path();
-            match game_file(&entry.file_name().to_string_lossy(), classic) {
+            match game_file(&entry.file_name().to_string_lossy(), builds) {
                 Some(GameFile::Executable) => path.is_file(),
                 Some(GameFile::App) => path.is_dir(),
                 None => false,
             }
         })
         .count()
+}
+
+/// The client folders right inside the install folder `install`, in the order Setup lists
+/// them (see [`setup_order`]), spelled as they are on disk. Links are not followed. Empty
+/// when the folder can't be read.
+pub(crate) fn client_dirs_in(install: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(install) else {
+        return Vec::new();
+    };
+    let mut found = entries
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            is_client_folder_name(&name).then(|| (setup_order(&name), entry.path()))
+        })
+        .collect::<Vec<_>>();
+    found.sort();
+    found.into_iter().map(|(_, path)| path).collect()
 }
 
 #[cfg(test)]
@@ -439,8 +608,9 @@ mod tests {
     use tempfile::tempdir;
 
     use super::{
-        Client, GameDetection, GameFile, detect_game, game_file, game_files_in,
-        parse_build_info_version, parse_flavor_info,
+        Builds, GameDetection, GameFile, client_dirs_in, client_folder_name, detect_game,
+        game_file, game_files_in, game_the_install_reports, is_client_folder_name,
+        parse_build_info_version, parse_flavor_info, test_client_label,
     };
     use crate::domain::GameFlavor;
 
@@ -487,24 +657,251 @@ mod tests {
             ("/g/_classic_/Interface/AddOns/", "_classic_"),
             ("/g/_Classic_Era_/Interface/AddOns", "_classic_era_"),
             ("/g/_anniversary_/Interface/AddOns", "_anniversary_"),
+            // Test clients, and folders LemonUp doesn't know by name.
+            ("/x/_classic_ptr_/Interface/AddOns", "_classic_ptr_"),
+            ("/x/_XPTR_/Interface/AddOns", "_xptr_"),
+            ("/x/_classic_titan_/Interface/AddOns", "_classic_titan_"),
+            ("/x/_game2_/Interface/AddOns", "_game2_"),
         ] {
             assert_eq!(
-                Client::of_addons_dir(Path::new(path)).map(|client| client.folder),
+                client_folder_name(Path::new(path)).as_deref(),
                 Some(folder),
                 "{path}"
             );
         }
-        // Only the AddOns folder's grandparent counts, and only a folder LemonUp manages.
+        // Only the AddOns folder's grandparent counts, and only a folder named as client
+        // folders are.
         for path in [
             "/x/_forever_/stuff/Interface/AddOns",
             "/x/_retail_/Interface/AddOns/Sub",
-            "/x/_classic_ptr_/Interface/AddOns",
-            "/x/_classic_titan_/Interface/AddOns",
             "/tmp/sandbox/Interface/AddOns",
+            "/x/retail/Interface/AddOns",
+            "/x/_retail/Interface/AddOns",
+            "/x/__/Interface/AddOns",
+            "/x/___/Interface/AddOns",
+            "/x/__pycache__/Interface/AddOns",
+            "/x/_my game_/Interface/AddOns",
+            "/x/_re.tail_/Interface/AddOns",
             "AddOns",
         ] {
-            assert_eq!(Client::of_addons_dir(Path::new(path)), None, "{path}");
+            assert_eq!(client_folder_name(Path::new(path)), None, "{path}");
         }
+        assert!(!is_client_folder_name(&format!("_{}_", "a".repeat(41))));
+        assert!(is_client_folder_name(&format!("_{}_", "a".repeat(40))));
+    }
+
+    #[test]
+    fn a_test_client_is_told_by_the_words_of_its_folder() {
+        for (folder, label) in [
+            ("_ptr_", Some("PTR")),
+            ("_xptr_", Some("PTR 2")),
+            ("_beta_", Some("Beta")),
+            ("_classic_ptr_", Some("PTR")),
+            ("_Classic_Beta_", Some("Beta")),
+            ("_classic_era_ptr_", Some("PTR")),
+            ("_anniversary_ptr_", Some("PTR")),
+            ("_cn_beta_", Some("Beta")),
+            ("_retail_", None),
+            ("_classic_era_", None),
+            ("_classic_titan_", None),
+            // Part of a word is not the word.
+            ("_alphabeta_", None),
+            ("_raptr_", None),
+        ] {
+            assert_eq!(test_client_label(folder), label, "{folder}");
+        }
+    }
+
+    /// A test client says which game it runs, like a Classic folder does: `_classic_beta_`
+    /// ran WoW Forever and `_classic_era_ptr_` The Burning Crusade when this was written.
+    #[test]
+    fn a_test_client_runs_the_game_its_install_reports() {
+        for (folder, product, version, game) in [
+            ("_ptr_", "wowt", "12.1.7.71240", GameFlavor::Retail),
+            ("_xptr_", "wowxptr", "12.0.0.70000", GameFlavor::Retail),
+            // The beta of the next Retail expansion is Retail.
+            ("_beta_", "wow_beta", "13.0.2.80000", GameFlavor::Retail),
+            (
+                "_classic_ptr_",
+                "wow_classic_ptr",
+                "5.5.4.70631",
+                GameFlavor::Mists,
+            ),
+            (
+                "_classic_beta_",
+                "wow_classic_beta",
+                "1.60.1.71139",
+                GameFlavor::Forever,
+            ),
+            (
+                "_classic_era_ptr_",
+                "wow_classic_era_ptr",
+                "2.5.6.70000",
+                GameFlavor::Tbc,
+            ),
+        ] {
+            let temp = tempdir().expect("tempdir");
+            // Without a `.flavor.info`, the folder's usual product is looked up.
+            for flavor_info in [Some(product), None] {
+                let addons = install(
+                    temp.path(),
+                    folder,
+                    flavor_info,
+                    &build_info(&[(product, version)]),
+                );
+                assert_eq!(
+                    detect_game(&addons),
+                    GameDetection::Supported(game),
+                    "{folder} {version}"
+                );
+                assert_eq!(game_the_install_reports(&addons), Some(game), "{folder}");
+                let _ = fs::remove_file(
+                    temp.path()
+                        .join("World of Warcraft")
+                        .join(folder)
+                        .join(".flavor.info"),
+                );
+            }
+        }
+    }
+
+    /// A test client on a version without rules is held like any other folder, and counts
+    /// as its usual game until LemonUp saw it run one.
+    #[test]
+    fn a_test_client_on_a_version_without_rules_is_not_supported() {
+        for (folder, product, version, text, usual) in [
+            (
+                "_classic_ptr_",
+                "wow_classic_ptr",
+                "6.0.1.80000",
+                "6.0.1",
+                GameFlavor::Mists,
+            ),
+            // Retail starts at 12: an older build left behind is not today's Retail.
+            (
+                "_ptr_",
+                "wowt",
+                "11.2.7.60000",
+                "11.2.7",
+                GameFlavor::Retail,
+            ),
+            (
+                "_classic_beta_",
+                "wow_classic_beta",
+                "3.80.2.70522",
+                "3.80.2",
+                GameFlavor::Mists,
+            ),
+        ] {
+            let temp = tempdir().expect("tempdir");
+            let addons = install(
+                temp.path(),
+                folder,
+                Some(product),
+                &build_info(&[(product, version)]),
+            );
+            assert_eq!(
+                detect_game(&addons),
+                GameDetection::Unsupported {
+                    version: text.to_string(),
+                    counts_as: usual,
+                },
+                "{folder} {version}"
+            );
+        }
+    }
+
+    /// A folder Blizzard adds later is taken when its install says which product it holds
+    /// and that product is on a version with rules. Nothing else makes it a game.
+    #[test]
+    fn a_folder_lemonup_doesnt_know_runs_the_game_its_install_reports() {
+        let temp = tempdir().expect("tempdir");
+        let info = build_info(&[
+            ("wow_next", "1.15.9.64000"),
+            ("wow_classic_titan", "3.80.2.70522"),
+        ]);
+        let next = install(temp.path(), "_next_", Some("wow_next"), &info);
+        assert_eq!(
+            detect_game(&next),
+            GameDetection::Supported(GameFlavor::ClassicEra)
+        );
+        assert_eq!(
+            game_the_install_reports(&next),
+            Some(GameFlavor::ClassicEra)
+        );
+
+        // Titan Reforged: a version without rules.
+        let titan = install(
+            temp.path(),
+            "_classic_titan_",
+            Some("wow_classic_titan"),
+            &info,
+        );
+        assert!(matches!(
+            detect_game(&titan),
+            GameDetection::Unsupported { version, .. } if version == "3.80.2"
+        ));
+
+        // No `.flavor.info`: nothing says which product the folder holds.
+        let bare = install(temp.path(), "_bare_", None, &info);
+        assert_eq!(detect_game(&bare), GameDetection::NotAClient);
+        // A product the install doesn't list.
+        let unlisted = install(temp.path(), "_unlisted_", Some("wow_gone"), &info);
+        assert_eq!(detect_game(&unlisted), GameDetection::NotAClient);
+    }
+
+    /// Setup lists the games first, in their order, then folders it doesn't know by name,
+    /// then test clients, so its first pick is never a test client while there is a game.
+    #[test]
+    fn client_folders_are_listed_games_first_and_test_clients_last() {
+        let temp = tempdir().expect("tempdir");
+        for folder in [
+            "_xptr_",
+            "_classic_era_ptr_",
+            "_Classic_Era_",
+            "_zeta_",
+            "_anniversary_ptr_",
+            "_ptr_",
+            "_retail_",
+            "_alpha_",
+            "_classic_",
+            "_forever_",
+            "_beta_",
+            "Data",
+            "_not a client_",
+            "Interface",
+        ] {
+            fs::create_dir_all(temp.path().join(folder)).expect("folder");
+        }
+        // A file is not a client folder.
+        fs::write(temp.path().join("_anniversary_"), b"").expect("file");
+
+        let listed = client_dirs_in(temp.path())
+            .iter()
+            .map(|path| {
+                path.file_name()
+                    .expect("name")
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            listed,
+            [
+                "_retail_",
+                "_forever_",
+                "_classic_",
+                "_Classic_Era_",
+                "_alpha_",
+                "_zeta_",
+                "_ptr_",
+                "_xptr_",
+                "_beta_",
+                "_classic_era_ptr_",
+                "_anniversary_ptr_",
+            ]
+        );
+        assert!(client_dirs_in(&temp.path().join("missing")).is_empty());
     }
 
     #[test]
@@ -515,6 +912,12 @@ mod tests {
             ("_classic_", GameFlavor::Mists),
             ("_anniversary_", GameFlavor::Tbc),
             ("_classic_era_", GameFlavor::ClassicEra),
+            ("_ptr_", GameFlavor::Retail),
+            ("_xptr_", GameFlavor::Retail),
+            ("_beta_", GameFlavor::Retail),
+            ("_classic_ptr_", GameFlavor::Mists),
+            ("_classic_beta_", GameFlavor::Mists),
+            ("_classic_era_ptr_", GameFlavor::ClassicEra),
         ] {
             let path = format!("/nowhere/World of Warcraft/{folder}/Interface/AddOns");
             assert_eq!(
@@ -523,8 +926,13 @@ mod tests {
                 "{folder}"
             );
         }
+        // A folder LemonUp doesn't know by name has no usual game.
         assert_eq!(
-            detect_game(Path::new("/nowhere/_ptr_/Interface/AddOns")),
+            detect_game(Path::new("/nowhere/_some_game_/Interface/AddOns")),
+            GameDetection::NotAClient
+        );
+        assert_eq!(
+            detect_game(Path::new("/nowhere/retail/Interface/AddOns")),
             GameDetection::NotAClient
         );
     }
@@ -938,26 +1346,43 @@ mod tests {
             "Wow-ARM64.exe",
             "WowArm64.exe",
         ] {
-            assert_eq!(game_file(name, false), Some(GameFile::Executable), "{name}");
-            assert_eq!(game_file(name, true), Some(GameFile::Executable), "{name}");
+            for builds in [Builds::Mainline, Builds::Classic, Builds::Any] {
+                assert_eq!(
+                    game_file(name, builds),
+                    Some(GameFile::Executable),
+                    "{name}"
+                );
+            }
         }
         for name in [
             "WowClassic.exe",
             "wowclassic-arm64.exe",
             "WowClassic-64.exe",
         ] {
-            assert_eq!(game_file(name, true), Some(GameFile::Executable), "{name}");
-            assert_eq!(game_file(name, false), None, "{name}");
+            assert_eq!(
+                game_file(name, Builds::Classic),
+                Some(GameFile::Executable),
+                "{name}"
+            );
+            assert_eq!(
+                game_file(name, Builds::Any),
+                Some(GameFile::Executable),
+                "{name}"
+            );
+            assert_eq!(game_file(name, Builds::Mainline), None, "{name}");
         }
         assert_eq!(
-            game_file("World of Warcraft.app", false),
+            game_file("World of Warcraft.app", Builds::Mainline),
             Some(GameFile::App)
         );
         assert_eq!(
-            game_file("world of warcraft classic.app", true),
+            game_file("world of warcraft classic.app", Builds::Classic),
             Some(GameFile::App)
         );
-        assert_eq!(game_file("World of Warcraft Classic.app", false), None);
+        assert_eq!(
+            game_file("World of Warcraft Classic.app", Builds::Mainline),
+            None
+        );
         for name in [
             "World of Warcraft Launcher.exe",
             "World of Warcraft Launcher.app",
@@ -970,7 +1395,63 @@ mod tests {
             "exe",
             "",
         ] {
-            assert_eq!(game_file(name, true), None, "{name}");
+            assert_eq!(game_file(name, Builds::Classic), None, "{name}");
+        }
+    }
+
+    /// A test client holds a test build of the game. A game's own folder doesn't: one found
+    /// there is not that game.
+    #[test]
+    fn test_builds_are_the_game_only_in_a_test_client() {
+        for name in [
+            "WowT.exe",
+            "WowB.exe",
+            "WowT-64.exe",
+            "WowB-arm64.exe",
+            "WowClassicT.exe",
+            "wowclassicb.exe",
+            "WowClassicT-arm64.exe",
+        ] {
+            assert_eq!(
+                game_file(name, Builds::Any),
+                Some(GameFile::Executable),
+                "{name}"
+            );
+            assert_eq!(game_file(name, Builds::Classic), None, "{name}");
+            assert_eq!(game_file(name, Builds::Mainline), None, "{name}");
+        }
+        for name in [
+            "World of Warcraft Test.app",
+            "World of Warcraft Beta.app",
+            "World of Warcraft Public Test.app",
+            "World of Warcraft Classic Test.app",
+            "world of warcraft classic beta.app",
+        ] {
+            assert_eq!(game_file(name, Builds::Any), Some(GameFile::App), "{name}");
+            assert_eq!(game_file(name, Builds::Classic), None, "{name}");
+        }
+        for name in [
+            "WowTT.exe",
+            "WowX.exe",
+            "WowVoiceProxyT.exe",
+            "World of Warcraft Launcher Test.app",
+            "World of Warcraft Test Beta.app",
+        ] {
+            assert_eq!(game_file(name, Builds::Any), None, "{name}");
+        }
+
+        let temp = tempdir().expect("tempdir");
+        for (folder, counts) in [
+            ("_ptr_", 1),
+            ("_classic_era_ptr_", 1),
+            ("_some_new_game_", 1),
+            ("_retail_", 0),
+            ("_classic_", 0),
+        ] {
+            let client_dir = temp.path().join(folder);
+            fs::create_dir_all(&client_dir).expect("client");
+            fs::write(client_dir.join("WowClassicT.exe"), b"").expect("exe");
+            assert_eq!(game_files_in(&client_dir), counts, "{folder}");
         }
     }
 

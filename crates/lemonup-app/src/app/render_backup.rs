@@ -63,8 +63,10 @@ impl App {
         let client = self
             .effective_addon_dir
             .as_deref()
-            .and_then(GameFlavor::detect_from_path)
-            .map(|flavor| format!(" for {}", lemonup_core::profiles::game_name(flavor)))
+            .and_then(|path| Some((path, GameFlavor::detect_from_path(path)?)))
+            .map(|(path, game)| {
+                format!(" for {}", lemonup_core::profiles::game_name_at(path, game))
+            })
             .unwrap_or_default();
         let keep = self.config_pane.draft.backup_retention;
         let policy = if self.config_pane.draft.backup_wtf {

@@ -142,6 +142,9 @@ games you want, or skip. Press `p` on the addon list to switch games or to add a
 another game finds the installs you haven't set up yet. In the same sheet, `x` removes a game
 you're not using from LemonUp after asking. Its addons, game settings and backups stay on disk.
 
+A PTR or Beta client is a game of its own, such as "Retail PTR". Setup lists it after your other
+games.
+
 Plain `lemonup` opens the game you used last. The header shows when another game has updates
 ready: while LemonUp is open it checks your other games in the background (Settings, "Check other
 games", from Off to every 3 days; once a day by default). It doesn't update them.

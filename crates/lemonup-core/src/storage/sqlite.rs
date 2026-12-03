@@ -180,9 +180,11 @@ impl StateDatabase {
     /// The AddOns folder this state was built from, or `None` for a database created
     /// before folder binding existed (callers adopt the profile's folder on first use).
     pub fn bound_addon_dir(&self) -> Result<Option<PathBuf>> {
-        let mut statement = self
-            .connection
-            .prepare("SELECT value FROM lemonup_meta WHERE key = ?1")?;
+        Self::bound_addon_dir_from(&self.connection)
+    }
+
+    fn bound_addon_dir_from(connection: &Connection) -> Result<Option<PathBuf>> {
+        let mut statement = connection.prepare("SELECT value FROM lemonup_meta WHERE key = ?1")?;
         let mut rows = statement.query([BOUND_ADDON_DIR_KEY])?;
         let value = rows
             .next()?
@@ -660,9 +662,12 @@ impl StateDatabase {
 
         // The rows now say this scan's game, so the note does too: a later run whose
         // install can't say counts the folder as the game its list was last scanned as.
-        // Nothing reads the note of a game whose folder never changes game.
+        // Nothing reads the note of a folder that never changes game: Retail's and WoW
+        // Forever's own. A test client's folder can run either of those games and move on.
         if let Some(scanned) = scanned_addons.first()
-            && crate::client::changes_with_patches(scanned.flavor)
+            && (!matches!(scanned.flavor, GameFlavor::Retail | GameFlavor::Forever)
+                || Self::bound_addon_dir_from(&tx)?
+                    .is_some_and(|bound| crate::client::folder_changes_game(&bound)))
         {
             Self::note_last_known_game(&tx, scanned.flavor)?;
         }
@@ -1866,6 +1871,37 @@ mod tests {
                 .expect("scan");
 
             assert_eq!(database.last_known_game().expect("read"), None, "{game:?}");
+        }
+    }
+
+    /// A test client's folder runs Retail today and WoW Forever or a Classic game after a
+    /// patch, so its scans note Retail and WoW Forever too. Retail's own folder notes nothing.
+    #[test]
+    fn a_scan_notes_retail_and_forever_for_a_folder_that_changes_game() {
+        for (client, noted) in [
+            ("_ptr_", true),
+            ("_classic_beta_", true),
+            ("_next_", true),
+            ("_retail_", false),
+            ("_forever_", false),
+        ] {
+            for game in [GameFlavor::Retail, GameFlavor::Forever] {
+                let temp = tempdir().expect("tempdir");
+                let addons = temp.path().join(client).join("Interface").join("AddOns");
+                let mut database =
+                    StateDatabase::open(temp.path().join("state.sqlite")).expect("open db");
+                database.bind_addon_dir(&addons).expect("bind");
+
+                database
+                    .reconcile_scanned_addons(&[scanned_for("Foo", game)])
+                    .expect("scan");
+
+                assert_eq!(
+                    database.last_known_game().expect("read"),
+                    noted.then_some(game),
+                    "{client} {game:?}"
+                );
+            }
         }
     }
 
