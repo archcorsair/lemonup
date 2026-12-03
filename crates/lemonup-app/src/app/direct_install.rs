@@ -559,6 +559,9 @@ pub(super) async fn run_direct_install_task(
     request: &DirectInstallRequest,
     replace_folders: &[String],
 ) -> std::result::Result<DirectInstallOutcome, SourceError> {
+    // Said before the source is asked or anything is downloaded: the game may have been
+    // patched while Install was open.
+    lemonup_core::refuse_unknown_game_version(addon_dir)?;
     let mut database = StateDatabase::open(state_db_file).map_err(|error| error.to_string())?;
     let (addon_name, parent_folder, warning) = match request.provider {
         DirectInstallProvider::Github => {

@@ -4188,10 +4188,44 @@ impl App {
     /// patched while LemonUp was open, to a version LemonUp has no rules for or back to
     /// one it knows.
     fn read_unknown_game_version(&mut self) {
+        // Setup is about another folder. What was read for the list it was opened from
+        // stands until the list is back, and a folder never set up has no list to hold.
+        if self.shell_mode != ShellMode::Dashboard {
+            return;
+        }
         self.unknown_game_version = self
             .effective_addon_dir
             .as_deref()
             .and_then(lemonup_core::unknown_game_version);
+        self.close_work_sheets_on_an_unknown_game_version();
+    }
+
+    /// Install and Find only install, find and link, and all of that waits while the
+    /// AddOns folder runs a game version LemonUp has no rules for. One of them that was
+    /// open when the game was patched closes once nothing of its own is running or asked,
+    /// and the list says why.
+    fn close_work_sheets_on_an_unknown_game_version(&mut self) {
+        let Some(text) = self.unknown_game_version_text() else {
+            return;
+        };
+        let busy = self.install_running()
+            || self.search_pane.batch.is_some()
+            || self.find.looking()
+            || self.find.linking
+            || !self.find.replacements.is_empty()
+            || self.active_question().is_some();
+        if busy {
+            return;
+        }
+        match self.dashboard.detail_mode {
+            DetailMode::Find => self.apply(AppAction::Find(FindAction::Close)),
+            DetailMode::Search | DetailMode::Install => {
+                self.apply(AppAction::SetDetailMode(DetailMode::Overview));
+            }
+            _ => return,
+        }
+        let note = self.dashboard_status_for(StatusKind::Note, DetailMode::Overview, &text);
+        self.apply(AppAction::SetStatus(note));
     }
 
     /// What the list says while the AddOns folder runs a game version LemonUp has no rules
@@ -7820,6 +7854,9 @@ impl App {
                         );
                         crate::github::use_saved_github_token(config.github_token.as_deref());
                         self.effective_addon_dir = Some(path.clone());
+                        // The list is this folder's from here on, not the one Setup was
+                        // opened from.
+                        self.unknown_game_version = lemonup_core::unknown_game_version(&path);
                         self.list_made_for = Some(path.clone());
                         let backup_store = backup_root(&self.data_dir);
                         if let Err(error) = adopt_legacy_backups(&backup_store, &path) {
@@ -9457,6 +9494,9 @@ async fn run_wago_install_task(
     request: PendingWagoInstallRequest,
     replace_folders: Option<Vec<String>>,
 ) -> std::result::Result<WagoInstallTaskOutcome, SourceError> {
+    // Said before Wago.io is asked or anything is downloaded: the game may have been
+    // patched while Install was open.
+    lemonup_core::refuse_unknown_game_version(addon_dir)?;
     let mut database = StateDatabase::open(state_db_file).map_err(|error| error.to_string())?;
     if replace_folders.is_none() {
         let inspection = inspect_wago_install_target(
@@ -28608,26 +28648,33 @@ pick = "A Pick from TukUI."
         const UNKNOWN_VERSION: &str =
             "LemonUp doesn't support game version 6.0.1 yet. Update LemonUp.";
 
-        /// The key line entries that check, install, find or update.
+        /// One of the keys that check, install, find or update.
+        fn is_work_key(code: KeyCode) -> bool {
+            matches!(code, KeyCode::Char('c' | 'C' | 'u' | 'U' | 'i' | 'f' | 'F'))
+        }
+
+        /// The key line entries one of those keys runs, whatever they are called.
         fn work_keys(app: &App, width: u16) -> Vec<String> {
-            use FooterHintId as Id;
             app.key_table(width)
                 .into_iter()
-                .filter(|hint| {
-                    matches!(
-                        hint.id,
-                        Some(
-                            Id::Check
-                                | Id::CheckAll
-                                | Id::Update
-                                | Id::UpdateAll
-                                | Id::Install
-                                | Id::FindOnline
-                                | Id::FindAll
-                        )
-                    )
+                .filter(|hint| hint.codes.iter().copied().any(is_work_key))
+                .map(|hint| format!("{} {}", hint.key, hint.label))
+                .collect()
+        }
+
+        /// The rows Help shows now, for the screen the app is on, that list one of those
+        /// keys.
+        fn work_help_rows(app: &App) -> Vec<&'static str> {
+            crate::app::keymap::help_page(app.current_help_context())
+                .sections()
+                .flat_map(|section| section.rows)
+                .filter(|row| app.help_row_applies(row.when))
+                .filter(|row| {
+                    row.keys.iter().any(|key| {
+                        is_work_key(key.code) && !key.modifiers.contains(KeyModifiers::CONTROL)
+                    })
                 })
-                .map(|hint| hint.label)
+                .map(|row| row.text)
                 .collect()
         }
 
@@ -28641,6 +28688,7 @@ pick = "A Pick from TukUI."
             let before = open_app(&games, &profile);
             assert_eq!(before.unknown_game_version, None);
             assert!(!work_keys(&before, 160).is_empty());
+            assert!(!work_help_rows(&before).is_empty());
 
             anniversary_version(games._temp.path(), "6.0.1.65000");
             let mut app = open_app(&games, &profile);
@@ -28667,6 +28715,7 @@ pick = "A Pick from TukUI."
                 press_key(&mut app, KeyCode::Enter);
                 assert_eq!(app.shell_ui.overlay.active, Some(OverlayKind::Inspect));
                 assert_eq!(work_keys(&app, width), Vec::<String>::new());
+                assert_eq!(work_help_rows(&app), Vec::<&str>::new());
                 // Details says it too, and names none of those keys. As a sheet it covers
                 // the header; docked, both show, and the narrow panel wraps the line.
                 let said = if app.details_docked() { 2 } else { 1 };
@@ -28695,6 +28744,7 @@ pick = "A Pick from TukUI."
                 assert!(!app.help_row_applies(when), "{when:?}");
             }
             assert!(app.help_row_applies(HelpWhen::UnknownGameVersion));
+            assert_eq!(work_help_rows(&app), Vec::<&str>::new());
             // Help's status words name `f` only while it finds anything.
             press_key(&mut app, KeyCode::Char('?'));
             let shown = screen(&mut app, 160, 60);
@@ -28733,6 +28783,21 @@ pick = "A Pick from TukUI."
             let shown = screen(&mut app, 80, 24);
             let notes = shown.matches(UNKNOWN_VERSION).count();
             assert_eq!(notes, 2, "the header and the status line:\n{shown}");
+            // Settings shows the note for its import row where the row is.
+            app.apply(AppAction::SetStatus(StatusMessage::cleared()));
+            app.shell_ui.status_flash = None;
+            press_key(&mut app, KeyCode::Char('s'));
+            assert_eq!(app.shell_ui.overlay.active, Some(OverlayKind::Config));
+            press_key(&mut app, KeyCode::Up);
+            let shown = screen(&mut app, 80, 24);
+            assert!(shown.contains("Import addon list from a file"), "{shown}");
+            assert!(!shown.contains("game version 6.0.1 yet"), "{shown}");
+            press_key(&mut app, KeyCode::Enter);
+            assert!(!app.import_running);
+            let shown = screen(&mut app, 80, 24);
+            assert!(shown.contains("game version 6.0.1 yet"), "{shown}");
+            press_key(&mut app, KeyCode::Esc);
+            assert_eq!(app.shell_ui.overlay.active, None);
 
             // Nothing is checked in the background either.
             let addon_dir = app.effective_addon_dir.clone().expect("addon dir");
@@ -28776,6 +28841,22 @@ pick = "A Pick from TukUI."
             assert!(!shown.contains("install your first addon"), "{shown}");
             assert_eq!(work_keys(&app, 80), Vec::<String>::new());
 
+            // A longer version number: at 80 columns the sentence stays whole and the
+            // count makes room for it.
+            anniversary_version(games._temp.path(), "10.10.1.65000");
+            app.apply(AppAction::ReplaceDashboardAddons(Vec::new()));
+            let long = "LemonUp doesn't support game version 10.10.1 yet. Update LemonUp.";
+            let shown = screen(&mut app, 80, 24);
+            assert!(shown.contains(long), "{shown}");
+            assert!(!shown.contains("No addons yet"), "{shown}");
+            let shown = screen(&mut app, 160, 40);
+            assert!(
+                shown.contains(&format!("No addons yet · {long}")),
+                "{shown}"
+            );
+            anniversary_version(games._temp.path(), "6.0.1.65000");
+            app.apply(AppAction::ReplaceDashboardAddons(Vec::new()));
+
             // With addons that are all Not linked, the welcome card and its `f` and `F`
             // stay away too.
             app.apply(AppAction::ReplaceDashboardAddons(vec![AddonRecord::new(
@@ -28806,9 +28887,14 @@ pick = "A Pick from TukUI."
             ConfigStore::for_profile(&paths)
                 .write_config(&config)
                 .expect("write config");
-            let app = open_app(&games, "anniversary");
+            let mut app = open_app(&games, "anniversary");
             assert_eq!(app.shell_mode, ShellMode::Onboarding);
             assert_eq!(app.unknown_game_version, None);
+            // Setup has no list to hold, whatever is read while it is open: leaving it
+            // still closes LemonUp.
+            app.apply(AppAction::ReplaceDashboardAddons(Vec::new()));
+            assert_eq!(app.unknown_game_version, None);
+            assert!(!app.setup_is_rerun());
 
             let Err(error) = App::bootstrap(
                 games.roots.paths("other").expect("paths"),
@@ -28822,6 +28908,34 @@ pick = "A Pick from TukUI."
                     .contains("reason: LemonUp doesn't support game version 6.0.1 yet."),
                 "{error}"
             );
+        }
+
+        /// Setup opened from such a list goes back to it, and once Setup has moved the
+        /// list to another folder, what was read for the old one no longer holds.
+        #[test]
+        fn setup_for_another_folder_ends_the_wait() {
+            let games = games(false);
+            let (profile, _anniversary) = anniversary_game(&games);
+            anniversary_version(games._temp.path(), "6.0.1.65000");
+            let mut app = open_app(&games, &profile);
+            assert_eq!(app.unknown_game_version.as_deref(), Some("6.0.1"));
+
+            app.apply(AppAction::ReenterOnboarding);
+            assert_eq!(app.shell_mode, ShellMode::Onboarding);
+            app.apply(AppAction::ReplaceDashboardAddons(Vec::new()));
+            assert!(app.setup_is_rerun());
+
+            let era = install(games._temp.path(), "_classic_era_");
+            let mut config = app.config_pane.draft.clone();
+            config.addon_dir = Some(era);
+            app.apply(AppAction::SaveOnboardingConfig(config));
+            assert_eq!(
+                app.shell_mode,
+                ShellMode::Dashboard,
+                "{:?}",
+                app.onboarding.problem
+            );
+            assert_eq!(app.unknown_game_version, None);
         }
 
         /// Switching to a game on a version without rules opens its list the same way.
@@ -28893,6 +29007,92 @@ pick = "A Pick from TukUI."
             anniversary_version(games._temp.path(), "6.0.1.65000");
             app.apply(AppAction::ReloadIfStateChanged);
             assert_eq!(app.unknown_game_version.as_deref(), Some("6.0.1"));
+        }
+
+        /// Install and Find only do what waits on such a version. One that is open when
+        /// the game is patched closes once nothing of its own is running, and the list
+        /// says why. Find's lookup asks no source in between.
+        #[test]
+        fn install_and_find_close_when_the_game_is_patched_while_they_are_open() {
+            let games = games(false);
+            let (profile, anniversary) = anniversary_game(&games);
+            let mut app = open_app(&games, &profile);
+            // As `i` leaves it, without the suggestions it would fetch.
+            app.apply(AppAction::SetDetailMode(DetailMode::Search));
+            assert_eq!(app.shell_ui.overlay.active, Some(OverlayKind::Search));
+
+            anniversary_version(games._temp.path(), "6.0.1.65000");
+            app.apply(AppAction::ReloadIfStateChanged);
+            assert_eq!(app.dashboard.detail_mode, DetailMode::Overview);
+            assert_eq!(app.shell_ui.overlay.active, None);
+            let shown = screen(&mut app, 80, 24);
+            let notes = shown.matches(UNKNOWN_VERSION).count();
+            assert_eq!(notes, 2, "the header and the status line:\n{shown}");
+
+            // Find, with its lookup still running: it stays until the lookup ended.
+            anniversary_version(games._temp.path(), "2.5.5.65000");
+            app.apply(AppAction::ReloadIfStateChanged);
+            assert_eq!(app.unknown_game_version, None);
+            press_key(&mut app, KeyCode::Char('F'));
+            assert_eq!(app.dashboard.detail_mode, DetailMode::Find);
+            assert!(app.find.looking());
+            anniversary_version(games._temp.path(), "6.0.1.65000");
+            app.apply(AppAction::ReloadIfStateChanged);
+            assert_eq!(app.unknown_game_version.as_deref(), Some("6.0.1"));
+            assert_eq!(app.dashboard.detail_mode, DetailMode::Find);
+
+            // The lookup's first step says why, before a source is asked.
+            let read = crate::app::find_sheet::read_find_inputs(&app.state_db_file, &anniversary)
+                .map(|(rows, inputs)| Box::new(crate::app::find_sheet::FindRead { rows, inputs }));
+            let Err(error) = &read else {
+                panic!("read for a lookup on a game version without rules");
+            };
+            assert_eq!(
+                error,
+                "LemonUp doesn't support game version 6.0.1 yet. Update LemonUp, then try again."
+            );
+            let generation = app.find.generation;
+            send(
+                &mut app,
+                AppMessage::BackgroundTask(AppTaskEvent::Find(
+                    crate::app::find_sheet::FindTaskEvent::Read { generation, read },
+                )),
+            );
+            assert!(!app.find.looking());
+            app.apply(AppAction::ReloadIfStateChanged);
+            assert_eq!(app.dashboard.detail_mode, DetailMode::Overview);
+            assert_eq!(app.shell_ui.overlay.active, None);
+        }
+
+        /// A folder that moved on from its usual game before the unknown version keeps
+        /// the name of the game it last ran, and reading the folder again doesn't take it
+        /// back to its usual game.
+        #[test]
+        fn a_held_list_keeps_the_game_the_folder_last_ran() {
+            use lemonup_core::GameFlavor;
+            let games = games(false);
+            let (profile, anniversary) = anniversary_game(&games);
+            let state_db_file = games.roots.paths(&profile).expect("paths").state_db_file;
+            // TBC Anniversary moved on to Wrath, and LemonUp saw it.
+            anniversary_version(games._temp.path(), "3.4.5.65000");
+            drop(open_app(&games, &profile));
+            crate::app::sync_dashboard_state(&state_db_file, &anniversary).expect("scan");
+            let noted = || {
+                StateDatabase::open(&state_db_file)
+                    .expect("db")
+                    .last_known_game()
+                    .expect("read")
+            };
+            assert_eq!(noted(), Some(GameFlavor::Wrath));
+
+            anniversary_version(games._temp.path(), "6.0.1.65000");
+            let app = open_app(&games, &profile);
+            assert_eq!(app.unknown_game_version.as_deref(), Some("6.0.1"));
+            assert_eq!(app.game_client_label(), "Wrath Classic");
+            crate::app::sync_dashboard_state(&state_db_file, &anniversary).expect("scan");
+            assert_eq!(noted(), Some(GameFlavor::Wrath));
+            let rows = StateDatabase::read_addons(&state_db_file).expect("rows");
+            assert!(rows.iter().all(|row| row.flavor == GameFlavor::Wrath));
         }
 
         /// Setup says why a typed folder of a game on a version without rules can't be
@@ -29045,13 +29245,29 @@ pick = "A Pick from TukUI."
             };
             assert_eq!(error, REFUSAL);
 
-            // Updates that waited on a question, and an addon list read from a file.
+            // Updates that waited on a question (their kept packages go), and an addon
+            // list read from a file.
+            let tracked = linked("Linked", "1.0", "2.0", true);
+            let package = crate::update::HeldPackage::keep(b"zip", |_, _, _, _, _| {
+                panic!("nothing is placed on a game version without rules")
+            })
+            .expect("keep package");
+            let finished = crate::update::FinishedUpdate {
+                previous_version: None,
+                remote_version: None,
+                not_linked: Vec::new(),
+                warning: None,
+            };
+            let update = crate::update::HeldUpdate::new(&tracked, &anniversary, &finished, package);
+            let kept = update.package_path().to_path_buf();
+            assert!(kept.exists());
             let Err(error) =
-                crate::app::run_held_updates_task(&state_db_file, &anniversary, Vec::new())
+                crate::app::run_held_updates_task(&state_db_file, &anniversary, vec![update])
             else {
                 panic!("placed held updates on a game version without rules");
             };
             assert_eq!(error, REFUSAL);
+            assert!(!kept.exists(), "the kept package is removed");
             let imported = crate::app::run_transfer_import_task(
                 &state_db_file,
                 &anniversary,
@@ -29063,6 +29279,38 @@ pick = "A Pick from TukUI."
                 panic!("imported on a game version without rules");
             };
             assert_eq!(error, REFUSAL);
+
+            // An install started from an Install sheet that was still open.
+            let wago = crate::app::run_wago_install_task(
+                &state_db_file,
+                &anniversary,
+                "key",
+                crate::app::PendingWagoInstallRequest {
+                    target: "bagnon".to_string(),
+                    source: crate::app::WagoInstallSource::SearchResult,
+                },
+                None,
+            )
+            .await;
+            let Err(error) = wago else {
+                panic!("installed from Wago.io on a game version without rules");
+            };
+            assert!(error.to_string().contains(REFUSAL), "{error}");
+            let direct = crate::app::direct_install::run_direct_install_task(
+                &state_db_file,
+                &anniversary,
+                &crate::app::direct_install::DirectInstallRequest {
+                    provider: crate::app::direct_install::DirectInstallProvider::Github,
+                    target: "https://github.com/example/addon".to_string(),
+                    display: "example/addon".to_string(),
+                },
+                &[],
+            )
+            .await;
+            let Err(error) = direct else {
+                panic!("installed from a link on a game version without rules");
+            };
+            assert!(error.to_string().contains(REFUSAL), "{error}");
 
             let Err(error) =
                 crate::app::find_sheet::link_found(&state_db_file, &anniversary, &[], &[])

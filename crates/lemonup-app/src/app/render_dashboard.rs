@@ -714,6 +714,15 @@ impl App {
         let fits = |answer: &[Span], paused: &[Span]| {
             spans_width(&second) + spans_width(answer) + spans_width(paused) <= usize::from(width)
         };
+        // On a game version LemonUp has no rules for, the sentence about it is the line. No
+        // source is asked there, so a pause has nothing to say, and the count goes when the
+        // two don't fit (a longer version number at 80 columns).
+        if self.unknown_game_version.is_some() {
+            paused.clear();
+            if !fits(&answer, &paused) && answer.len() > 1 {
+                answer.drain(..answer.len() - 1);
+            }
+        }
         // Where all doesn't fit, the pause wins over "checked 5 min ago", then loses its time
         // (Details and the line a check ends with still say it).
         let checked = (self.dashboard.items.iter())

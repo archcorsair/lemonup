@@ -174,18 +174,16 @@ pub fn held_game_version(path: &Path) -> Option<String> {
 /// rules for it. Setup says so for a folder typed there, instead of quietly offering the
 /// install's other games.
 pub fn unknown_game_version_at(path: &Path) -> Option<String> {
+    // A folder with a client's name that doesn't hold the game is not one: a version folder
+    // an uninstall left behind, or a folder of that name inside a real client.
     let client_dir = path.ancestors().find(|folder| {
         folder.file_name().is_some_and(|name| {
             let name = name.to_string_lossy();
             CLIENT_FOLDERS
                 .iter()
                 .any(|client| name.eq_ignore_ascii_case(client))
-        })
+        }) && holds_the_game(folder)
     })?;
-    // A version folder left behind by an uninstall is not a game.
-    if !holds_the_game(client_dir) {
-        return None;
-    }
     unknown_game_version(&client_addons_dir(client_dir))
 }
 
@@ -930,7 +928,10 @@ mod tests {
         // The AddOns folder, the client folder, and any folder inside it.
         let wtf = client.join("WTF");
         fs::create_dir_all(&wtf).expect("create WTF");
-        for inside in [unknown.as_path(), client, wtf.as_path()] {
+        // A folder named like a client inside the real one doesn't hide it.
+        let nested = unknown.join("_classic_era_");
+        fs::create_dir_all(&nested).expect("create nested");
+        for inside in [unknown.as_path(), client, wtf.as_path(), nested.as_path()] {
             assert_eq!(
                 unknown_game_version_at(inside),
                 Some("6.0.1".to_string()),

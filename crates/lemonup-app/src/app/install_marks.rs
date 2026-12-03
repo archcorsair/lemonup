@@ -1333,10 +1333,15 @@ async fn run_install_run_task(
     stop: crate::install_run::StopAsked,
     mut on_event: impl FnMut(InstallEvent),
 ) -> InstallRunEnded {
-    let mut database = match lemonup_core::StateDatabase::open(state_db_file) {
+    // The game may have been patched to a version LemonUp has no rules for while Install
+    // was open: every addon fails with that before a source is asked.
+    let opened = lemonup_core::refuse_unknown_game_version(addon_dir).and_then(|()| {
+        lemonup_core::StateDatabase::open(state_db_file).map_err(|error| error.to_string())
+    });
+    let mut database = match opened {
         Ok(database) => database,
         Err(error) => {
-            let error = SourceError::from(error.to_string());
+            let error = SourceError::from(error);
             for target in targets {
                 on_event(InstallEvent::Finished {
                     id: target.id.clone(),
@@ -1892,6 +1897,62 @@ mod tests {
             })
             .collect();
         assert_eq!(failed, ["a", "b"]);
+    }
+
+    /// The game was patched to a version LemonUp has no rules for while Install was open.
+    /// Every addon of the run fails with that, before a source is asked.
+    #[tokio::test]
+    async fn a_run_fails_every_addon_on_a_game_version_without_rules() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let wow = temp.path().join("World of Warcraft");
+        let addon_dir = wow.join("_anniversary_").join("Interface").join("AddOns");
+        std::fs::create_dir_all(&addon_dir).expect("addons dir");
+        std::fs::write(
+            wow.join(".build.info"),
+            "Active!DEC:1|Version!STRING:0|Product!STRING:0\n1|6.0.1.65000|wow_anniversary\n",
+        )
+        .expect("build info");
+        let state_db_file = temp.path().join("state.sqlite");
+        drop(lemonup_core::StateDatabase::open(&state_db_file).expect("db"));
+        let targets = ["a", "b"].map(|id| InstallTarget {
+            id: id.to_string(),
+            from: InstallFrom::Wago {
+                target: id.to_string(),
+            },
+        });
+        let (_stop, stop_asked) = StopInstalls::new();
+        let mut events = Vec::new();
+
+        let ended = run_install_run_task(
+            &state_db_file,
+            &addon_dir,
+            &targets,
+            Some("key".to_string()),
+            stop_asked,
+            |event| events.push(event),
+        )
+        .await;
+        assert!(ended.held.take().is_empty());
+        assert_eq!(ended.list, None);
+        let failed: Vec<(&str, String)> = events
+            .iter()
+            .filter_map(|event| match event {
+                InstallEvent::Finished {
+                    id,
+                    result: InstallResult::Failed(error),
+                } => Some((id.as_str(), error.to_string())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(events.len(), 2, "nothing was started: {events:?}");
+        for (id, (failed, error)) in ["a", "b"].into_iter().zip(&failed) {
+            assert_eq!(*failed, id);
+            assert!(
+                error.contains("LemonUp doesn't support game version 6.0.1 yet"),
+                "{error}"
+            );
+        }
+        assert_eq!(failed.len(), 2);
     }
 
     #[tokio::test]

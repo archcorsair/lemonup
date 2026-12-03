@@ -2042,6 +2042,9 @@ pub(crate) fn read_find_inputs(
     state_db_file: &Path,
     addon_dir: &Path,
 ) -> std::result::Result<(Vec<AddonRecord>, FindInputs), String> {
+    // The first step of every lookup: no source is asked about a folder on a game version
+    // LemonUp has no rules for.
+    lemonup_core::refuse_unknown_game_version(addon_dir)?;
     let rows = StateDatabase::read_addons(state_db_file)
         .map_err(|error| format!("LemonUp couldn't read its list of your addons: {error}"))?;
     let flavor = GameFlavor::for_addons_dir(addon_dir);
