@@ -117,8 +117,10 @@ pub(crate) fn read_games(roots: &ProfileRoots, current: &str) -> Option<Vec<Game
                     .paths(&summary.name)
                     .ok()
                     .and_then(|paths| StateDatabase::read_addons(&paths.state_db_file).ok());
-                let (update_ready, last_checked) =
-                    addons.as_deref().map(update_counts).unwrap_or((None, None));
+                let (update_ready, last_checked) = addons
+                    .as_deref()
+                    .map(|addons| update_counts(addons, summary.flavor))
+                    .unwrap_or((None, None));
                 GameEntry {
                     profile: summary.name,
                     display_name: summary.display_name,
@@ -133,8 +135,13 @@ pub(crate) fn read_games(roots: &ProfileRoots, current: &str) -> Option<Vec<Game
 }
 
 /// How many addons have Update ready (`None` while none was checked), and
-/// when one was last checked.
-fn update_counts(addons: &[AddonRecord]) -> (Option<usize>, Option<OffsetDateTime>) {
+/// when one was last checked. `game` is the game the folder runs now, which
+/// the rows don't have yet when no scan has read the folder since it moved to
+/// a new expansion: files for the old game count as Update ready there too.
+fn update_counts(
+    addons: &[AddonRecord],
+    game: Option<GameFlavor>,
+) -> (Option<usize>, Option<OffsetDateTime>) {
     let last_checked = addons
         .iter()
         .filter_map(|addon| addon.last_checked_at)
@@ -143,7 +150,8 @@ fn update_counts(addons: &[AddonRecord]) -> (Option<usize>, Option<OffsetDateTim
         .iter()
         .filter(|addon| {
             addon.source != SourceKind::Manual
-                && crate::update::determine_update_status(addon).0 == UpdateStatus::UpdateAvailable
+                && crate::update::update_status_in_game(addon, game.unwrap_or(addon.flavor)).0
+                    == UpdateStatus::UpdateAvailable
         })
         .count();
     (last_checked.map(|_| ready), last_checked)

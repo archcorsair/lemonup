@@ -167,8 +167,16 @@ pub fn remember_last_known_game(addons_dir: &Path, game: GameFlavor) {
 /// taken when this run knows nothing of the folder yet, so a note from an earlier run never
 /// replaces a game the install reported in this one.
 pub fn assume_last_known_game(addons_dir: &Path, game: GameFlavor) {
-    if last_known_game(addons_dir).is_none() {
-        remember_last_known_game(addons_dir, game);
+    // Looked up and added under one lock, so a game the install reports on another thread
+    // in between is never replaced.
+    let mut games = LAST_KNOWN_GAMES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !games
+        .iter()
+        .any(|(known, _)| same_addons_folder(known, addons_dir))
+    {
+        games.push((addons_dir.to_path_buf(), game));
     }
 }
 

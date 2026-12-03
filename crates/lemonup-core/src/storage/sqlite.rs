@@ -47,39 +47,51 @@ impl StateDatabase {
     /// Reads the bound AddOns folder from the database at `path` without creating or
     /// modifying anything: a missing file (or one without binding metadata) is `None`.
     pub fn read_bound_addon_dir(path: &Path) -> Result<Option<PathBuf>> {
-        Ok(Self::read_meta_value(path, BOUND_ADDON_DIR_KEY)?.map(PathBuf::from))
+        let [bound] = Self::read_meta_values(path, [BOUND_ADDON_DIR_KEY])?;
+        Ok(bound.map(PathBuf::from))
     }
 
     /// Reads the game the bound AddOns folder last ran from the database at `path`, the same
     /// way: nothing is created or modified, and a missing file or note is `None`.
     pub fn read_last_known_game(path: &Path) -> Result<Option<GameFlavor>> {
-        let bound = Self::read_bound_addon_dir(path)?;
-        let note = Self::read_meta_value(path, LAST_KNOWN_GAME_KEY)?;
-        Ok(game_noted_for(note.as_deref(), bound.as_deref()))
+        let [bound, note] =
+            Self::read_meta_values(path, [BOUND_ADDON_DIR_KEY, LAST_KNOWN_GAME_KEY])?;
+        Ok(game_noted_for(
+            note.as_deref(),
+            bound.map(PathBuf::from).as_deref(),
+        ))
     }
 
-    fn read_meta_value(path: &Path, key: &str) -> Result<Option<String>> {
+    /// The metadata values of `keys` in the database at `path`, read on one connection.
+    fn read_meta_values<const N: usize>(
+        path: &Path,
+        keys: [&str; N],
+    ) -> Result<[Option<String>; N]> {
+        let mut values = std::array::from_fn(|_| None);
         if !path.is_file() {
-            return Ok(None);
+            return Ok(values);
         }
         let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         connection.busy_timeout(BUSY_TIMEOUT)?;
-        let value = connection.query_row(
-            "SELECT value FROM lemonup_meta WHERE key = ?1",
-            [key],
-            |row| row.get::<_, String>(0),
-        );
-        match value {
-            Ok(value) => Ok(Some(value)),
-            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-            // A database from before binding existed has no metadata table yet.
-            Err(rusqlite::Error::SqliteFailure(_, Some(message)))
-                if message.contains("no such table") =>
-            {
-                Ok(None)
-            }
-            Err(error) => Err(error.into()),
+        for (value, key) in values.iter_mut().zip(keys) {
+            let stored = connection.query_row(
+                "SELECT value FROM lemonup_meta WHERE key = ?1",
+                [key],
+                |row| row.get::<_, String>(0),
+            );
+            *value = match stored {
+                Ok(stored) => Some(stored),
+                Err(rusqlite::Error::QueryReturnedNoRows) => None,
+                // A database from before binding existed has no metadata table yet.
+                Err(rusqlite::Error::SqliteFailure(_, Some(message)))
+                    if message.contains("no such table") =>
+                {
+                    None
+                }
+                Err(error) => return Err(error.into()),
+            };
         }
+        Ok(values)
     }
 
     /// How many addons (not libraries) the database at `path` lists, read without creating
@@ -1520,8 +1532,6 @@ fn parse_addon_kind(value: &str) -> Option<AddonKind> {
     }
 }
 
-/// The stored value when this version could not parse it, warning once per column and value
-/// for the life of the process (the addon list is reloaded often).
 /// The game a `last_known_game` note (`<game key>`, a tab, the folder it was noted for)
 /// gives for the `bound` folder: none for a note about another folder.
 fn game_noted_for(note: Option<&str>, bound: Option<&Path>) -> Option<GameFlavor> {
@@ -1531,6 +1541,8 @@ fn game_noted_for(note: Option<&str>, bound: Option<&Path>) -> Option<GameFlavor
         .flatten()
 }
 
+/// The stored value when this version could not parse it, warning once per column and value
+/// for the life of the process (the addon list is reloaded often).
 fn unrecognized_value<T>(column: &'static str, parsed: Option<T>, stored: &str) -> Option<String> {
     if parsed.is_some() {
         return None;
