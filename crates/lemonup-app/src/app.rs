@@ -5165,7 +5165,8 @@ impl App {
                 KeyCode::Up | KeyCode::Char('k') => vec![AppMessage::OnboardingMoreGamePrevious],
                 KeyCode::Char(' ') => vec![AppMessage::OnboardingMoreGameToggle],
                 KeyCode::Enter => vec![AppMessage::OnboardingMoreGamesDone],
-                KeyCode::Esc => vec![AppMessage::OnboardingMoreGamesSkip],
+                // Setup is done by now, so `q` goes on to the addon list like esc.
+                KeyCode::Esc | KeyCode::Char('q') => vec![AppMessage::OnboardingMoreGamesSkip],
                 _ => vec![],
             };
         }
@@ -8084,7 +8085,17 @@ impl App {
                         summary.upserted_addons, summary.removed_addons
                     ),
                 );
-                if let Some(text) = scan_warning_text(&summary) {
+                // A game "Set up another game?" couldn't set up is said once, and this
+                // warning comes back with every scan: it waits while that message is up.
+                let keep_setup_problem = std::mem::take(&mut self.games.setup_problem_unread)
+                    && self
+                        .shell_ui
+                        .status_flash
+                        .as_ref()
+                        .is_some_and(|flash| flash.kind == StatusKind::Problem);
+                if let Some(text) = scan_warning_text(&summary)
+                    && !keep_setup_problem
+                {
                     self.shell_ui.status_flash = Some(StatusFlash {
                         text: truncate_text(&text, 160),
                         kind: StatusKind::Problem,
@@ -26895,9 +26906,12 @@ pick = "A Pick from TukUI."
         fn add_another_game_never_asks_to_set_up_more() {
             let run = first_run();
             let mut app = setup_that_found(&run, vec![run.retail.clone(), run.forever.clone()]);
+            app.onboarding.draft.addon_dir = Some(run.retail.clone());
             assert_eq!(app.more_games_to_offer(&run.retail).len(), 1);
+            assert!(app.setup_found_more_games());
             app.games.adding = true;
             assert!(app.more_games_to_offer(&run.retail).is_empty());
+            assert!(!app.setup_found_more_games());
         }
 
         #[test]
@@ -26955,7 +26969,6 @@ pick = "A Pick from TukUI."
                 }
             }
             for code in [
-                KeyCode::Char('q'),
                 KeyCode::Char('p'),
                 KeyCode::Char('y'),
                 KeyCode::Left,
@@ -27103,8 +27116,8 @@ pick = "A Pick from TukUI."
         }
 
         #[test]
-        fn esc_or_enter_with_nothing_marked_sets_up_only_the_first_game() {
-            for key in [KeyCode::Esc, KeyCode::Enter] {
+        fn esc_q_or_enter_with_nothing_marked_sets_up_only_the_first_game() {
+            for key in [KeyCode::Esc, KeyCode::Char('q'), KeyCode::Enter] {
                 let run = first_run();
                 let mut app = setup_that_found(&run, vec![run.retail.clone(), run.forever.clone()]);
                 finish_setup(&mut app);
@@ -27125,15 +27138,87 @@ pick = "A Pick from TukUI."
         }
 
         #[test]
-        fn esc_skips_the_games_that_were_marked() {
+        fn esc_and_q_skip_the_games_that_were_marked() {
+            for key in [KeyCode::Esc, KeyCode::Char('q')] {
+                let run = first_run();
+                let mut app = setup_that_found(&run, vec![run.retail.clone(), run.forever.clone()]);
+                finish_setup(&mut app);
+                press_key(&mut app, KeyCode::Char(' '));
+                press_key(&mut app, key);
+
+                // On the addon list, LemonUp still open.
+                assert_eq!(app.shell_mode, ShellMode::Dashboard, "{key:?}");
+                assert!(!app.quit_requested, "{key:?}");
+                assert!(!profile_exists(&run.roots, "forever"), "{key:?}");
+            }
+        }
+
+        /// The cursor of Setup's last step can stay on "Addon icons", whose preview
+        /// has pictures. They must not be drawn over the question that follows.
+        #[test]
+        fn set_up_another_game_has_no_preview_pictures_over_it() {
+            use ratatui::{Terminal, backend::TestBackend};
+            // The cells a picture is drawn in hold kitty's placeholder character.
+            let picture_cells = |app: &mut App| {
+                let mut terminal = Terminal::new(TestBackend::new(120, 30)).expect("terminal");
+                terminal.draw(|frame| app.draw(frame)).expect("draw");
+                (terminal.backend().buffer().content().iter())
+                    .filter(|cell| cell.symbol().contains('\u{10EEEE}'))
+                    .count()
+            };
             let run = first_run();
             let mut app = setup_that_found(&run, vec![run.retail.clone(), run.forever.clone()]);
-            finish_setup(&mut app);
-            press_key(&mut app, KeyCode::Char(' '));
-            press_key(&mut app, KeyCode::Esc);
+            app.pictures.assume_kitty();
+            to_last_step(&mut app);
+            app.onboarding.draft.addon_pictures = true;
+            while app.onboarding.preference != crate::onboarding::PreferenceField::AddonPictures {
+                press_key(&mut app, KeyCode::Down);
+            }
+            // The preview's ElvUI and Dungeon Journal pictures have arrived.
+            for id in [
+                crate::app::pictures::PictureId::Tukui("elvui".to_string()),
+                crate::app::pictures::PictureId::Wago("BKpE3yGE".to_string()),
+            ] {
+                app.pictures.assume_ready(&id);
+            }
+            assert!(picture_cells(&mut app) > 0, "the preview has pictures");
 
-            assert_eq!(app.shell_mode, ShellMode::Dashboard);
-            assert!(!profile_exists(&run.roots, "forever"));
+            press_key(&mut app, KeyCode::Enter);
+            assert!(app.onboarding.more_games.is_some());
+            assert_eq!(picture_cells(&mut app), 0);
+            let shown = screen(&mut app, 120, 30);
+            assert!(shown.contains("[ ] WoW Forever"), "{shown}");
+        }
+
+        #[test]
+        fn a_list_longer_than_the_page_keeps_the_cursors_row_on_it() {
+            let run = first_run();
+            let mut found = vec![run.retail.clone()];
+            // Fourteen more installs, each in a folder of its own.
+            for index in 0..14 {
+                let root = run._temp.path().join(format!("drive{index:02}"));
+                found.push(install(&root, "_classic_era_"));
+            }
+            let mut app = setup_that_found(&run, found);
+            finish_setup(&mut app);
+            assert_eq!(offered_names(&app).len(), 14);
+            let cursor_shows = |app: &mut App| {
+                let rows = render_rows(app, 80, 24);
+                assert_eq!(rows.len(), 24);
+                rows.iter().any(|row| row.contains("▌ [ ] Classic Era"))
+            };
+            // Down to the last game and back up: the cursor's row is always on the page.
+            for step in 0..28 {
+                assert!(cursor_shows(&mut app), "step {step}");
+                press_key(
+                    &mut app,
+                    if step < 14 {
+                        KeyCode::Down
+                    } else {
+                        KeyCode::Up
+                    },
+                );
+            }
         }
 
         #[test]
@@ -27181,6 +27266,67 @@ pick = "A Pick from TukUI."
                         .contains("LemonUp couldn't set up WoW Forever (add it later with p)")),
                 "{}",
                 rows.join("\n")
+            );
+        }
+
+        /// Runs what the background sends until the first game's addon list is read.
+        async fn until_scanned(app: &mut App) {
+            for _ in 0..1000 {
+                app.process_background_events();
+                if matches!(app.scan_state, ScanState::Succeeded { .. }) {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            panic!("the addon list was never read: {:?}", app.scan_state);
+        }
+
+        #[tokio::test]
+        async fn what_was_set_up_is_still_said_once_the_first_games_list_is_read() {
+            let run = first_run();
+            let mut app = setup_that_found(&run, vec![run.retail.clone(), run.forever.clone()]);
+            finish_setup(&mut app);
+            press_key(&mut app, KeyCode::Char(' '));
+            press_key(&mut app, KeyCode::Enter);
+            assert!(matches!(app.scan_state, ScanState::Running(_)));
+            until_scanned(&mut app).await;
+
+            let (message, kind) = app.status_line_message().expect("a message");
+            assert_eq!(kind, StatusKind::Done);
+            assert!(
+                message.contains("Also set up WoW Forever. Press p to switch."),
+                "{message}"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_game_that_cant_be_set_up_is_still_said_when_the_first_games_scan_warns() {
+            let run = first_run();
+            // Left by an update that was cut short: every scan of Retail warns about it.
+            std::fs::create_dir_all(run.retail.join(".lemonup-staging-old")).expect("leftover");
+            let mut app = setup_that_found(&run, vec![run.retail.clone(), run.forever.clone()]);
+            finish_setup(&mut app);
+            press_key(&mut app, KeyCode::Char(' '));
+            let client = run.forever.ancestors().nth(2).expect("_forever_");
+            std::fs::remove_dir_all(client).expect("remove the install");
+            press_key(&mut app, KeyCode::Enter);
+            until_scanned(&mut app).await;
+
+            let (message, kind) = app.status_line_message().expect("a message");
+            assert_eq!(kind, StatusKind::Problem);
+            assert!(
+                message.starts_with("LemonUp couldn't set up WoW Forever (add it later with p)."),
+                "{message}"
+            );
+
+            // The warning comes back with the next scan, and shows then.
+            app.apply(AppAction::StartAddonScan(run.retail.clone()));
+            until_scanned(&mut app).await;
+            let (message, kind) = app.status_line_message().expect("a message");
+            assert_eq!(kind, StatusKind::Problem);
+            assert!(
+                message.contains("leftover update staging folder"),
+                "{message}"
             );
         }
 
@@ -27298,6 +27444,14 @@ pick = "A Pick from TukUI."
             assert!(shown.contains(later), "{shown}");
             press_key(&mut app, KeyCode::Up);
             press_key(&mut app, KeyCode::Up);
+            assert!(screen(&mut app, 80, 24).contains(right_after));
+
+            // "Add another game" sets up one game and asks nothing after it.
+            app.games.adding = true;
+            let shown = screen(&mut app, 80, 24);
+            assert!(!shown.contains("right after"), "{shown}");
+            assert!(shown.contains(later), "{shown}");
+            app.games.adding = false;
             assert!(screen(&mut app, 80, 24).contains(right_after));
 
             // Setup run again for a game that has its folder: it may move the game instead.

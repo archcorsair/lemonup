@@ -58,6 +58,9 @@ pub(crate) struct GamesState {
     pub(crate) checking: Option<String>,
     /// Setup is open to add another game.
     pub(crate) adding: bool,
+    /// "Set up another game?" just said which game it couldn't set up, and the first
+    /// game's scan has not reported since.
+    pub(crate) setup_problem_unread: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -789,7 +792,8 @@ impl App {
         self.onboarding = self.onboarding.close_more_games();
         self.shell_mode = ShellMode::Dashboard;
         // The first game's list was waiting for this answer. Its scan reports after
-        // the line below, so a warning from it is the one that stays.
+        // the line below: a warning from it takes the place of "Also set up", but not of
+        // a game that couldn't be set up.
         if let Some(first) = self.effective_addon_dir.clone() {
             self.start_setup_scan(&first);
         }
@@ -848,6 +852,7 @@ impl App {
                 )
             }
         };
+        self.games.setup_problem_unread = status.0 == StatusKind::Problem;
         let status = self.dashboard_status_for(status.0, self.dashboard.detail_mode, &status.1);
         self.apply(AppAction::SetStatus(status));
     }

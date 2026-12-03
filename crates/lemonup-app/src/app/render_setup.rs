@@ -96,8 +96,10 @@ impl App {
     /// The page row of the preview's first addon, while the pictures row is chosen.
     fn preview_first_row(&self) -> Option<u16> {
         let offered = self.pictures_offered();
-        // A problem saving takes the preview's place, so it always fits.
-        if self.onboarding.step != OnboardingStep::Preferences
+        // A problem saving takes the preview's place, so it always fits. "Set up another
+        // game?" comes after the last step and has no preview.
+        if self.onboarding.more_games.is_some()
+            || self.onboarding.step != OnboardingStep::Preferences
             || self.onboarding.preference != PreferenceField::AddonPictures
             || !offered
             || self.onboarding.problem.is_some()
@@ -133,7 +135,10 @@ impl App {
         let space = usize::from(height)
             .saturating_sub(lines.len())
             .saturating_sub(usize::from(BOTTOM_ROWS));
-        lines.extend(body.into_iter().take(space));
+        // More games than the page has rows: the list moves so the cursor's row shows.
+        let above = (self.onboarding.more_games.as_ref())
+            .map_or(0, |more| (more.selected + 1).saturating_sub(space));
+        lines.extend(body.into_iter().skip(above).take(space));
         let filled = usize::from(height.saturating_sub(BOTTOM_ROWS));
         while lines.len() < filled {
             lines.push(Line::from(""));

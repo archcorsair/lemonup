@@ -991,7 +991,7 @@ impl App {
                     SPACE,
                 ),
                 enter.main(),
-                KeyHint::key(Id::Cancel, "esc", "skip", ESC),
+                KeyHint::key(Id::Cancel, "esc", "skip", CLOSE),
             ];
         }
         match self.onboarding.step {
