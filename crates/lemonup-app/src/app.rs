@@ -27484,6 +27484,42 @@ pick = "A Pick from TukUI."
             assert_eq!(std::fs::read(&paths.state_db_file).expect("read"), before);
         }
 
+        /// What a background check saves is for the game the install reports, so that
+        /// game's addon list notes it.
+        #[tokio::test]
+        async fn a_background_check_notes_the_game_the_install_reports() {
+            let games = games(false);
+            let wow = games._temp.path().join("World of Warcraft");
+            let anniversary = install(games._temp.path(), "_anniversary_");
+            std::fs::write(
+                wow.join("_anniversary_").join(".flavor.info"),
+                "Product Flavor!STRING:0\nwow_anniversary\n",
+            )
+            .expect("flavor info");
+            std::fs::write(
+                wow.join(".build.info"),
+                "Active!DEC:1|Version!STRING:0|Product!STRING:0\n1|3.4.5.65000|wow_anniversary\n",
+            )
+            .expect("build info");
+            let paths = games.roots.paths("anniversary").expect("paths");
+            let mut config = AppConfig::new_unconfigured();
+            config.addon_dir = Some(anniversary.clone());
+            ConfigStore::new(paths.config_file.clone())
+                .write_config(&config)
+                .expect("write config");
+            std::fs::create_dir_all(&paths.data_dir).expect("data dir");
+            let database = StateDatabase::open(&paths.state_db_file).expect("db");
+            database.bind_addon_dir(&anniversary).expect("bind");
+
+            check_other_game(paths.clone(), None)
+                .await
+                .expect("checked");
+            assert_eq!(
+                database.last_known_game().expect("read"),
+                Some(lemonup_core::GameFlavor::Wrath)
+            );
+        }
+
         /// The game in use may be saving the settings all games share: a check of another
         /// game never writes them, so neither undoes the other's change.
         #[tokio::test]

@@ -129,7 +129,7 @@ pub fn list_profiles(roots: &ProfileRoots) -> crate::Result<Vec<ProfileSummary>>
         if let Some(bound) = folders.bound.as_deref()
             && let Ok(Some(game)) = StateDatabase::read_last_known_game(&paths.state_db_file)
         {
-            crate::client::remember_last_known_game(bound, game);
+            crate::client::assume_last_known_game(bound, game);
         }
         let addon_dir = folders.bound.or(folders.configured);
         let flavor = addon_dir.as_deref().and_then(GameFlavor::detect_from_path);
@@ -594,7 +594,7 @@ mod tests {
         let paths = roots.paths(DEFAULT_PROFILE).expect("paths");
         StateDatabase::open(&paths.state_db_file)
             .expect("open")
-            .set_last_known_game(Some(GameFlavor::Cata))
+            .set_last_known_game(GameFlavor::Cata)
             .expect("note");
         assert_eq!(shown(), "Cata Classic");
     }

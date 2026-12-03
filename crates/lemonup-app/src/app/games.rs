@@ -189,6 +189,9 @@ pub(crate) async fn check_other_game(
     {
         return Err(mismatch.to_string());
     }
+    // What this check saves is for the game the install reports now.
+    lemonup_core::binding::note_game_in_use(&database, &addon_dir)
+        .map_err(|error| error.to_string())?;
     let key = wago_api_key_in_use(config.wago_api_key.clone(), wago_env_key);
     refresh_live_update_checks(&mut database, &[], key.as_deref(), Some(&addon_dir), |_| {})
         .await

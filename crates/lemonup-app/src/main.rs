@@ -1030,6 +1030,9 @@ async fn run_check<O: std::io::Write, E: std::io::Write>(
         database.copy_to(&copy)?;
         database = StateDatabase::open(&copy)?;
         scratch = Some(dir);
+    } else if let Some(addon_dir) = effective_addon_dir.as_deref() {
+        // What this check saves is for the game the install reports now.
+        lemonup_core::binding::note_game_in_use(&database, addon_dir)?;
     }
     let hint = check_update_hint(&runtime, effective_addon_dir.as_deref(), scratch.is_some());
     // Names, sources and installed versions for the report. Read before the check, so a read
@@ -2984,6 +2987,49 @@ mod addon_dir_binding_tests {
             }
         }
         assert!(!backup_root(&sandbox.paths.data_dir).join("retail").exists());
+    }
+
+    /// A check binds nothing, but its results are for the game the install reports: the
+    /// addon list notes that game, for a later run whose install can't say.
+    #[tokio::test]
+    async fn check_notes_the_game_the_install_reports() {
+        let sandbox = sandbox();
+        unlink_tracked(&sandbox.paths);
+        let wow = sandbox.retail.ancestors().nth(3).expect("install");
+        let anniversary = client(wow, "_anniversary_");
+        fs::write(
+            wow.join("_anniversary_").join(".flavor.info"),
+            "Product Flavor!STRING:0\nwow_anniversary\n",
+        )
+        .expect("flavor info");
+        fs::write(
+            wow.join(".build.info"),
+            "Active!DEC:1|Version!STRING:0|Product!STRING:0\n1|3.4.5.65000|wow_anniversary\n",
+        )
+        .expect("build info");
+        ConfigStore::for_profile(&sandbox.paths)
+            .write_config(&AppConfig {
+                addon_dir: Some(anniversary.clone()),
+                ..AppConfig::default()
+            })
+            .expect("write config");
+        let database = StateDatabase::open(&sandbox.paths.state_db_file).expect("open db");
+        database.bind_addon_dir(&anniversary).expect("bind");
+        assert_eq!(database.last_known_game().expect("read"), None);
+
+        let mut output = capture(OutputMode::Human);
+        run_check(
+            sandbox.paths.clone(),
+            runtime(None),
+            Vec::new(),
+            &mut output,
+        )
+        .await
+        .expect("check");
+        assert_eq!(
+            database.last_known_game().expect("read"),
+            Some(crate::GameFlavor::Wrath)
+        );
     }
 
     #[tokio::test]

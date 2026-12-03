@@ -163,6 +163,15 @@ pub fn remember_last_known_game(addons_dir: &Path, game: GameFlavor) {
     }
 }
 
+/// The same, for a game read from the addon list rather than from the install: it is only
+/// taken when this run knows nothing of the folder yet, so a note from an earlier run never
+/// replaces a game the install reported in this one.
+pub fn assume_last_known_game(addons_dir: &Path, game: GameFlavor) {
+    if last_known_game(addons_dir).is_none() {
+        remember_last_known_game(addons_dir, game);
+    }
+}
+
 fn last_known_game(addons_dir: &Path) -> Option<GameFlavor> {
     LAST_KNOWN_GAMES
         .lock()
@@ -685,6 +694,16 @@ mod tests {
             }
         );
         assert_eq!(super::game_the_install_reports(&addons), None);
+
+        // A note from the addon list doesn't replace what this run already knows.
+        super::assume_last_known_game(&addons, GameFlavor::Cata);
+        assert_eq!(
+            detect_game(&addons),
+            GameDetection::Unsupported {
+                version: "6.0.1".to_string(),
+                counts_as: GameFlavor::Wrath,
+            }
+        );
 
         // What the install says always wins.
         write("2.5.6.70577");

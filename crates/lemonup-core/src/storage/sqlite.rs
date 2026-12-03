@@ -53,9 +53,9 @@ impl StateDatabase {
     /// Reads the game the bound AddOns folder last ran from the database at `path`, the same
     /// way: nothing is created or modified, and a missing file or note is `None`.
     pub fn read_last_known_game(path: &Path) -> Result<Option<GameFlavor>> {
-        Ok(Self::read_meta_value(path, LAST_KNOWN_GAME_KEY)?
-            .as_deref()
-            .and_then(GameFlavor::from_key))
+        let bound = Self::read_bound_addon_dir(path)?;
+        let note = Self::read_meta_value(path, LAST_KNOWN_GAME_KEY)?;
+        Ok(game_noted_for(note.as_deref(), bound.as_deref()))
     }
 
     fn read_meta_value(path: &Path, key: &str) -> Result<Option<String>> {
@@ -195,34 +195,36 @@ impl StateDatabase {
         Ok(())
     }
 
-    /// The game the bound AddOns folder ran when its install was last read. `None` when it
-    /// was never noted, or was written by a newer LemonUp as a game this one doesn't know.
+    /// The game the bound AddOns folder ran when its install was last read or its addons
+    /// last scanned. `None` when it was never noted, was noted for another folder (the note
+    /// names its folder, so it never outlives a move), or was written by a newer LemonUp as
+    /// a game this one doesn't know.
     pub fn last_known_game(&self) -> Result<Option<GameFlavor>> {
         let mut statement = self
             .connection
             .prepare("SELECT value FROM lemonup_meta WHERE key = ?1")?;
         let mut rows = statement.query([LAST_KNOWN_GAME_KEY])?;
-        let value = rows
+        let note = rows
             .next()?
             .map(|row| row.get::<_, String>(0))
             .transpose()?;
-        Ok(value.as_deref().and_then(GameFlavor::from_key))
+        let bound = self.bound_addon_dir()?;
+        Ok(game_noted_for(note.as_deref(), bound.as_deref()))
     }
 
-    /// Notes `game` as the one the bound AddOns folder runs, or forgets it with `None` (the
-    /// profile moved to another folder).
-    pub fn set_last_known_game(&self, game: Option<GameFlavor>) -> Result<()> {
-        match game {
-            Some(game) => self.connection.execute(
-                "INSERT INTO lemonup_meta (key, value) VALUES (?1, ?2)
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                params![LAST_KNOWN_GAME_KEY, game.key()],
-            )?,
-            None => self.connection.execute(
-                "DELETE FROM lemonup_meta WHERE key = ?1",
-                [LAST_KNOWN_GAME_KEY],
-            )?,
-        };
+    /// Notes `game` as the one the bound AddOns folder runs. Nothing is noted for a list
+    /// that is not bound to a folder.
+    pub fn set_last_known_game(&self, game: GameFlavor) -> Result<()> {
+        Self::note_last_known_game(&self.connection, game)
+    }
+
+    fn note_last_known_game(connection: &Connection, game: GameFlavor) -> Result<()> {
+        connection.execute(
+            "INSERT INTO lemonup_meta (key, value)
+             SELECT ?1, ?2 || char(9) || value FROM lemonup_meta WHERE key = ?3
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![LAST_KNOWN_GAME_KEY, game.key(), BOUND_ADDON_DIR_KEY],
+        )?;
         Ok(())
     }
 
@@ -642,6 +644,12 @@ impl StateDatabase {
 
         for folder in &removed_folders {
             Self::remove_addon_with_connection(&tx, folder)?;
+        }
+
+        // The rows now say this scan's game, so the note does too: a later run whose
+        // install can't say counts the folder as the game its list was last scanned as.
+        if let Some(scanned) = scanned_addons.first() {
+            Self::note_last_known_game(&tx, scanned.flavor)?;
         }
 
         tx.commit()?;
@@ -1514,6 +1522,15 @@ fn parse_addon_kind(value: &str) -> Option<AddonKind> {
 
 /// The stored value when this version could not parse it, warning once per column and value
 /// for the life of the process (the addon list is reloaded often).
+/// The game a `last_known_game` note (`<game key>`, a tab, the folder it was noted for)
+/// gives for the `bound` folder: none for a note about another folder.
+fn game_noted_for(note: Option<&str>, bound: Option<&Path>) -> Option<GameFlavor> {
+    let (game, folder) = note?.split_once('\t')?;
+    crate::paths::same_addons_folder(bound?, Path::new(folder))
+        .then(|| GameFlavor::from_key(game))
+        .flatten()
+}
+
 fn unrecognized_value<T>(column: &'static str, parsed: Option<T>, stored: &str) -> Option<String> {
     if parsed.is_some() {
         return None;
@@ -1727,46 +1744,96 @@ mod tests {
     }
 
     #[test]
-    fn the_last_known_game_is_noted_replaced_and_forgotten() {
+    fn the_last_known_game_is_noted_for_the_folder_the_list_belongs_to() {
         let temp = tempdir().expect("tempdir");
-        let database = StateDatabase::open(temp.path().join("state.sqlite")).expect("open db");
+        let path = temp.path().join("state.sqlite");
+        let database = StateDatabase::open(&path).expect("open db");
         assert_eq!(database.last_known_game().expect("read"), None);
 
+        // A list that belongs to no folder has no game to note.
+        database
+            .set_last_known_game(GameFlavor::Tbc)
+            .expect("nothing to note");
+        assert_eq!(database.last_known_game().expect("read"), None);
+
+        let here = temp.path().join("here");
+        let there = temp.path().join("there");
+        database.bind_addon_dir(&here).expect("bind");
         for game in [GameFlavor::Tbc, GameFlavor::Wrath] {
-            database.set_last_known_game(Some(game)).expect("note");
+            database.set_last_known_game(game).expect("note");
             assert_eq!(database.last_known_game().expect("read"), Some(game));
+            assert_eq!(
+                StateDatabase::read_last_known_game(&path).expect("read"),
+                Some(game)
+            );
         }
-        // It is written as the game's key, beside the folder the list belongs to.
-        database.bind_addon_dir(temp.path()).expect("bind");
-        let stored: String = database
-            .connection
-            .query_row(
-                "SELECT value FROM lemonup_meta WHERE key = 'last_known_game'",
-                [],
-                |row| row.get(0),
-            )
-            .expect("stored");
-        assert_eq!(stored, "wrath");
+        // It is written as the game's key with the folder it was noted for.
+        let stored = |database: &StateDatabase| -> String {
+            database
+                .connection
+                .query_row(
+                    "SELECT value FROM lemonup_meta WHERE key = 'last_known_game'",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("stored")
+        };
+        assert_eq!(stored(&database), format!("wrath\t{}", here.display()));
         assert_eq!(
             database.bound_addon_dir().expect("bound"),
-            Some(temp.path().to_path_buf())
+            Some(here.clone())
+        );
+
+        // The list moves to another folder: the note is not about that one. Back on the
+        // first folder (a move that was undone), it counts again.
+        database.bind_addon_dir(&there).expect("bind");
+        assert_eq!(database.last_known_game().expect("read"), None);
+        assert_eq!(
+            StateDatabase::read_last_known_game(&path).expect("read"),
+            None
+        );
+        database.bind_addon_dir(&here).expect("bind");
+        assert_eq!(
+            database.last_known_game().expect("read"),
+            Some(GameFlavor::Wrath)
         );
 
         // A game a newer LemonUp wrote and this one doesn't know reads as none.
         database
             .connection
             .execute(
-                "UPDATE lemonup_meta SET value = 'legion' WHERE key = 'last_known_game'",
+                "UPDATE lemonup_meta SET value = replace(value, 'wrath', 'legion')
+                 WHERE key = 'last_known_game'",
                 [],
             )
             .expect("newer value");
         assert_eq!(database.last_known_game().expect("read"), None);
+    }
 
-        database.set_last_known_game(None).expect("forget");
-        assert_eq!(database.last_known_game().expect("read"), None);
+    /// The game changed while LemonUp was open: the scan that wrote the new game on the
+    /// rows notes it, so the next run doesn't count the folder as the old game.
+    #[test]
+    fn a_scan_notes_the_game_it_scanned_the_folder_as() {
+        let temp = tempdir().expect("tempdir");
+        let mut database = StateDatabase::open(temp.path().join("state.sqlite")).expect("open db");
+        database.bind_addon_dir(temp.path()).expect("bind");
+        database
+            .set_last_known_game(GameFlavor::Tbc)
+            .expect("noted at start");
+
+        database
+            .reconcile_scanned_addons(&[scanned_for("Foo", GameFlavor::Wrath)])
+            .expect("scan as Wrath");
         assert_eq!(
-            database.bound_addon_dir().expect("bound"),
-            Some(temp.path().to_path_buf())
+            database.last_known_game().expect("read"),
+            Some(GameFlavor::Wrath)
+        );
+
+        // A scan that found nothing says nothing about the game.
+        database.reconcile_scanned_addons(&[]).expect("empty scan");
+        assert_eq!(
+            database.last_known_game().expect("read"),
+            Some(GameFlavor::Wrath)
         );
     }
 
