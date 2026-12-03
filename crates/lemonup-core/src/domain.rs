@@ -22,9 +22,7 @@ pub enum SourceKind {
 #[serde(rename_all = "snake_case")]
 pub enum GameFlavor {
     Retail,
-    /// Classic Era, with Season of Discovery and Hardcore (client 1.x before 1.60). LemonUp
-    /// 2.10 and older wrote it as `classic`.
-    #[serde(alias = "classic")]
+    /// Classic Era, with Season of Discovery and Hardcore (client 1.x before 1.60).
     ClassicEra,
     /// The Burning Crusade Classic, today the Anniversary realms (client 2.x).
     Tbc,
@@ -84,8 +82,10 @@ impl GameFlavor {
         }
     }
 
-    /// The game a [`GameFlavor::key`] names. `classic` is Classic Era as LemonUp 2.10 and
-    /// older wrote it; it is read, never written.
+    /// The game a [`GameFlavor::key`] names, for the addon list. `classic` was this enum's
+    /// key for Classic Era up to LemonUp 2.10, so a row that has it still reads; it is never
+    /// written. Lists people write by hand (the known addons list) don't take it: there
+    /// `classic` could as well mean the `_classic_` folder or every Classic game.
     pub fn from_key(key: &str) -> Option<Self> {
         if key == "classic" {
             return Some(Self::ClassicEra);
@@ -491,13 +491,11 @@ mod tests {
             Some(GameFlavor::ClassicEra)
         );
         assert_eq!(
-            serde_json::from_str::<GameFlavor>("\"classic\"").expect("old key"),
-            GameFlavor::ClassicEra
-        );
-        assert_eq!(
             serde_json::from_str::<GameFlavor>("\"classic_era\"").expect("key"),
             GameFlavor::ClassicEra
         );
+        // Only the addon list reads the old key.
+        assert!(serde_json::from_str::<GameFlavor>("\"classic\"").is_err());
         // It is never written.
         assert_eq!(GameFlavor::ClassicEra.key(), "classic_era");
         assert_eq!(
