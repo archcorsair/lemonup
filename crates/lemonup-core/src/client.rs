@@ -765,6 +765,17 @@ mod tests {
             detect_game(&addons),
             GameDetection::Supported(GameFlavor::Cata)
         );
+
+        // One byte over the limit, with the folder's own row whole at the start: the file
+        // is not read at all, so the row doesn't count either.
+        let table = format!("{header}{row}{filler}u{filler_row}");
+        assert_eq!(table.len(), limit + 1);
+        let temp = tempdir().expect("tempdir");
+        let addons = install(temp.path(), "_classic_", Some("wow_classic"), &table);
+        assert_eq!(
+            detect_game(&addons),
+            GameDetection::Supported(GameFlavor::Mists)
+        );
     }
 
     #[test]
