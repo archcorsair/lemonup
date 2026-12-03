@@ -157,9 +157,10 @@ fn update_counts(addons: &[AddonRecord]) -> (Option<usize>, Option<OffsetDateTim
 }
 
 /// Checks every addon of another game, the way `lemonup check` does, and
-/// writes the results to that game's own addon list. It never updates,
-/// links or touches a file of the game, and writes nothing unless the list
-/// is tied to the game's AddOns folder.
+/// writes the results to that game's own addon list. When the game moved to
+/// a new expansion since its list was read, its AddOns folder is read again
+/// first. It never updates, links or touches a file of the game, and writes
+/// nothing unless the list is tied to the game's AddOns folder.
 pub(crate) async fn check_other_game(
     paths: AppPaths,
     wago_env_key: Option<String>,
@@ -199,6 +200,10 @@ pub(crate) async fn check_other_game(
     // What this check saves is for the game the install reports now.
     lemonup_core::binding::note_game_in_use(&database, &addon_dir)
         .map_err(|error| error.to_string())?;
+    // As a check of the game in use does: the rows follow the folder to its new game first,
+    // so the games list counts what this check finds for that game.
+    let installed = database.list_addons().map_err(|e| e.to_string())?;
+    rescan_when_the_game_moved_on(&paths.state_db_file, &addon_dir, &installed)?;
     let key = wago_api_key_in_use(config.wago_api_key.clone(), wago_env_key);
     refresh_live_update_checks(&mut database, &[], key.as_deref(), Some(&addon_dir), |_| {})
         .await
