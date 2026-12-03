@@ -124,6 +124,13 @@ pub fn list_profiles(roots: &ProfileRoots) -> crate::Result<Vec<ProfileSummary>>
     for name in names {
         let paths = roots.paths(&name)?;
         let folders = read_profile_folders(&paths);
+        // A Classic folder whose install can't say its game is listed as the game it last
+        // ran, the same as when it is opened.
+        if let Some(bound) = folders.bound.as_deref()
+            && let Ok(Some(game)) = StateDatabase::read_last_known_game(&paths.state_db_file)
+        {
+            crate::client::remember_last_known_game(bound, game);
+        }
         let addon_dir = folders.bound.or(folders.configured);
         let flavor = addon_dir.as_deref().and_then(GameFlavor::detect_from_path);
         summaries.push(ProfileSummary {
@@ -572,6 +579,24 @@ mod tests {
         build_info("5.5.4.66000");
         assert_eq!(shown(), "MoP Classic");
         assert_eq!(profile_name_for(&classic), Some("classic"));
+    }
+
+    #[test]
+    fn a_classic_folder_whose_install_cant_say_is_listed_as_the_game_it_last_ran() {
+        let temp = tempdir().expect("tempdir");
+        let roots = test_roots(temp.path());
+        let classic = install(temp.path(), "_classic_");
+        set_up_default(&roots, &classic, 0);
+        let shown = || list_profiles(&roots).expect("list")[0].display_name.clone();
+        // Nothing noted: the folder's usual game.
+        assert_eq!(shown(), "MoP Classic");
+
+        let paths = roots.paths(DEFAULT_PROFILE).expect("paths");
+        StateDatabase::open(&paths.state_db_file)
+            .expect("open")
+            .set_last_known_game(Some(GameFlavor::Cata))
+            .expect("note");
+        assert_eq!(shown(), "Cata Classic");
     }
 
     #[test]

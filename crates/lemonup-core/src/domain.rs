@@ -129,6 +129,10 @@ pub struct UnrecognizedValues {
     pub flavor: Option<String>,
     pub kind: Option<String>,
     pub ownership_source: Option<String>,
+    /// The stored game the addon's files are for, known here or not, so an undone delete
+    /// writes it back as it was.
+    #[serde(default)]
+    pub installed_for: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

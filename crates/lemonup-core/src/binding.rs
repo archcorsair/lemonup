@@ -229,6 +229,8 @@ pub fn rebind_addon_dir(
         database.set_last_known_game(None)?;
     }
     database.bind_addon_dir(&new_dir)?;
+    // The new folder's game is noted from the start, when its install says it.
+    keep_last_known_game(database, &new_dir, true)?;
     Ok(RebindOutcome { previous, snapshot })
 }
 
@@ -348,6 +350,20 @@ mod tests {
         rebind_addon_dir(&database, &classic, temp.path(), OffsetDateTime::UNIX_EPOCH)
             .expect("rebind");
         assert_eq!(database.last_known_game().expect("read"), None);
+
+        // Binding a folder whose install says the game notes it right away.
+        write_anniversary_version(temp.path(), "3.4.5.65000");
+        rebind_addon_dir(
+            &database,
+            &anniversary,
+            temp.path(),
+            OffsetDateTime::UNIX_EPOCH,
+        )
+        .expect("rebind");
+        assert_eq!(
+            database.last_known_game().expect("read"),
+            Some(GameFlavor::Wrath)
+        );
     }
 
     #[test]

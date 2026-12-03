@@ -47,6 +47,18 @@ impl StateDatabase {
     /// Reads the bound AddOns folder from the database at `path` without creating or
     /// modifying anything: a missing file (or one without binding metadata) is `None`.
     pub fn read_bound_addon_dir(path: &Path) -> Result<Option<PathBuf>> {
+        Ok(Self::read_meta_value(path, BOUND_ADDON_DIR_KEY)?.map(PathBuf::from))
+    }
+
+    /// Reads the game the bound AddOns folder last ran from the database at `path`, the same
+    /// way: nothing is created or modified, and a missing file or note is `None`.
+    pub fn read_last_known_game(path: &Path) -> Result<Option<GameFlavor>> {
+        Ok(Self::read_meta_value(path, LAST_KNOWN_GAME_KEY)?
+            .as_deref()
+            .and_then(GameFlavor::from_key))
+    }
+
+    fn read_meta_value(path: &Path, key: &str) -> Result<Option<String>> {
         if !path.is_file() {
             return Ok(None);
         }
@@ -54,11 +66,11 @@ impl StateDatabase {
         connection.busy_timeout(BUSY_TIMEOUT)?;
         let value = connection.query_row(
             "SELECT value FROM lemonup_meta WHERE key = ?1",
-            [BOUND_ADDON_DIR_KEY],
+            [key],
             |row| row.get::<_, String>(0),
         );
         match value {
-            Ok(value) => Ok(Some(PathBuf::from(value))),
+            Ok(value) => Ok(Some(value)),
             Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
             // A database from before binding existed has no metadata table yet.
             Err(rusqlite::Error::SqliteFailure(_, Some(message)))
@@ -918,8 +930,10 @@ impl StateDatabase {
                 toc_overrides,
                 addon.source_name,
                 addon.release_tag,
-                addon.installed_for.map(serialize_flavor),
-                // A row kept as a newer LemonUp wrote it keeps the game its files are for too.
+                // A row kept as a newer LemonUp wrote it keeps the game its files are for too:
+                // the stored value stays, and a row written anew (an undone delete) gets it back.
+                kept.and_then(|kept| kept.installed_for.as_deref())
+                    .or(addon.installed_for.map(serialize_flavor)),
                 kept.is_some(),
             ],
         )?;
@@ -945,6 +959,8 @@ impl StateDatabase {
         let kind = parse_addon_kind(&stored_kind);
         let flavor = parse_flavor(&stored_flavor);
         let source = parse_source(&stored_source);
+        let stored_installed_for = row.get::<_, Option<String>>(24)?;
+        let installed_for = stored_installed_for.as_deref().and_then(parse_flavor);
         let unrecognized = UnrecognizedValues {
             source: stored_source.clone(),
             flavor: unrecognized_value("flavor", flavor, &stored_flavor),
@@ -954,9 +970,8 @@ impl StateDatabase {
                 ownership_source,
                 &stored_ownership_source,
             ),
+            installed_for: stored_installed_for.clone(),
         };
-        let stored_installed_for = row.get::<_, Option<String>>(24)?;
-        let installed_for = stored_installed_for.as_deref().and_then(parse_flavor);
         // A game this version does not know: the row is kept as it is, like any other value a
         // newer LemonUp wrote, so no scan here says the files are for the folder's game.
         let unknown_installed_for = stored_installed_for.as_deref().is_some_and(|stored| {
@@ -3816,6 +3831,39 @@ mod tests {
             .expect("columns");
         assert_eq!(source, "wago");
         assert_eq!(kept.as_deref(), Some("wod"));
+    }
+
+    /// An undone delete writes the row anew: the game its files are for comes back as it
+    /// was stored, whether this version knows it or not.
+    #[test]
+    fn an_undone_delete_of_a_row_a_newer_version_wrote_keeps_the_game_its_files_are_for() {
+        for (column, value, game) in [
+            // A game this version doesn't know.
+            ("installed_for", "wod", "wod"),
+            // A source this version doesn't know, on files for a game it does.
+            ("source", "addonhub", "tbc"),
+        ] {
+            let temp = tempdir().expect("tempdir");
+            let mut database =
+                StateDatabase::open(temp.path().join("state.sqlite")).expect("open db");
+            linked_for_tbc(&mut database);
+            store_value(&database, "Foo", column, value);
+            let foo = stored(&database, "Foo");
+            assert!(foo.unrecognized.is_some(), "{column}");
+
+            database.remove_addon("Foo").expect("delete");
+            database.record_managed_addon(&foo).expect("undo");
+
+            let kept: Option<String> = database
+                .connection
+                .query_row(
+                    "SELECT installed_for FROM addons WHERE folder = 'Foo'",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("column");
+            assert_eq!(kept.as_deref(), Some(game), "{column}");
+        }
     }
 
     #[test]

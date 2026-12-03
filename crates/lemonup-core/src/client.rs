@@ -120,7 +120,12 @@ pub fn detect_game(addons_dir: &Path) -> GameDetection {
         return GameDetection::Supported(stand_in());
     };
     match classic_flavor_for_version(version.major, version.minor) {
-        Some(flavor) => GameDetection::Supported(flavor),
+        Some(flavor) => {
+            // What the install said now stands in for the rest of this run, should it stop
+            // saying.
+            remember_last_known_game(addons_dir, flavor);
+            GameDetection::Supported(flavor)
+        }
         None => GameDetection::Unsupported {
             version: version.text,
             counts_as: stand_in(),
@@ -616,6 +621,30 @@ mod tests {
         fs::remove_dir(&build_info_path).expect("remove folder");
         fs::write(&build_info_path, [0xff, 0xfe, 0x00, 0x7c, 0x0a, 0xff]).expect("bytes");
         assert_eq!(detect_game(&addons), usual);
+    }
+
+    /// A read that fails after one that worked in the same run: the folder keeps the game
+    /// the install just said, with nothing noted by the addon list yet.
+    #[test]
+    fn a_folder_keeps_the_game_its_install_said_earlier_in_this_run() {
+        let temp = tempdir().expect("tempdir");
+        let addons = install(
+            temp.path(),
+            "_anniversary_",
+            Some("wow_anniversary"),
+            &build_info(&[("wow_anniversary", "3.4.5.65000")]),
+        );
+        assert_eq!(
+            detect_game(&addons),
+            GameDetection::Supported(GameFlavor::Wrath)
+        );
+
+        // The launcher is rewriting the file.
+        fs::remove_file(temp.path().join("World of Warcraft/.build.info")).expect("remove");
+        assert_eq!(
+            detect_game(&addons),
+            GameDetection::Supported(GameFlavor::Wrath)
+        );
     }
 
     #[test]
