@@ -148,6 +148,7 @@ pub fn check_addon_dir_binding(
     };
 
     if same_addons_folder(&bound, requested) {
+        keep_last_known_game(database, requested, adopt)?;
         Ok(BindingCheck::Bound)
     } else {
         Ok(BindingCheck::Mismatch(AddonDirMismatch {
@@ -156,6 +157,44 @@ pub fn check_addon_dir_binding(
             requested: requested.to_path_buf(),
         }))
     }
+}
+
+/// Keeps track of the game a Classic folder runs across the times its install can't say.
+///
+/// When the install reports the game, the addon list notes it (with `adopt`; read-only
+/// callers write nothing). When it doesn't (its files are missing or unreadable, or give a
+/// version LemonUp has no rules for), the game noted before stands in for the rest of this
+/// run, unless the run already knows the folder's game. So a folder the install says
+/// nothing about counts as the game its addons were installed for, not as the folder's
+/// usual game.
+fn keep_last_known_game(database: &StateDatabase, addon_dir: &Path, adopt: bool) -> Result<()> {
+    match crate::client::game_the_install_reports(addon_dir) {
+        Some(game) => {
+            if adopt && database.last_known_game()? != Some(game) {
+                database.set_last_known_game(game)?;
+            }
+            crate::client::remember_last_known_game(addon_dir, game);
+        }
+        None => {
+            if let Some(game) = database.last_known_game()? {
+                crate::client::assume_last_known_game(addon_dir, game);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Notes the game the install reports for `addon_dir`, the folder `database` is bound to,
+/// for a caller that binds nothing but does save what it finds for that game (a check).
+/// Nothing is noted for any other folder: the note is about the bound one.
+pub fn note_game_in_use(database: &StateDatabase, addon_dir: &Path) -> Result<()> {
+    if database
+        .bound_addon_dir()?
+        .is_some_and(|bound| same_addons_folder(&bound, addon_dir))
+    {
+        keep_last_known_game(database, addon_dir, true)?;
+    }
+    Ok(())
 }
 
 /// Result of a deliberate rebind to a new AddOns folder.
@@ -199,6 +238,8 @@ pub fn rebind_addon_dir(
         }
     }
 
+    // The game noted for the old folder names that folder, so it says nothing about this
+    // one, and counts again if the move is undone.
     database.bind_addon_dir(&new_dir)?;
     Ok(RebindOutcome { previous, snapshot })
 }
@@ -216,7 +257,7 @@ mod tests {
     use time::OffsetDateTime;
 
     use super::{BindingCheck, check_addon_dir_binding, rebind_addon_dir};
-    use crate::domain::{AddonRecord, SourceKind};
+    use crate::domain::{AddonRecord, GameFlavor, SourceKind};
     use crate::storage::StateDatabase;
     use crate::transfer::parse_import_file;
 
@@ -257,6 +298,201 @@ mod tests {
             check_addon_dir_binding(&database, "default", Some(&retail), &retail, true)
                 .expect("check"),
             BindingCheck::Bound
+        );
+    }
+
+    /// The install's `.build.info` with `_anniversary_` on `version`.
+    fn write_anniversary_version(install: &Path, version: &str) {
+        fs::write(
+            install.join(".build.info"),
+            format!(
+                "Branch!STRING:0|Active!DEC:1|Version!STRING:0|Product!STRING:0\nus|1|{version}|wow_anniversary\n"
+            ),
+        )
+        .expect("build info");
+    }
+
+    #[test]
+    fn a_bound_folder_counts_as_the_game_it_last_ran_when_the_install_cant_say() {
+        let temp = tempdir().expect("tempdir");
+        let anniversary = addons_dir(temp.path(), "_anniversary_");
+        let database = StateDatabase::open(temp.path().join("state.sqlite")).expect("open");
+        let check = |adopt| {
+            check_addon_dir_binding(&database, "anniversary", None, &anniversary, adopt)
+                .expect("check")
+        };
+
+        // The folder moved on to Wrath. A read-only run notes nothing.
+        write_anniversary_version(temp.path(), "3.4.5.65000");
+        database.bind_addon_dir(&anniversary).expect("bind");
+        assert_eq!(check(false), BindingCheck::Bound);
+        assert_eq!(database.last_known_game().expect("read"), None);
+        assert_eq!(check(true), BindingCheck::Bound);
+        assert_eq!(
+            database.last_known_game().expect("read"),
+            Some(GameFlavor::Wrath)
+        );
+
+        // The install stops saying while LemonUp runs: the folder is still Wrath.
+        fs::remove_file(temp.path().join(".build.info")).expect("remove");
+        assert_eq!(GameFlavor::for_addons_dir(&anniversary), GameFlavor::Wrath);
+        // And on the next run, where only the addon list knows.
+        assert_eq!(check(false), BindingCheck::Bound);
+        assert_eq!(GameFlavor::for_addons_dir(&anniversary), GameFlavor::Wrath);
+        // Nothing the install didn't say is written.
+        assert_eq!(
+            database.last_known_game().expect("read"),
+            Some(GameFlavor::Wrath)
+        );
+
+        // A version without rules: still Wrath, and the note is kept.
+        write_anniversary_version(temp.path(), "6.0.1.80000");
+        assert_eq!(check(true), BindingCheck::Bound);
+        assert_eq!(GameFlavor::for_addons_dir(&anniversary), GameFlavor::Wrath);
+        assert_eq!(GameFlavor::detect_from_path(&anniversary), None);
+        assert_eq!(
+            database.last_known_game().expect("read"),
+            Some(GameFlavor::Wrath)
+        );
+
+        // Moving the profile to another folder: the old folder's game is not this one's.
+        let classic = addons_dir(temp.path(), "_classic_");
+        rebind_addon_dir(&database, &classic, temp.path(), OffsetDateTime::UNIX_EPOCH)
+            .expect("rebind");
+        assert_eq!(database.last_known_game().expect("read"), None);
+
+        // A move that is undone (Setup couldn't save) has the old folder's game again.
+        database.bind_addon_dir(&anniversary).expect("put back");
+        assert_eq!(
+            database.last_known_game().expect("read"),
+            Some(GameFlavor::Wrath)
+        );
+    }
+
+    /// A check binds nothing, but what it saves is for the game the install reports.
+    #[test]
+    fn a_check_notes_the_game_the_install_reports() {
+        let temp = tempdir().expect("tempdir");
+        let anniversary = addons_dir(temp.path(), "_anniversary_");
+        let database = StateDatabase::open(temp.path().join("state.sqlite")).expect("open");
+        database.bind_addon_dir(&anniversary).expect("bind");
+        write_anniversary_version(temp.path(), "3.4.5.65000");
+
+        super::note_game_in_use(&database, &anniversary).expect("note");
+        assert_eq!(
+            database.last_known_game().expect("read"),
+            Some(GameFlavor::Wrath)
+        );
+    }
+
+    /// Only the bound folder's game is noted: another folder's install says nothing about
+    /// the folder this list belongs to.
+    #[test]
+    fn the_game_of_another_folder_is_never_noted() {
+        let temp = tempdir().expect("tempdir");
+        let anniversary = addons_dir(temp.path(), "_anniversary_");
+        let classic = addons_dir(temp.path(), "_classic_");
+        let database = StateDatabase::open(temp.path().join("state.sqlite")).expect("open");
+        database.bind_addon_dir(&classic).expect("bind");
+        database
+            .set_last_known_game(GameFlavor::Mists)
+            .expect("an earlier run");
+        write_anniversary_version(temp.path(), "3.4.5.65000");
+
+        super::note_game_in_use(&database, &anniversary).expect("note");
+        assert_eq!(
+            database.last_known_game().expect("read"),
+            Some(GameFlavor::Mists)
+        );
+    }
+
+    /// The first run on a folder ties the list to it and notes the game its install reports.
+    #[test]
+    fn tying_a_list_to_a_folder_notes_the_game_the_install_reports() {
+        let temp = tempdir().expect("tempdir");
+        let anniversary = addons_dir(temp.path(), "_anniversary_");
+        let database = StateDatabase::open(temp.path().join("state.sqlite")).expect("open");
+        write_anniversary_version(temp.path(), "3.4.5.65000");
+
+        assert_eq!(
+            check_addon_dir_binding(&database, "anniversary", None, &anniversary, true)
+                .expect("check"),
+            BindingCheck::Bound
+        );
+        assert_eq!(
+            database.bound_addon_dir().expect("bound"),
+            Some(anniversary.clone())
+        );
+        assert_eq!(
+            database.last_known_game().expect("read"),
+            Some(GameFlavor::Wrath)
+        );
+    }
+
+    /// The game changed while this run was open, and the install then stops saying: the
+    /// older note in the addon list doesn't bring the old game back.
+    #[test]
+    fn an_older_note_never_replaces_the_game_this_run_read_from_the_install() {
+        let temp = tempdir().expect("tempdir");
+        let anniversary = addons_dir(temp.path(), "_anniversary_");
+        let database = StateDatabase::open(temp.path().join("state.sqlite")).expect("open");
+        database.bind_addon_dir(&anniversary).expect("bind");
+        database
+            .set_last_known_game(GameFlavor::Tbc)
+            .expect("an earlier run");
+        write_anniversary_version(temp.path(), "3.4.5.65000");
+        assert_eq!(GameFlavor::for_addons_dir(&anniversary), GameFlavor::Wrath);
+
+        fs::remove_file(temp.path().join(".build.info")).expect("remove");
+        assert_eq!(
+            check_addon_dir_binding(&database, "anniversary", None, &anniversary, false)
+                .expect("check"),
+            BindingCheck::Bound
+        );
+        assert_eq!(GameFlavor::for_addons_dir(&anniversary), GameFlavor::Wrath);
+    }
+
+    #[test]
+    fn the_next_run_reads_the_game_from_the_addon_list() {
+        let temp = tempdir().expect("tempdir");
+        let anniversary = addons_dir(temp.path(), "_anniversary_");
+        let database = StateDatabase::open(temp.path().join("state.sqlite")).expect("open");
+        database.bind_addon_dir(&anniversary).expect("bind");
+        // An earlier run noted Wrath. This run has seen nothing of the folder yet, and the
+        // install says nothing.
+        database
+            .set_last_known_game(GameFlavor::Wrath)
+            .expect("note");
+        assert_eq!(GameFlavor::for_addons_dir(&anniversary), GameFlavor::Tbc);
+
+        assert_eq!(
+            check_addon_dir_binding(&database, "anniversary", None, &anniversary, false)
+                .expect("check"),
+            BindingCheck::Bound
+        );
+        assert_eq!(GameFlavor::for_addons_dir(&anniversary), GameFlavor::Wrath);
+    }
+
+    #[test]
+    fn binding_the_same_folder_again_keeps_the_game_it_last_ran() {
+        let temp = tempdir().expect("tempdir");
+        let anniversary = addons_dir(temp.path(), "_anniversary_");
+        let database = StateDatabase::open(temp.path().join("state.sqlite")).expect("open");
+        database.bind_addon_dir(&anniversary).expect("bind");
+        database
+            .set_last_known_game(GameFlavor::Wrath)
+            .expect("note");
+
+        rebind_addon_dir(
+            &database,
+            &anniversary,
+            temp.path(),
+            OffsetDateTime::UNIX_EPOCH,
+        )
+        .expect("rebind");
+        assert_eq!(
+            database.last_known_game().expect("read"),
+            Some(GameFlavor::Wrath)
         );
     }
 

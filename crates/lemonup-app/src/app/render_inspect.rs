@@ -309,13 +309,25 @@ impl App {
             }
             RowStatus::UpdateReady => {
                 let folders = self.update_not_linked_folders(&item.folder);
-                if folders.is_empty() {
-                    Vec::new()
-                } else {
-                    vec![Span::styled(
-                        format!("Update ready, replaces Not linked: {}", folders.join(", ")),
-                        text,
-                    )]
+                // The files were installed for another game than the folder runs now.
+                let other_game =
+                    super::dashboard_item_to_addon_record(item).files_for_another_game();
+                let replaces = (!folders.is_empty())
+                    .then(|| format!("Update ready, replaces Not linked: {}", folders.join(", ")));
+                let games = other_game.map(|game| {
+                    format!(
+                        "Your files are for {}. The update installs the ones for {}.",
+                        lemonup_core::profiles::game_name(game),
+                        lemonup_core::profiles::game_name(item.flavor)
+                    )
+                });
+                // Both can be true, and the second says why the same version is an update.
+                match (replaces, games) {
+                    (Some(replaces), Some(games)) => {
+                        vec![Span::styled(format!("{replaces}. {games}"), text)]
+                    }
+                    (Some(line), None) | (None, Some(line)) => vec![Span::styled(line, text)],
+                    (None, None) => Vec::new(),
                 }
             }
             _ => Vec::new(),

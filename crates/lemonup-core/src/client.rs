@@ -8,14 +8,17 @@
 //! - `<client>/.flavor.info` names the client's product (`wow_classic`), and
 //! - `.build.info` in the install folder lists each product's version (`5.5.4.70631`).
 //!
-//! The folder's usual game is used only when those can't be read. `_retail_` and `_forever_`
-//! always run their own game, so nothing is read for them.
+//! When those can't be read, the folder counts as the game it last ran (see
+//! [`remember_last_known_game`]), or as its usual game when LemonUp never saw it run one.
+//! `_retail_` and `_forever_` always run their own game, so nothing is read for them.
 
 use std::fs;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use crate::domain::GameFlavor;
+use crate::paths::same_addons_folder;
 
 /// A client folder LemonUp manages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,16 +97,17 @@ pub enum GameDetection {
     Unsupported {
         /// The version the install reports (`6.0.1`), without the build number.
         version: String,
-        /// The game the folder usually runs.
-        usual: GameFlavor,
+        /// The game the folder counts as until LemonUp knows the version: the one it last
+        /// ran, or the one it usually runs.
+        counts_as: GameFlavor,
     },
     /// Not the AddOns folder of a client LemonUp manages.
     NotAClient,
 }
 
 /// The game the AddOns folder at `addons_dir` belongs to. Reads the install's `.flavor.info`
-/// and `.build.info` for a client whose game changes with patches, and falls back to the
-/// folder's usual game when they are missing or can't be read. Never fails.
+/// and `.build.info` for a client whose game changes with patches. When they are missing or
+/// can't be read, the folder counts as the game it last ran, or as its usual game. Never fails.
 pub fn detect_game(addons_dir: &Path) -> GameDetection {
     let Some(client) = Client::of_addons_dir(addons_dir) else {
         return GameDetection::NotAClient;
@@ -111,16 +115,78 @@ pub fn detect_game(addons_dir: &Path) -> GameDetection {
     if !client.changes_game() {
         return GameDetection::Supported(client.usual);
     }
+    let stand_in = || last_known_game(addons_dir).unwrap_or(client.usual);
     let Some(version) = installed_version(addons_dir, client) else {
-        return GameDetection::Supported(client.usual);
+        return GameDetection::Supported(stand_in());
     };
     match classic_flavor_for_version(version.major, version.minor) {
-        Some(flavor) => GameDetection::Supported(flavor),
+        Some(flavor) => {
+            // What the install said now stands in for the rest of this run, should it stop
+            // saying.
+            remember_last_known_game(addons_dir, flavor);
+            GameDetection::Supported(flavor)
+        }
         None => GameDetection::Unsupported {
             version: version.text,
-            usual: client.usual,
+            counts_as: stand_in(),
         },
     }
+}
+
+/// The game the install itself says the AddOns folder at `addons_dir` runs. `None` when
+/// nothing was read: a folder whose game never changes, install files that are missing or
+/// can't be read, or a version LemonUp has no rules for.
+pub fn game_the_install_reports(addons_dir: &Path) -> Option<GameFlavor> {
+    let client = Client::of_addons_dir(addons_dir).filter(|client| client.changes_game())?;
+    let version = installed_version(addons_dir, client)?;
+    classic_flavor_for_version(version.major, version.minor)
+}
+
+/// The game each AddOns folder last ran, as its addon list recorded it. Kept for this run
+/// only: the addon list is where it is stored.
+static LAST_KNOWN_GAMES: Mutex<Vec<(PathBuf, GameFlavor)>> = Mutex::new(Vec::new());
+
+/// Notes the game the AddOns folder at `addons_dir` ran when LemonUp last read its install.
+/// [`detect_game`] counts the folder as that game while the install can't be read or reports
+/// a version without rules, so a folder that moved on from its usual game is not taken for
+/// it again.
+pub fn remember_last_known_game(addons_dir: &Path, game: GameFlavor) {
+    let mut games = LAST_KNOWN_GAMES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match games
+        .iter_mut()
+        .find(|(known, _)| same_addons_folder(known, addons_dir))
+    {
+        Some(entry) => entry.1 = game,
+        None => games.push((addons_dir.to_path_buf(), game)),
+    }
+}
+
+/// The same, for a game read from the addon list rather than from the install: it is only
+/// taken when this run knows nothing of the folder yet, so a note from an earlier run never
+/// replaces a game the install reported in this one.
+pub fn assume_last_known_game(addons_dir: &Path, game: GameFlavor) {
+    // Looked up and added under one lock, so a game the install reports on another thread
+    // in between is never replaced.
+    let mut games = LAST_KNOWN_GAMES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !games
+        .iter()
+        .any(|(known, _)| same_addons_folder(known, addons_dir))
+    {
+        games.push((addons_dir.to_path_buf(), game));
+    }
+}
+
+fn last_known_game(addons_dir: &Path) -> Option<GameFlavor> {
+    LAST_KNOWN_GAMES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .find(|(known, _)| same_addons_folder(known, addons_dir))
+        .map(|(_, game)| *game)
 }
 
 /// A product's version as `.build.info` gives it.
@@ -500,7 +566,7 @@ mod tests {
                 detect_game(&addons),
                 GameDetection::Unsupported {
                     version: text.to_string(),
-                    usual,
+                    counts_as: usual,
                 },
                 "{folder} {version}"
             );
@@ -572,6 +638,106 @@ mod tests {
         fs::remove_dir(&build_info_path).expect("remove folder");
         fs::write(&build_info_path, [0xff, 0xfe, 0x00, 0x7c, 0x0a, 0xff]).expect("bytes");
         assert_eq!(detect_game(&addons), usual);
+    }
+
+    /// A read that fails after one that worked in the same run: the folder keeps the game
+    /// the install just said, with nothing noted by the addon list yet.
+    #[test]
+    fn a_folder_keeps_the_game_its_install_said_earlier_in_this_run() {
+        let temp = tempdir().expect("tempdir");
+        let addons = install(
+            temp.path(),
+            "_anniversary_",
+            Some("wow_anniversary"),
+            &build_info(&[("wow_anniversary", "3.4.5.65000")]),
+        );
+        assert_eq!(
+            detect_game(&addons),
+            GameDetection::Supported(GameFlavor::Wrath)
+        );
+
+        // The launcher is rewriting the file.
+        fs::remove_file(temp.path().join("World of Warcraft/.build.info")).expect("remove");
+        assert_eq!(
+            detect_game(&addons),
+            GameDetection::Supported(GameFlavor::Wrath)
+        );
+    }
+
+    #[test]
+    fn a_folder_the_install_says_nothing_about_counts_as_the_game_it_last_ran() {
+        let temp = tempdir().expect("tempdir");
+        let addons = install(temp.path(), "_anniversary_", Some("wow_anniversary"), "");
+        let build_info_path = temp.path().join("World of Warcraft/.build.info");
+        let write = |version: &str| {
+            fs::write(
+                &build_info_path,
+                build_info(&[("wow_anniversary", version)]),
+            )
+            .expect("build info");
+        };
+
+        // Never seen running a game: the folder's usual one.
+        fs::remove_file(&build_info_path).expect("remove");
+        assert_eq!(
+            detect_game(&addons),
+            GameDetection::Supported(GameFlavor::Tbc)
+        );
+        assert_eq!(super::game_the_install_reports(&addons), None);
+
+        // It ran Wrath when LemonUp last read the install.
+        super::remember_last_known_game(&addons, GameFlavor::Wrath);
+        assert_eq!(
+            detect_game(&addons),
+            GameDetection::Supported(GameFlavor::Wrath)
+        );
+
+        // A version without rules: still counted as the game it last ran.
+        write("6.0.1.80000");
+        assert_eq!(
+            detect_game(&addons),
+            GameDetection::Unsupported {
+                version: "6.0.1".to_string(),
+                counts_as: GameFlavor::Wrath,
+            }
+        );
+        assert_eq!(super::game_the_install_reports(&addons), None);
+
+        // A note from the addon list doesn't replace what this run already knows.
+        super::assume_last_known_game(&addons, GameFlavor::Cata);
+        assert_eq!(
+            detect_game(&addons),
+            GameDetection::Unsupported {
+                version: "6.0.1".to_string(),
+                counts_as: GameFlavor::Wrath,
+            }
+        );
+
+        // What the install says always wins.
+        write("2.5.6.70577");
+        assert_eq!(
+            detect_game(&addons),
+            GameDetection::Supported(GameFlavor::Tbc)
+        );
+        assert_eq!(
+            super::game_the_install_reports(&addons),
+            Some(GameFlavor::Tbc)
+        );
+
+        // Another folder of the same install is not this one.
+        let other = install(temp.path(), "_classic_", Some("wow_classic"), "");
+        assert_eq!(
+            detect_game(&other),
+            GameDetection::Supported(GameFlavor::Mists)
+        );
+        // A folder whose game never changes reports nothing and remembers nothing.
+        let retail = install(temp.path(), "_retail_", Some("wow"), "");
+        super::remember_last_known_game(&retail, GameFlavor::Mists);
+        assert_eq!(
+            detect_game(&retail),
+            GameDetection::Supported(GameFlavor::Retail)
+        );
+        assert_eq!(super::game_the_install_reports(&retail), None);
     }
 
     #[test]

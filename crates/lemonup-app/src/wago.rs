@@ -2309,6 +2309,76 @@ mod tests {
         assert_eq!(rows[0].version, own.version);
     }
 
+    /// The folder runs Retail. A Wago.io update that replaced another game's files says so
+    /// in the row, or the same update would be offered again forever.
+    #[test]
+    fn an_update_notes_that_the_files_are_now_for_the_folders_game() {
+        use lemonup_core::GameFlavor;
+        let temp = tempdir().expect("tempdir");
+        let addon_dir = temp
+            .path()
+            .join("_retail_")
+            .join("Interface")
+            .join("AddOns");
+        fs::create_dir_all(addon_dir.join("Foo")).expect("create addon folder");
+        let mut database = StateDatabase::open(temp.path().join("state.sqlite")).expect("open db");
+        let mut tracked = lemonup_core::AddonRecord::new("Foo", "Foo", SourceKind::Wago);
+        tracked.version = Some("1.0".to_string());
+        tracked.source_url = Some("https://addons.wago.io/addons/abc123".to_string());
+        database.record_managed_addon(&tracked).expect("seed");
+        let mut tracked = database
+            .get_addon_by_folder("Foo")
+            .expect("get")
+            .expect("row");
+        tracked.installed_for = Some(GameFlavor::Mists);
+        database.upsert_addon(&tracked).expect("files for Mists");
+        assert_eq!(
+            tracked.files_for_another_game_than(GameFlavor::Retail),
+            Some(GameFlavor::Mists)
+        );
+        let addon = WagoAddonSummary {
+            id: "abc123".to_string(),
+            display_name: "Foo".to_string(),
+            summary: None,
+            owner: None,
+            authors: Vec::new(),
+            website_url: Some("https://addons.wago.io/addons/abc123".to_string()),
+            download_count: None,
+            releases: WagoReleases {
+                stable: Some(WagoRelease {
+                    label: Some("1.0".to_string()),
+                    download_link: Some("https://addons.wago.io/download/foo.zip".to_string()),
+                    link: None,
+                }),
+                beta: None,
+                alpha: None,
+            },
+        };
+        let bytes = build_zip(&[(
+            "Foo/Foo.toc",
+            "## Title: Foo\n## Version: 1.0\n## Interface: 110205\n",
+        )]);
+
+        update_downloaded_wago_addon(
+            &mut database,
+            &addon_dir,
+            &tracked,
+            &addon,
+            &bytes,
+            WagoStability::Stable,
+            crate::update_targets::ReplaceNotLinked::NONE,
+            false,
+        )
+        .expect("update");
+
+        let stored = database
+            .get_addon_by_folder("Foo")
+            .expect("get")
+            .expect("row");
+        assert_eq!(stored.installed_for, Some(GameFlavor::Retail));
+        assert_eq!(stored.files_for_another_game_than(GameFlavor::Retail), None);
+    }
+
     #[test]
     fn update_downloaded_wago_addon_replaces_owned_folders_and_preserves_install_time() {
         let temp = tempdir().expect("tempdir");

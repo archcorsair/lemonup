@@ -1482,6 +1482,10 @@ struct DashboardItem {
     interface: Option<String>,
     git_commit: Option<String>,
     release_tag: Option<String>,
+    /// The game its folder runs, and the game its files were installed for; see
+    /// `AddonRecord::files_for_another_game`.
+    flavor: GameFlavor,
+    installed_for: Option<GameFlavor>,
     remote_version: Option<String>,
     installed_at: OffsetDateTime,
     updated_at: OffsetDateTime,
@@ -1674,6 +1678,8 @@ impl DashboardState {
                     interface: addon.interface,
                     git_commit: addon.git_commit,
                     release_tag: addon.release_tag,
+                    flavor: addon.flavor,
+                    installed_for: addon.installed_for,
                     remote_version: addon.remote_version,
                     installed_at: addon.installed_at,
                     updated_at: addon.updated_at,
@@ -2237,7 +2243,11 @@ impl DashboardState {
                 || addon.git_commit != item.git_commit
                 || addon.release_tag != item.release_tag
                 || addon.source != item.source
-                || addon.source_url != item.source_url;
+                || addon.source_url != item.source_url
+                // An update at the same version that replaced another game's files.
+                || addon.installed_for != item.installed_for
+                // The folder moved to another game: what failed was about the old one.
+                || addon.flavor != item.flavor;
             // Check times are whole seconds: a check that found a new version counts too.
             let checked = (addon.last_checked_at.is_some()
                 && addon.last_checked_at != item.last_checked_at)
@@ -8070,7 +8080,22 @@ impl App {
                 self.reload_if_state_changed();
             }
             AppAction::ReplaceDashboardAddons(addons) => {
+                // The folder runs another game than the header names: it moved to a new
+                // expansion while LemonUp was open. The games are read again, so the
+                // header names the game the folder runs.
+                let game_moved_on = self
+                    .current_game()
+                    .and_then(|game| game.flavor)
+                    .is_some_and(|named| {
+                        self.effective_addon_dir
+                            .as_deref()
+                            .and_then(GameFlavor::detect_from_path)
+                            .is_some_and(|runs| runs != named)
+                    });
                 self.dashboard.replace_addons(addons);
+                if game_moved_on {
+                    self.reload_games();
+                }
                 self.refresh_update_not_linked_on_disk();
                 if !self.list_opened {
                     self.list_opened = true;
@@ -9734,7 +9759,16 @@ async fn run_dashboard_check_task(
     mut on_event: impl FnMut(AppTaskEvent),
 ) -> std::result::Result<DashboardCheckOutcome, String> {
     let mut database = StateDatabase::open(state_db_file).map_err(|error| error.to_string())?;
-    let installed = database.list_addons().map_err(|error| error.to_string())?;
+    let mut installed = database.list_addons().map_err(|error| error.to_string())?;
+    let mut targets = folders.to_vec();
+    if let Some(addon_dir) = addon_dir
+        && let Some(scanned) = rescan_when_the_game_moved_on(state_db_file, addon_dir, &installed)?
+    {
+        installed = scanned;
+        // An addon the scan found gone from the folder is no longer checked.
+        targets.retain(|folder| installed.iter().any(|addon| addon.folder == *folder));
+    }
+    let folders = targets.as_slice();
     let stale = stale_target_selectors(&installed, folders, check_interval_secs);
     on_event(AppTaskEvent::DashboardJobStep(
         DashboardJobStep::CheckTargets(stale.clone()),
@@ -10013,6 +10047,24 @@ fn scan_warning_text(summary: &ScanSummary) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
+/// Reads the AddOns folder again before a check when no row of `installed` is for the game
+/// the folder runs: it moved to a new expansion, and nothing has read it since. The rows,
+/// the game noted for the folder and what the check finds are then all about the same game.
+/// Returns the rows after that scan, or `None` when none was needed. One row for the game is
+/// enough to know a scan has seen it: a row the scan can't read keeps its old game, and
+/// must not make every check scan.
+fn rescan_when_the_game_moved_on(
+    state_db_file: &Path,
+    addon_dir: &Path,
+    installed: &[AddonRecord],
+) -> std::result::Result<Option<Vec<AddonRecord>>, String> {
+    let game = GameFlavor::for_addons_dir(addon_dir);
+    if installed.is_empty() || installed.iter().any(|addon| addon.flavor == game) {
+        return Ok(None);
+    }
+    Ok(Some(sync_dashboard_state(state_db_file, addon_dir)?.addons))
+}
+
 fn sync_dashboard_state(
     state_db_file: &Path,
     addon_dir: &Path,
@@ -10059,6 +10111,8 @@ fn dashboard_item_to_addon_record(item: &DashboardItem) -> AddonRecord {
     addon.remote_version = item.remote_version.clone();
     addon.git_commit = item.git_commit.clone();
     addon.release_tag = item.release_tag.clone();
+    addon.flavor = item.flavor;
+    addon.installed_for = item.installed_for;
     addon.last_checked_at = item.last_checked_at;
     addon
 }
@@ -10399,6 +10453,10 @@ fn dashboard_check_status_message(
     errors: usize,
 ) -> String {
     let checked = live_checked + cached;
+    // Every addon the check was for is gone: the scan before it found the folders deleted.
+    if total == 0 {
+        return "Nothing to check: no longer in your AddOns folder".to_string();
+    }
     if checked == 0 && errors == 0 {
         return "Nothing to check: none of these addons are linked".to_string();
     }
@@ -16153,6 +16211,18 @@ pick = "A Pick from TukUI."
     }
 
     #[test]
+    fn a_check_of_addons_that_are_gone_says_so() {
+        assert_eq!(
+            super::dashboard_check_status_message(&[], 0, 0, 0, 0),
+            "Nothing to check: no longer in your AddOns folder"
+        );
+        assert_eq!(
+            super::dashboard_check_status_message(&["Mine".to_string()], 1, 0, 0, 0),
+            "Nothing to check: none of these addons are linked"
+        );
+    }
+
+    #[test]
     fn dashboard_check_status_humanizes_recently_checked_single_target() {
         assert_eq!(
             super::dashboard_check_status_message(&["BigWigs".to_string()], 1, 0, 1, 0),
@@ -16893,6 +16963,103 @@ pick = "A Pick from TukUI."
                 .iter()
                 .any(|action| matches!(action, AppAction::StartDashboardUpdateSelected { .. }))
         );
+    }
+
+    #[test]
+    fn update_all_targets_an_addon_whose_files_are_for_another_game() {
+        let mut app = app_for_tests(ShellMode::Dashboard);
+        app.effective_addon_dir = Some(PathBuf::from("C:\\Sandbox\\AddOns"));
+        // The same version at the source, but the files were installed for TBC and the
+        // folder runs Wrath now.
+        let mut moved = versioned(SourceKind::Wago, "1.0", Some("1.0"));
+        moved.name = "Moved".to_string();
+        moved.folder = "Moved".to_string();
+        moved.flavor = lemonup_core::GameFlavor::Wrath;
+        moved.installed_for = Some(lemonup_core::GameFlavor::Tbc);
+        let mut here = versioned(SourceKind::Wago, "2.0", Some("2.0"));
+        here.flavor = lemonup_core::GameFlavor::Wrath;
+        here.installed_for = Some(lemonup_core::GameFlavor::Wrath);
+        app.dashboard = DashboardState::from_addons(vec![moved, here]);
+
+        let statuses = app
+            .dashboard
+            .items
+            .iter()
+            .map(|item| {
+                (
+                    item.folder.as_str(),
+                    super::dashboard_item_update_status(item),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            statuses,
+            vec![
+                ("Moved", lemonup_core::UpdateStatus::UpdateAvailable),
+                ("Addon", lemonup_core::UpdateStatus::UpToDate),
+            ]
+        );
+        let actions = app.update(AppMessage::DashboardRunUpdateAll);
+        let folders = actions.iter().find_map(|action| match action {
+            AppAction::StartDashboardUpdateSelected { folders, .. } => Some(folders.clone()),
+            _ => None,
+        });
+        assert_eq!(folders, Some(vec!["Moved".to_string()]));
+        // The row Details and an update work from says the same.
+        let files_for = app
+            .dashboard
+            .items
+            .iter()
+            .map(|item| super::dashboard_item_to_addon_record(item).files_for_another_game())
+            .collect::<Vec<_>>();
+        assert_eq!(files_for, vec![Some(lemonup_core::GameFlavor::Tbc), None]);
+
+        // Details says why the same version is an update, and only for that addon.
+        let why =
+            "Your files are for TBC Anniversary. The update installs the ones for Wrath Classic.";
+        for (folder, said) in [("Moved", true), ("Addon", false)] {
+            let index = app
+                .dashboard
+                .rows
+                .iter()
+                .position(|row| row.folder == folder)
+                .expect("row");
+            app.dashboard.list_state.select(Some(index));
+            app.apply(AppAction::SetInspectOverlay(true));
+            for (width, height) in [(80, 24), (140, 40)] {
+                // The sentence wraps, so it is read with the line breaks and the panel's
+                // edge taken out.
+                let text = render_rows(&mut app, width, height)
+                    .join(" ")
+                    .replace('│', " ");
+                let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                assert_eq!(text.contains(why), said, "{folder} {width}: {text}");
+            }
+            app.apply(AppAction::SetInspectOverlay(false));
+        }
+
+        // An update that also replaces a "Not linked" folder still says why it is one.
+        app.update_not_linked
+            .insert("Moved".to_string(), vec!["Extra".to_string()]);
+        app.update_not_linked_on_disk.insert("extra".to_string());
+        let index = app
+            .dashboard
+            .rows
+            .iter()
+            .position(|row| row.folder == "Moved")
+            .expect("row");
+        app.dashboard.list_state.select(Some(index));
+        app.apply(AppAction::SetInspectOverlay(true));
+        for (width, height) in [(80, 24), (140, 40)] {
+            let text = render_rows(&mut app, width, height)
+                .join(" ")
+                .replace('│', " ");
+            let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(
+                text.contains(&format!("Update ready, replaces Not linked: Extra. {why}")),
+                "{width}: {text}"
+            );
+        }
     }
 
     #[test]
@@ -18405,12 +18572,18 @@ pick = "A Pick from TukUI."
             record("Renamed"),
             record("Untouched"),
         );
-        let (mut retitled, mut found) = (record("Retitled"), record("Found"));
+        let (mut retitled, mut found, mut moved) =
+            (record("Retitled"), record("Found"), record("Moved"));
+        // Its files are for TBC Anniversary, and the folder runs Wrath Classic now.
+        let mut regamed = record("Regamed");
+        regamed.flavor = lemonup_core::GameFlavor::Wrath;
+        regamed.installed_for = Some(lemonup_core::GameFlavor::Tbc);
         // Checked earlier in the same second the CLI checks it again below.
         found.last_checked_at = Some(base);
         found.remote_version = Some("1.0".to_string());
         for addon in [
-            &checked, &updated, &rescanned, &renamed, &untouched, &retitled, &found,
+            &checked, &updated, &rescanned, &renamed, &untouched, &retitled, &found, &regamed,
+            &moved,
         ] {
             cli.upsert_addon(addon).expect("seed");
         }
@@ -18426,6 +18599,7 @@ pick = "A Pick from TukUI."
             "Untouched",
             "Returned",
             "Found",
+            "Moved",
         ] {
             app.dashboard
                 .check_failures
@@ -18433,7 +18607,12 @@ pick = "A Pick from TukUI."
         }
         app.dashboard.set_update_results(
             Vec::new(),
-            vec!["Updated".to_string(), "Untouched".to_string()],
+            vec![
+                "Updated".to_string(),
+                "Untouched".to_string(),
+                "Regamed".to_string(),
+                "Moved".to_string(),
+            ],
         );
         let toc = |title: &str| lemonup_core::TocFieldValues {
             title: Some(title.to_string()),
@@ -18476,16 +18655,24 @@ pick = "A Pick from TukUI."
         cli.record_check_result(&found, Some("2.0"), None, None, base)
             .expect("check")
             .expect("row");
+        // The CLI's update put Wrath's files there, at the same version.
+        regamed.installed_for = Some(lemonup_core::GameFlavor::Wrath);
+        cli.upsert_addon(&regamed).expect("update for the new game");
+        // And its scan found the folder of "Moved" running another game.
+        moved.flavor = lemonup_core::GameFlavor::Wrath;
+        cli.upsert_addon(&moved).expect("a scan as the new game");
 
         app.next_state_check = Instant::now();
         for action in app.update(AppMessage::Tick) {
             app.apply(action);
         }
 
-        for folder in ["Checked", "Updated", "Returned", "Found"] {
+        for folder in ["Checked", "Updated", "Returned", "Found", "Moved"] {
             assert!(app.dashboard.check_failure(folder).is_none(), "{folder}");
         }
         assert!(app.dashboard.update_result("Updated").is_none());
+        assert!(app.dashboard.update_result("Regamed").is_none());
+        assert!(app.dashboard.update_result("Moved").is_none());
         assert!(app.dashboard.check_failure("Rescanned").is_some());
         assert!(app.dashboard.check_failure("Untouched").is_some());
         assert_eq!(
@@ -28222,6 +28409,281 @@ pick = "A Pick from TukUI."
                 .expect_err("refused");
             assert!(error.contains("is bound to"), "{error}");
             assert_eq!(std::fs::read(&paths.state_db_file).expect("read"), before);
+        }
+
+        /// What a background check saves is for the game the install reports, so that
+        /// game's addon list notes it.
+        #[tokio::test]
+        async fn a_background_check_notes_the_game_the_install_reports() {
+            let games = games(false);
+            let wow = games._temp.path().join("World of Warcraft");
+            let anniversary = install(games._temp.path(), "_anniversary_");
+            std::fs::write(
+                wow.join("_anniversary_").join(".flavor.info"),
+                "Product Flavor!STRING:0\nwow_anniversary\n",
+            )
+            .expect("flavor info");
+            std::fs::write(
+                wow.join(".build.info"),
+                "Active!DEC:1|Version!STRING:0|Product!STRING:0\n1|3.4.5.65000|wow_anniversary\n",
+            )
+            .expect("build info");
+            let paths = games.roots.paths("anniversary").expect("paths");
+            let mut config = AppConfig::new_unconfigured();
+            config.addon_dir = Some(anniversary.clone());
+            ConfigStore::new(paths.config_file.clone())
+                .write_config(&config)
+                .expect("write config");
+            std::fs::create_dir_all(&paths.data_dir).expect("data dir");
+            let database = StateDatabase::open(&paths.state_db_file).expect("db");
+            database.bind_addon_dir(&anniversary).expect("bind");
+
+            check_other_game(paths.clone(), None)
+                .await
+                .expect("checked");
+            assert_eq!(
+                database.last_known_game().expect("read"),
+                Some(lemonup_core::GameFlavor::Wrath)
+            );
+        }
+
+        /// The game in use moved to a new expansion while LemonUp was open. Once the list
+        /// has that game's rows, the header names it too.
+        #[test]
+        fn the_header_follows_a_folder_that_moved_to_a_new_expansion() {
+            let games = games(false);
+            let wow = games._temp.path().join("World of Warcraft");
+            let anniversary = install(games._temp.path(), "_anniversary_");
+            std::fs::write(
+                wow.join("_anniversary_").join(".flavor.info"),
+                "Product Flavor!STRING:0\nwow_anniversary\n",
+            )
+            .expect("flavor info");
+            let game_version = |version: &str| {
+                std::fs::write(
+                    wow.join(".build.info"),
+                    format!(
+                        "Active!DEC:1|Version!STRING:0|Product!STRING:0\n1|{version}|wow_anniversary\n"
+                    ),
+                )
+                .expect("build info");
+            };
+            game_version("2.5.5.65000");
+            let created = lemonup_core::profiles::create_profile(&games.roots, &anniversary, None)
+                .expect("create anniversary");
+            let mut app = open_app(&games, &created.paths.profile);
+            assert_eq!(app.current_game_name(), "TBC Anniversary");
+
+            game_version("3.4.5.65000");
+            // One row is of a folder the scan couldn't read, so it still has the old game.
+            let mut scanned = AddonRecord::new("Foo", "Foo", SourceKind::Manual);
+            scanned.flavor = lemonup_core::GameFlavor::Wrath;
+            let mut unread = AddonRecord::new("Unread", "Unread", SourceKind::Manual);
+            unread.flavor = lemonup_core::GameFlavor::Tbc;
+            app.apply(AppAction::ReplaceDashboardAddons(vec![scanned, unread]));
+            assert_eq!(app.current_game_name(), "Wrath Classic");
+        }
+
+        /// The game moved to a new expansion while LemonUp was open. A check reads the
+        /// folder again first, so the list and the game noted for the folder follow, and
+        /// a linked addon's files are known to be for the old game.
+        #[tokio::test]
+        async fn a_check_reads_the_folder_again_when_its_game_changed() {
+            use lemonup_core::GameFlavor;
+            let temp = tempdir().expect("tempdir");
+            let wow = temp.path().join("World of Warcraft");
+            let anniversary = install(temp.path(), "_anniversary_");
+            std::fs::write(
+                wow.join("_anniversary_").join(".flavor.info"),
+                "Product Flavor!STRING:0\nwow_anniversary\n",
+            )
+            .expect("flavor info");
+            let game_version = |version: &str| {
+                std::fs::write(
+                    wow.join(".build.info"),
+                    format!(
+                        "Active!DEC:1|Version!STRING:0|Product!STRING:0\n1|{version}|wow_anniversary\n"
+                    ),
+                )
+                .expect("build info");
+            };
+            game_version("2.5.5.65000");
+            for folder in ["Linked", "Local", "Gone"] {
+                std::fs::create_dir_all(anniversary.join(folder)).expect("addon folder");
+                std::fs::write(
+                    anniversary.join(folder).join(format!("{folder}.toc")),
+                    format!("## Interface: 20505\n## Title: {folder}\n## Version: 1.0\n"),
+                )
+                .expect("toc");
+            }
+            let state_db_file = temp.path().join("state.sqlite");
+            let mut database = StateDatabase::open(&state_db_file).expect("db");
+            database.bind_addon_dir(&anniversary).expect("bind");
+            let mut linked = AddonRecord::new("Linked", "Linked", SourceKind::GitHub);
+            linked.flavor = GameFlavor::Tbc;
+            linked.version = Some("1.0".to_string());
+            linked.source_url = Some("https://github.com/example/linked".to_string());
+            database.record_managed_addon(&linked).expect("install");
+            crate::app::sync_dashboard_state(&state_db_file, &anniversary).expect("scan");
+            assert_eq!(
+                database.last_known_game().expect("read"),
+                Some(GameFlavor::Tbc)
+            );
+
+            // Only "Not linked" addons are checked, so nothing goes online. One of them was
+            // deleted outside LemonUp: the scan drops it, and the check goes on without it.
+            game_version("3.4.5.65000");
+            std::fs::remove_dir_all(anniversary.join("Gone")).expect("delete outside");
+            let check = |folders: &[&str]| {
+                let folders: Vec<String> =
+                    folders.iter().map(|folder| folder.to_string()).collect();
+                let (state_db_file, anniversary) = (state_db_file.clone(), anniversary.clone());
+                async move {
+                    crate::app::run_dashboard_check_task(
+                        &state_db_file,
+                        Some(&anniversary),
+                        &folders,
+                        None,
+                        3600,
+                        |_| {},
+                    )
+                    .await
+                }
+            };
+            let outcome = check(&["Local", "Gone"]).await.expect("checked");
+            assert_eq!(outcome.targets, vec!["Local".to_string()]);
+            assert_eq!(outcome.total, 1);
+
+            let linked = outcome
+                .addons
+                .iter()
+                .find(|addon| addon.folder == "Linked")
+                .expect("row");
+            assert_eq!(linked.source, SourceKind::GitHub);
+            assert_eq!(linked.flavor, GameFlavor::Wrath);
+            assert_eq!(linked.files_for_another_game(), Some(GameFlavor::Tbc));
+            assert_eq!(
+                database.last_known_game().expect("read"),
+                Some(GameFlavor::Wrath)
+            );
+
+            // A check of only the addon that is gone has nothing left to check.
+            game_version("2.5.5.65000");
+            std::fs::remove_dir_all(anniversary.join("Local")).expect("delete outside");
+            let outcome = check(&["Local"]).await.expect("checked");
+            assert_eq!((outcome.total, outcome.errors), (0, 0));
+            assert!(outcome.addons.iter().all(|addon| addon.folder != "Local"));
+        }
+
+        /// A row the scan can't read keeps its old game for good. It must not make every
+        /// check read the whole folder again.
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_row_the_scan_cant_read_never_makes_a_check_scan() {
+            use lemonup_core::GameFlavor;
+            let temp = tempdir().expect("tempdir");
+            let wow = temp.path().join("World of Warcraft");
+            let anniversary = install(temp.path(), "_anniversary_");
+            std::fs::write(
+                wow.join("_anniversary_").join(".flavor.info"),
+                "Product Flavor!STRING:0\nwow_anniversary\n",
+            )
+            .expect("flavor info");
+            std::fs::write(
+                wow.join(".build.info"),
+                "Active!DEC:1|Version!STRING:0|Product!STRING:0\n1|3.4.5.65000|wow_anniversary\n",
+            )
+            .expect("build info");
+            for folder in ["Local", "Other"] {
+                std::fs::create_dir_all(anniversary.join(folder)).expect("addon folder");
+                std::fs::write(
+                    anniversary.join(folder).join(format!("{folder}.toc")),
+                    format!("## Interface: 30405\n## Title: {folder}\n## Version: 1.0\n"),
+                )
+                .expect("toc");
+            }
+            std::os::unix::fs::symlink(anniversary.join("nowhere"), anniversary.join("Broken"))
+                .expect("a link to nothing");
+            let state_db_file = temp.path().join("state.sqlite");
+            let database = StateDatabase::open(&state_db_file).expect("db");
+            database.bind_addon_dir(&anniversary).expect("bind");
+            let mut broken = AddonRecord::new("Broken", "Broken", SourceKind::Manual);
+            broken.flavor = GameFlavor::Tbc;
+            database.upsert_addon(&broken).expect("an old row");
+            let scanned = crate::app::sync_dashboard_state(&state_db_file, &anniversary)
+                .expect("scan")
+                .addons;
+            let game_of = |folder: &str| {
+                scanned
+                    .iter()
+                    .find(|addon| addon.folder == folder)
+                    .map(|addon| addon.flavor)
+            };
+            assert_eq!(game_of("Local"), Some(GameFlavor::Wrath));
+            assert_eq!(game_of("Broken"), Some(GameFlavor::Tbc));
+
+            // A scan would drop the row of a folder deleted outside LemonUp.
+            std::fs::remove_dir_all(anniversary.join("Other")).expect("delete outside");
+            let outcome = crate::app::run_dashboard_check_task(
+                &state_db_file,
+                Some(&anniversary),
+                &["Local".to_string()],
+                None,
+                3600,
+                |_| {},
+            )
+            .await
+            .expect("checked");
+            assert!(outcome.addons.iter().any(|addon| addon.folder == "Other"));
+        }
+
+        /// Another game moved to a new expansion. Its background check reads its folder
+        /// again first, so its rows are for the new game and the games list counts what
+        /// the check finds for it.
+        #[tokio::test]
+        async fn a_background_check_reads_the_folder_again_when_its_game_changed() {
+            use lemonup_core::GameFlavor;
+            let games = games(false);
+            let wow = games._temp.path().join("World of Warcraft");
+            let anniversary = install(games._temp.path(), "_anniversary_");
+            std::fs::write(
+                wow.join("_anniversary_").join(".flavor.info"),
+                "Product Flavor!STRING:0\nwow_anniversary\n",
+            )
+            .expect("flavor info");
+            std::fs::write(
+                wow.join(".build.info"),
+                "Active!DEC:1|Version!STRING:0|Product!STRING:0\n1|3.4.5.65000|wow_anniversary\n",
+            )
+            .expect("build info");
+            std::fs::create_dir_all(anniversary.join("Local")).expect("addon folder");
+            std::fs::write(
+                anniversary.join("Local").join("Local.toc"),
+                "## Interface: 30405\n## Title: Local\n## Version: 1.0\n",
+            )
+            .expect("toc");
+            let paths = games.roots.paths("anniversary").expect("paths");
+            let mut config = AppConfig::new_unconfigured();
+            config.addon_dir = Some(anniversary.clone());
+            ConfigStore::new(paths.config_file.clone())
+                .write_config(&config)
+                .expect("write config");
+            std::fs::create_dir_all(&paths.data_dir).expect("data dir");
+            let database = StateDatabase::open(&paths.state_db_file).expect("db");
+            database.bind_addon_dir(&anniversary).expect("bind");
+            // Only a "Not linked" addon, so nothing goes online. Its row is from TBC.
+            let mut local = AddonRecord::new("Local", "Local", SourceKind::Manual);
+            local.flavor = GameFlavor::Tbc;
+            database.upsert_addon(&local).expect("an old row");
+
+            check_other_game(paths.clone(), None)
+                .await
+                .expect("checked");
+            let stored = database
+                .get_addon_by_folder("Local")
+                .expect("get")
+                .expect("row");
+            assert_eq!(stored.flavor, GameFlavor::Wrath);
         }
 
         /// The game in use may be saving the settings all games share: a check of another

@@ -3276,6 +3276,42 @@ games = ["forever"]
         (addon_dir, database, tracked, bytes)
     }
 
+    /// The folder runs Retail. An update that replaced another game's files says so in the
+    /// row, or the same update would be offered again forever.
+    #[test]
+    fn an_update_notes_that_the_files_are_now_for_the_folders_game() {
+        let temp = tempdir().expect("tempdir");
+        let (addon_dir, mut database, _, bytes) = seed_foo_with_options(temp.path());
+        let mut tracked = database
+            .get_addon_by_folder("Foo")
+            .expect("get")
+            .expect("row");
+        tracked.installed_for = Some(GameFlavor::Mists);
+        database.upsert_addon(&tracked).expect("files for Mists");
+        assert_eq!(
+            tracked.files_for_another_game_than(GameFlavor::Retail),
+            Some(GameFlavor::Mists)
+        );
+
+        update_downloaded_github_addon(
+            &mut database,
+            &addon_dir,
+            &tracked,
+            &resolved_repo("x", "Foo"),
+            &bytes,
+            crate::update_targets::ReplaceNotLinked::NONE,
+            false,
+        )
+        .expect("update");
+
+        let stored = database
+            .get_addon_by_folder("Foo")
+            .expect("get")
+            .expect("row");
+        assert_eq!(stored.installed_for, Some(GameFlavor::Retail));
+        assert_eq!(stored.files_for_another_game_than(GameFlavor::Retail), None);
+    }
+
     #[cfg(unix)]
     #[test]
     fn failed_update_with_a_locked_owned_folder_leaves_folders_and_db_untouched() {

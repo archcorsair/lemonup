@@ -1971,6 +1971,8 @@ pub(super) fn dashboard_item_update_status(item: &DashboardItem) -> UpdateStatus
     addon.remote_version = item.remote_version.clone();
     addon.git_commit = item.git_commit.clone();
     addon.release_tag = item.release_tag.clone();
+    addon.flavor = item.flavor;
+    addon.installed_for = item.installed_for;
     let (status, _) = crate::update::determine_update_status(&addon);
     status
 }
