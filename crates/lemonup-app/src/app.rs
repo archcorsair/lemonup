@@ -7660,6 +7660,8 @@ impl App {
                 self.active_onboarding_cancel = None;
             }
             AppAction::SaveOnboardingConfig(config) => {
+                // Asked before the folder below becomes this game's own.
+                let rerun = self.setup_is_rerun();
                 let Some(path) = config.addon_dir.clone() else {
                     self.onboarding = self
                         .onboarding
@@ -7760,8 +7762,9 @@ impl App {
                         self.shell_mode = ShellMode::Dashboard;
                         self.list_opened = false;
                         // A profile that moved says where its old list went, and that
-                        // message has to be read: no question comes before it.
-                        let more_games = if moved {
+                        // message has to be read: no question comes before it. Setup run
+                        // again asks nothing either: step 1 said the others come later.
+                        let more_games = if moved || rerun {
                             Vec::new()
                         } else {
                             self.more_games_to_offer(&path)
@@ -27283,11 +27286,38 @@ pick = "A Pick from TukUI."
             app.games.games = games;
             assert!(screen(&mut app, 80, 24).contains(right_after));
 
+            // On "Somewhere else…" the folder to type replaces what was found.
+            press_key(&mut app, KeyCode::Down);
+            press_key(&mut app, KeyCode::Down);
+            let shown = screen(&mut app, 80, 24);
+            assert!(
+                matches!(&app.onboarding.phase, OnboardingPhase::Found(found)
+                    if found.selected_install().is_none())
+            );
+            assert!(!shown.contains("right after"), "{shown}");
+            assert!(shown.contains(later), "{shown}");
+            press_key(&mut app, KeyCode::Up);
+            press_key(&mut app, KeyCode::Up);
+            assert!(screen(&mut app, 80, 24).contains(right_after));
+
             // Setup run again for a game that has its folder: it may move the game instead.
             app.effective_addon_dir = Some(run.retail.clone());
             let shown = screen(&mut app, 80, 24);
             assert!(!shown.contains("right after"), "{shown}");
             assert!(shown.contains(later), "{shown}");
+
+            // Three games found, one of them not for this profile: one game comes after.
+            let run = first_run();
+            let era = install(run._temp.path(), "_classic_era_");
+            let mut app =
+                setup_that_found(&run, vec![run.retail.clone(), run.forever.clone(), era]);
+            assert!(
+                screen(&mut app, 80, 24).contains("You can add the others right after, or later.")
+            );
+            app.runtime = AppRuntime::new("dev".to_string(), None, vec![run.forever.clone()]);
+            app.games.games.clear();
+            let shown = screen(&mut app, 80, 24);
+            assert!(shown.contains(right_after), "{shown}");
 
             // The other game is set up already.
             let run = first_run();
@@ -27297,6 +27327,88 @@ pick = "A Pick from TukUI."
             let shown = screen(&mut app, 80, 24);
             assert!(!shown.contains("right after"), "{shown}");
             assert!(shown.contains(later), "{shown}");
+        }
+
+        #[test]
+        fn setup_run_again_asks_nothing() {
+            let run = first_run();
+            let mut app = setup_that_found(&run, vec![run.retail.clone(), run.forever.clone()]);
+            finish_setup(&mut app);
+            press_key(&mut app, KeyCode::Esc);
+            assert_eq!(app.shell_mode, ShellMode::Dashboard);
+
+            // Settings > change game folder, and the same game is kept.
+            send(&mut app, AppMessage::ConfigRunOnboarding);
+            let OnboardingPhase::Found(found) = &app.onboarding.phase else {
+                panic!("found: {:?}", app.onboarding.phase);
+            };
+            assert_eq!(found.installs.len(), 2);
+            assert!(!screen(&mut app, 80, 24).contains("right after"));
+            to_last_step(&mut app);
+            // Nothing comes before the list, and the key line says so.
+            assert!(!app.setup_found_more_games());
+            assert!(screen(&mut app, 120, 30).contains("enter finish and show my addons"));
+            press_key(&mut app, KeyCode::Enter);
+
+            assert_eq!(app.onboarding.more_games, None);
+            assert_eq!(app.shell_mode, ShellMode::Dashboard);
+            assert!(!profile_exists(&run.roots, "forever"));
+        }
+
+        #[test]
+        fn a_game_on_a_version_without_rules_is_not_offered() {
+            let run = first_run();
+            // `_classic_` moved on to an expansion this LemonUp doesn't know.
+            let classic = install(run._temp.path(), "_classic_");
+            std::fs::write(
+                run._temp
+                    .path()
+                    .join("World of Warcraft")
+                    .join(".build.info"),
+                "Branch!STRING:0|Active!DEC:1|Version!STRING:0|Product!STRING:0\n\
+                 us|1|6.0.1.80000|wow_classic\n",
+            )
+            .expect("build info");
+            assert_eq!(lemonup_core::GameFlavor::detect_from_path(&classic), None);
+
+            let found = vec![run.retail.clone(), run.forever.clone(), classic.clone()];
+            let mut app = setup_that_found(&run, found);
+            // Step 1 counts one game to come, not two.
+            assert!(
+                screen(&mut app, 80, 24)
+                    .contains("You can add the other one right after, or later.")
+            );
+            finish_setup(&mut app);
+            let offered = app
+                .onboarding
+                .more_games
+                .as_ref()
+                .expect("the question")
+                .installs
+                .iter()
+                .map(|install| install.addons_dir.clone())
+                .collect::<Vec<_>>();
+            assert_eq!(offered, vec![run.forever.clone()]);
+
+            // With no other game beside it, there is no question at all.
+            let run = first_run();
+            let classic = install(run._temp.path(), "_classic_");
+            std::fs::write(
+                run._temp
+                    .path()
+                    .join("World of Warcraft")
+                    .join(".build.info"),
+                "Branch!STRING:0|Active!DEC:1|Version!STRING:0|Product!STRING:0\n\
+                 us|1|6.0.1.80000|wow_classic\n",
+            )
+            .expect("build info");
+            let mut app = setup_that_found(&run, vec![run.retail.clone(), classic]);
+            assert!(!screen(&mut app, 80, 24).contains("right after"));
+            to_last_step(&mut app);
+            assert!(!app.setup_found_more_games());
+            press_key(&mut app, KeyCode::Enter);
+            assert_eq!(app.onboarding.more_games, None);
+            assert_eq!(app.shell_mode, ShellMode::Dashboard);
         }
 
         #[test]

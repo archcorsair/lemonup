@@ -659,6 +659,12 @@ impl App {
         }
     }
 
+    /// Whether "Set up another game?" may offer the game at `addons_dir`: one this game
+    /// may use, on a game version LemonUp can set up.
+    fn can_offer_game(&self, addons_dir: &Path) -> bool {
+        !self.is_guarded_path(addons_dir) && GameFlavor::detect_from_path(addons_dir).is_some()
+    }
+
     /// The other games Setup offers once the one at `chosen` is set up: the
     /// installs its search found, in the order it listed them, that no game
     /// uses yet and this game may use. None when Setup is only adding a
@@ -683,7 +689,7 @@ impl App {
             .filter(|install| {
                 let dir = &install.addons_dir;
                 !lemonup_core::paths::same_addons_folder(dir, chosen)
-                    && !self.is_guarded_path(dir)
+                    && self.can_offer_game(dir)
                     && !profiles
                         .iter()
                         .filter_map(|profile| profile.addon_dir.as_deref())
@@ -693,12 +699,13 @@ impl App {
             .collect()
     }
 
-    /// Whether Setup's search found a game besides the one chosen that this
-    /// game may use, so finishing may ask "Set up another game?" first. It
-    /// reads nothing from disk, so a game already set up counts too: the key
+    /// Whether Setup's search found a game besides the one chosen that
+    /// "Set up another game?" may offer, so finishing may ask it first. It
+    /// doesn't read which games are set up, so one that is counts too: the key
     /// line only promises the addon list when nothing can come before it.
+    /// Setup run again never asks.
     pub(super) fn setup_found_more_games(&self) -> bool {
-        if self.games.adding {
+        if self.setup_is_rerun() {
             return false;
         }
         let (OnboardingPhase::Found(found), Some(chosen)) =
@@ -708,37 +715,38 @@ impl App {
         };
         found.installs.iter().any(|install| {
             !lemonup_core::paths::same_addons_folder(&install.addons_dir, chosen)
-                && !self.is_guarded_path(&install.addons_dir)
+                && self.can_offer_game(&install.addons_dir)
         })
     }
 
-    /// Whether step 1 may say the other games can be set up right after this
-    /// one: only on a first setup with no other game set up yet, and another
-    /// game found that this game may use. It reads nothing from disk; when in
-    /// doubt it is false, and step 1 only says the others can be added later.
-    pub(super) fn setup_asks_about_the_other_games(
+    /// How many other games step 1 may say can be set up right after the one
+    /// picked: only on a first setup with no other game set up yet, counting
+    /// the found games "Set up another game?" may offer. None while a folder
+    /// is still to be typed ("Somewhere else…"), which replaces what was
+    /// found. When in doubt it is none, and step 1 only says the others can
+    /// be added later.
+    pub(super) fn games_to_set_up_right_after(
         &self,
         found: &crate::onboarding::FoundState,
-    ) -> bool {
+    ) -> usize {
         if self.setup_is_rerun()
+            || found.selected_install().is_none()
             || self
                 .games
                 .games
                 .iter()
                 .any(|game| game.profile != self.runtime.profile_name)
         {
-            return false;
+            return 0;
         }
-        let others = found
+        found
             .installs
             .iter()
             .enumerate()
             .filter(|(index, install)| {
-                *index != found.selected && !self.is_guarded_path(&install.addons_dir)
+                *index != found.selected && self.can_offer_game(&install.addons_dir)
             })
-            .count();
-        // On "Somewhere else…" the folder typed may be one of the games found.
-        others > usize::from(found.selected_install().is_none())
+            .count()
     }
 
     /// After the first game's setup was saved: asks "Set up another game?"
@@ -791,9 +799,7 @@ impl App {
         let mut added = Vec::new();
         let mut failed = Vec::new();
         for addon_dir in addon_dirs {
-            let name = GameFlavor::detect_from_path(addon_dir)
-                .map(game_name)
-                .unwrap_or("a game");
+            let name = game_name(GameFlavor::for_addons_dir(addon_dir));
             let created = self.create_new_addons_dir(addon_dir).and_then(|()| {
                 create_numbered_profile(&self.roots, addon_dir).map_err(|error| error.to_string())
             });

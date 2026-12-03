@@ -518,7 +518,8 @@ impl App {
             ));
             lines.push(Line::from(""));
         }
-        if found.installs.len() > 1 && self.setup_asks_about_the_other_games(found) {
+        let right_after = self.games_to_set_up_right_after(found);
+        if right_after > 0 {
             // First setup: the others can be set up right after this one.
             let muted = roles.muted;
             lines.push(Line::from(Span::styled(
@@ -526,7 +527,7 @@ impl App {
                 muted,
             )));
             lines.push(Line::from(Span::styled(
-                if found.installs.len() > 2 {
+                if right_after > 1 {
                     "You can add the others right after, or later."
                 } else {
                     "You can add the other one right after, or later."
