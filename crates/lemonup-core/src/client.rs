@@ -84,8 +84,14 @@ impl Client {
     /// Whether the folder's game can change with a patch. Such a folder's version is read
     /// from the install.
     fn changes_game(&self) -> bool {
-        !matches!(self.usual, GameFlavor::Retail | GameFlavor::Forever)
+        changes_with_patches(self.usual)
     }
+}
+
+/// Whether `game` is one a client folder moves on from with patches: the Classic games. A
+/// Retail or WoW Forever folder always runs that game, so nothing needs to remember it.
+pub(crate) fn changes_with_patches(game: GameFlavor) -> bool {
+    !matches!(game, GameFlavor::Retail | GameFlavor::Forever)
 }
 
 /// What an AddOns path's install says about the game it belongs to.

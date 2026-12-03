@@ -36,6 +36,9 @@ pub(crate) fn swap_with_toc_overrides(
     replaced: &[String],
     overrides: &BTreeMap<String, String>,
 ) -> Result<FolderSwap, String> {
+    // Every install and update places its folders here. None does on a game version LemonUp
+    // has no rules for: the package could be another game's.
+    lemonup_core::refuse_unknown_game_version(addon_dir)?;
     let (overrides, skipped) = toc_edit::usable_overrides(overrides);
     for warning in &skipped {
         tracing::warn!(folders = ?new_folders, "{warning}");
@@ -491,6 +494,64 @@ mod tests {
         assert_eq!(
             fs::read_to_string(addon_dir.join("Foo/Foo.toc")).expect("toc"),
             "## Title: Foo\n# LemonUp: ## Category: Combat\n# LemonUp-managed\n## Category: Mine\n"
+        );
+    }
+
+    #[test]
+    fn nothing_is_placed_on_a_game_version_without_rules() {
+        let temp = tempdir().expect("tempdir");
+        let source_root = temp.path().join("package");
+        let install = temp.path().join("World of Warcraft");
+        let addon_dir = install
+            .join("_anniversary_")
+            .join("Interface")
+            .join("AddOns");
+        fs::create_dir_all(source_root.join("Foo")).expect("package");
+        fs::create_dir_all(addon_dir.join("Foo")).expect("installed");
+        fs::write(source_root.join("Foo").join("Foo.toc"), b"## Title: New\n").expect("toc");
+        fs::write(addon_dir.join("Foo").join("Foo.toc"), b"## Title: Old\n").expect("toc");
+        let version = |version: &str| {
+            fs::write(
+                install.join(".build.info"),
+                format!(
+                    "Branch!STRING:0|Active!DEC:1|Version!STRING:0|Product!STRING:0\n\
+                     us|1|{version}|wow_anniversary\n"
+                ),
+            )
+            .expect("build info");
+        };
+        let place = |overrides: &BTreeMap<String, String>| {
+            swap_with_toc_overrides(
+                &addon_dir,
+                &source_root,
+                &["Foo".to_string()],
+                &["Foo".to_string()],
+                overrides,
+            )
+        };
+
+        version("6.0.1.65000");
+        for overrides in [BTreeMap::new(), overrides(&[("Category", "Mine")])] {
+            let Err(error) = place(&overrides) else {
+                panic!("held");
+            };
+            assert_eq!(
+                error,
+                "LemonUp doesn't support game version 6.0.1 yet. Update LemonUp, then try again."
+            );
+            assert_eq!(
+                fs::read_to_string(addon_dir.join("Foo/Foo.toc")).expect("toc"),
+                "## Title: Old\n"
+            );
+            assert!(!staging_left(&addon_dir));
+        }
+
+        // The same folder on a version LemonUp knows takes the package.
+        version("3.4.5.65000");
+        place(&BTreeMap::new()).expect("placed").commit();
+        assert_eq!(
+            fs::read_to_string(addon_dir.join("Foo/Foo.toc")).expect("toc"),
+            "## Title: New\n"
         );
     }
 }

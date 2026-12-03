@@ -3565,6 +3565,11 @@ pub struct App {
     /// setting the game up for the first time. None for a list with no addons: nothing
     /// moves.
     list_made_for: Option<PathBuf>,
+    /// The game version the AddOns folder in use runs, when LemonUp has no rules for it.
+    /// The list stays open, and nothing is checked, installed or updated until an updated
+    /// LemonUp knows the version: the keys that would say so instead. Read again whenever
+    /// the list is, and every time the list looks for another LemonUp's changes.
+    unknown_game_version: Option<String>,
     config_pane: ConfigPaneState,
     backup_pane: BackupPaneState,
     wago_api_key: Option<String>,
@@ -3696,7 +3701,17 @@ impl App {
         let backup_store = backup_root(&data_dir);
         let database = StateDatabase::open(state_db_file.clone())?;
         let addons = database.list_addons()?;
-        let list_made_for = database.bound_addon_dir()?.filter(|_| !addons.is_empty());
+        let bound_addon_dir = database.bound_addon_dir()?;
+        let list_made_for = bound_addon_dir.clone().filter(|_| !addons.is_empty());
+        // A list already set up for a folder still opens when the game version is all
+        // LemonUp doesn't know about it. Nothing is set up for such a folder.
+        let usable = |path: &Path| {
+            validate_addons_path(path).is_ok()
+                || (lemonup_core::held_game_version(path).is_some()
+                    && bound_addon_dir
+                        .as_deref()
+                        .is_some_and(|bound| lemonup_core::paths::same_addons_folder(bound, path)))
+        };
         let state_changes = StateChanges::watch(&state_db_file);
         let config_present = matches!(config_state, ConfigLoad::Loaded(_));
         let wago_env_key = environment_wago_api_key(process_env);
@@ -3720,14 +3735,16 @@ impl App {
                     )));
                 }
 
-                validate_addons_path(path).map_err(|error| {
-                    lemonup_core::LemonupError::InvalidArgument(format!(
-                        "invalid --addon-dir for profile '{}': {} | reason: {} | hint: omit --addon-dir to use the Location Finder, or pass a game's Interface\\AddOns folder, such as _retail_\\Interface\\AddOns",
-                        runtime.profile_name,
-                        path.display(),
-                        error
-                    ))
-                })?;
+                if !usable(path) {
+                    validate_addons_path(path).map_err(|error| {
+                        lemonup_core::LemonupError::InvalidArgument(format!(
+                            "invalid --addon-dir for profile '{}': {} | reason: {} | hint: omit --addon-dir to use the Location Finder, or pass a game's Interface\\AddOns folder, such as _retail_\\Interface\\AddOns",
+                            runtime.profile_name,
+                            path.display(),
+                            error
+                        ))
+                    })?;
+                }
 
                 Some(path.clone())
             }
@@ -3740,7 +3757,7 @@ impl App {
         // the user through setup, where confirming a folder rebinds on purpose.
         let mut binding_notice = None;
         if let Some(path) = effective_addon_dir.as_ref()
-            && validate_addons_path(path).is_ok()
+            && usable(path)
             && !runtime.is_guarded_path(path)
         {
             match check_addon_dir_binding(
@@ -3783,11 +3800,13 @@ impl App {
         let onboarding = OnboardingState::from_config(onboarding_config);
 
         let shell_mode = match effective_addon_dir.as_ref() {
-            Some(path) if validate_addons_path(path).is_ok() && !runtime.is_guarded_path(path) => {
-                ShellMode::Dashboard
-            }
+            Some(path) if usable(path) && !runtime.is_guarded_path(path) => ShellMode::Dashboard,
             _ => ShellMode::Onboarding,
         };
+        let unknown_game_version = effective_addon_dir
+            .as_deref()
+            .filter(|_| shell_mode == ShellMode::Dashboard)
+            .and_then(lemonup_core::unknown_game_version);
 
         let scan_state = if shell_mode == ShellMode::Dashboard {
             ScanState::Pending
@@ -3820,6 +3839,7 @@ impl App {
             shell_ui: ShellUiState::default(),
             config_present,
             list_made_for,
+            unknown_game_version,
             config_pane: ConfigPaneState::new(loaded_config),
             backup_pane: BackupPaneState {
                 backups: list_backups(&backup_dir).unwrap_or_default(),
@@ -4164,6 +4184,51 @@ impl App {
         }
     }
 
+    /// Reads the game version of the AddOns folder in use again. The game may have been
+    /// patched while LemonUp was open, to a version LemonUp has no rules for or back to
+    /// one it knows.
+    fn read_unknown_game_version(&mut self) {
+        self.unknown_game_version = self
+            .effective_addon_dir
+            .as_deref()
+            .and_then(lemonup_core::unknown_game_version);
+    }
+
+    /// What the list says while the AddOns folder runs a game version LemonUp has no rules
+    /// for.
+    fn unknown_game_version_text(&self) -> Option<String> {
+        let version = self.unknown_game_version.as_deref()?;
+        Some(format!(
+            "LemonUp doesn't support game version {version} yet. Update LemonUp."
+        ))
+    }
+
+    /// The note a key that would check, install, find or update gives instead, while the
+    /// AddOns folder runs a game version LemonUp has no rules for.
+    fn unknown_game_version_note(&self, message: &AppMessage) -> Option<AppAction> {
+        let text = self.unknown_game_version_text()?;
+        matches!(
+            message,
+            AppMessage::DashboardRunCheckSelected
+                | AppMessage::DashboardRunCheckAll
+                | AppMessage::DashboardRunUpdateSelected
+                | AppMessage::DashboardRunUpdateAll
+                | AppMessage::InspectRunCheck
+                | AppMessage::InspectRunUpdate
+                | AppMessage::OpenSearch(_)
+                | AppMessage::FindOnline
+                | AppMessage::Find(FindMessage::Open | FindMessage::OpenOne)
+                | AppMessage::ConfigImportAddons
+        )
+        .then(|| {
+            AppAction::SetStatus(self.dashboard_status_for(
+                StatusKind::Note,
+                self.dashboard.detail_mode,
+                &text,
+            ))
+        })
+    }
+
     /// The note `c`, `C`, `u` and `U` give while a job runs.
     fn dashboard_job_running_note(&self) -> Option<AppAction> {
         let note = match self.dashboard_job_running()? {
@@ -4390,6 +4455,7 @@ impl App {
             StatusOffer::UndoDelete => self.undo_delete.is_some(),
             StatusOffer::UpdateAll => {
                 self.dashboard_job_running().is_none()
+                    && self.unknown_game_version.is_none()
                     && !self.dashboard.update_ready_folders().is_empty()
             }
         }
@@ -5249,6 +5315,9 @@ impl App {
     }
 
     fn update(&self, message: AppMessage) -> Vec<AppAction> {
+        if let Some(note) = self.unknown_game_version_note(&message) {
+            return vec![note];
+        }
         match message {
             AppMessage::Tick => {
                 let mut actions = vec![AppAction::AdvanceMotionTick];
@@ -8078,6 +8147,7 @@ impl App {
             AppAction::ReloadIfStateChanged => {
                 self.next_state_check = Instant::now() + STATE_CHANGE_CHECK_INTERVAL;
                 self.reload_if_state_changed();
+                self.read_unknown_game_version();
             }
             AppAction::ReplaceDashboardAddons(addons) => {
                 // The folder runs another game than the header names: it moved to a new
@@ -8096,6 +8166,7 @@ impl App {
                 if game_moved_on {
                     self.reload_games();
                 }
+                self.read_unknown_game_version();
                 self.refresh_update_not_linked_on_disk();
                 if !self.list_opened {
                     self.list_opened = true;
@@ -8814,6 +8885,14 @@ impl App {
         if !folder.is_dir() {
             return error("That is a file. Type or paste the folder it is in.");
         }
+        // A folder of a game on a version LemonUp has no rules for is said here. Without
+        // this, Setup would list the install's other games and never say why this one is
+        // missing.
+        if let Some(version) = lemonup_core::unknown_game_version_at(&folder) {
+            return error(&format!(
+                "LemonUp doesn't support game version {version} yet. Update LemonUp, then try again."
+            ));
+        }
         let paths = resolve_install_addons_paths(&folder);
         if paths.is_empty() {
             return self.onboarding_scan_actions(folder);
@@ -8827,6 +8906,7 @@ impl App {
     /// the list rather than closing LemonUp.
     fn setup_is_rerun(&self) -> bool {
         self.games.adding
+            || self.unknown_game_version.is_some()
             || self.effective_addon_dir.as_deref().is_some_and(|path| {
                 validate_addons_path(path).is_ok() && !self.is_guarded_path(path)
             })
@@ -8836,6 +8916,11 @@ impl App {
     fn game_client_label(&self) -> String {
         match self.effective_addon_dir.as_deref() {
             None => "No AddOns folder set".to_string(),
+            // On a game version LemonUp has no rules for, the folder keeps the name of the
+            // game it last ran: that is the game its addon list is for.
+            Some(path) if self.unknown_game_version.is_some() => {
+                lemonup_core::profiles::game_name(GameFlavor::for_addons_dir(path)).to_string()
+            }
             Some(path) => GameFlavor::detect_from_path(path)
                 .map_or("AddOns", lemonup_core::profiles::game_name)
                 .to_string(),
@@ -8868,6 +8953,7 @@ impl App {
             || !self.find.replacements.is_empty()
             || self.held_question.is_some()
             || self.effective_addon_dir.is_none()
+            || self.unknown_game_version.is_some()
             || !matches!(self.scan_state, ScanState::Succeeded { .. })
         {
             return None;
@@ -9761,6 +9847,12 @@ async fn run_dashboard_check_task(
     let mut database = StateDatabase::open(state_db_file).map_err(|error| error.to_string())?;
     let mut installed = database.list_addons().map_err(|error| error.to_string())?;
     let mut targets = folders.to_vec();
+    if let Some(addon_dir) = addon_dir {
+        // What this check saves is for the game the install reports now. The scan below
+        // notes it too, but only when the folder has an addon.
+        lemonup_core::binding::note_game_in_use(&database, addon_dir)
+            .map_err(|error| error.to_string())?;
+    }
     if let Some(addon_dir) = addon_dir
         && let Some(scanned) = rescan_when_the_game_moved_on(state_db_file, addon_dir, &installed)?
     {
@@ -10923,6 +11015,7 @@ mod tests {
             shell_ui: ShellUiState::default(),
             config_present: true,
             list_made_for: None,
+            unknown_game_version: None,
             config_pane: ConfigPaneState::new({
                 let mut config = config.clone();
                 config.wago_api_key = Some("test-wago-key".to_string());
@@ -22521,6 +22614,7 @@ pick = "A Pick from TukUI."
                 HelpWhen::HasWagoKey
                 | HelpWhen::NotLinked
                 | HelpWhen::NoJob
+                | HelpWhen::KnownGameVersion
                 | HelpWhen::DetailsOverflow
                 | HelpWhen::CurseForgeManages
                 | HelpWhen::InstallableResult
@@ -28444,6 +28538,397 @@ pick = "A Pick from TukUI."
             assert_eq!(
                 database.last_known_game().expect("read"),
                 Some(lemonup_core::GameFlavor::Wrath)
+            );
+        }
+
+        /// Writes the game version the fake install at `root` reports for its
+        /// `_anniversary_` client.
+        fn anniversary_version(root: &Path, version: &str) {
+            let wow = root.join("World of Warcraft");
+            std::fs::write(
+                wow.join("_anniversary_").join(".flavor.info"),
+                "Product Flavor!STRING:0\nwow_anniversary\n",
+            )
+            .expect("flavor info");
+            std::fs::write(
+                wow.join(".build.info"),
+                format!(
+                    "Active!DEC:1|Version!STRING:0|Product!STRING:0\n1|{version}|wow_anniversary\n"
+                ),
+            )
+            .expect("build info");
+        }
+
+        /// TBC Anniversary set up as a game of its own, with a linked addon that has
+        /// Update ready and one that is Not linked. Returns its profile and AddOns folder.
+        fn anniversary_game(games: &Games) -> (String, PathBuf) {
+            let anniversary = install(games._temp.path(), "_anniversary_");
+            anniversary_version(games._temp.path(), "2.5.5.65000");
+            let created = lemonup_core::profiles::create_profile(&games.roots, &anniversary, None)
+                .expect("create anniversary");
+            let database = StateDatabase::open(&created.paths.state_db_file).expect("db");
+            database
+                .upsert_addon(&linked("Linked", "1.0", "2.0", true))
+                .expect("upsert");
+            database
+                .upsert_addon(&AddonRecord::new("Local", "Local", SourceKind::Manual))
+                .expect("upsert");
+            (created.paths.profile, anniversary)
+        }
+
+        const UNKNOWN_VERSION: &str =
+            "LemonUp doesn't support game version 6.0.1 yet. Update LemonUp.";
+
+        /// The key line entries that check, install, find or update.
+        fn work_keys(app: &App, width: u16) -> Vec<String> {
+            use FooterHintId as Id;
+            app.key_table(width)
+                .into_iter()
+                .filter(|hint| {
+                    matches!(
+                        hint.id,
+                        Some(
+                            Id::Check
+                                | Id::CheckAll
+                                | Id::Update
+                                | Id::UpdateAll
+                                | Id::Install
+                                | Id::FindOnline
+                                | Id::FindAll
+                        )
+                    )
+                })
+                .map(|hint| hint.label)
+                .collect()
+        }
+
+        /// The game was patched to a version this LemonUp has no rules for. Its addon
+        /// list still opens and says so, and no key checks, installs, finds or updates.
+        #[test]
+        fn a_set_up_list_opens_on_a_game_version_without_rules() {
+            let games = games(false);
+            let (profile, _anniversary) = anniversary_game(&games);
+            // Before the patch every one of those keys is on offer somewhere.
+            let before = open_app(&games, &profile);
+            assert_eq!(before.unknown_game_version, None);
+            assert!(!work_keys(&before, 160).is_empty());
+
+            anniversary_version(games._temp.path(), "6.0.1.65000");
+            let mut app = open_app(&games, &profile);
+            assert_eq!(app.shell_mode, ShellMode::Dashboard);
+            assert_eq!(app.unknown_game_version.as_deref(), Some("6.0.1"));
+            assert_eq!(folders(&app).len(), 2);
+            // The list is still the one of the game the folder last ran.
+            assert_eq!(app.current_game_name(), "TBC Anniversary");
+            for (width, height) in [(80, 24), (160, 40)] {
+                let shown = screen(&mut app, width, height);
+                assert!(
+                    shown.contains(&format!("2 addons · {UNKNOWN_VERSION}")),
+                    "{shown}"
+                );
+            }
+
+            // The list, a selection, and Details as a sheet and docked.
+            for width in [80, 160] {
+                assert_eq!(work_keys(&app, width), Vec::<String>::new());
+                press_key(&mut app, KeyCode::Char(' '));
+                assert_eq!(work_keys(&app, width), Vec::<String>::new());
+                press_key(&mut app, KeyCode::Esc);
+                app.last_frame_width = Some(width);
+                press_key(&mut app, KeyCode::Enter);
+                assert_eq!(app.shell_ui.overlay.active, Some(OverlayKind::Inspect));
+                assert_eq!(work_keys(&app, width), Vec::<String>::new());
+                // Details says it too, and names none of those keys. As a sheet it covers
+                // the header; docked, both show, and the narrow panel wraps the line.
+                let said = if app.details_docked() { 2 } else { 1 };
+                for _ in 0..2 {
+                    let shown = screen(&mut app, width, 40);
+                    let times = shown.matches("game version 6.0.1 yet.").count();
+                    assert_eq!(times, said, "{shown}");
+                    assert!(!shown.contains("to find it online"), "{shown}");
+                    press_key(&mut app, KeyCode::Down);
+                }
+                press_key(&mut app, KeyCode::Esc);
+            }
+            // Help lists `f` only for a Not linked addon, so one is selected first.
+            for _ in 0..app.dashboard.items.len() {
+                if app.not_linked_current_item().is_none() {
+                    press_key(&mut app, KeyCode::Down);
+                }
+            }
+            assert!(app.not_linked_current_item().is_some());
+            use crate::app::keymap::HelpWhen;
+            for when in [
+                HelpWhen::NoJob,
+                HelpWhen::NotLinked,
+                HelpWhen::KnownGameVersion,
+            ] {
+                assert!(!app.help_row_applies(when), "{when:?}");
+            }
+
+            // Each of those keys says why instead, and starts nothing.
+            for message in [
+                AppMessage::DashboardRunCheckSelected,
+                AppMessage::DashboardRunCheckAll,
+                AppMessage::DashboardRunUpdateSelected,
+                AppMessage::DashboardRunUpdateAll,
+                AppMessage::InspectRunCheck,
+                AppMessage::InspectRunUpdate,
+                AppMessage::OpenSearch(SearchPresentationMode::ComposeFirst),
+                AppMessage::FindOnline,
+                AppMessage::Find(crate::app::FindMessage::Open),
+                AppMessage::Find(crate::app::FindMessage::OpenOne),
+                AppMessage::ConfigImportAddons,
+            ] {
+                let actions = app.update(message.clone());
+                assert!(
+                    matches!(
+                        actions.as_slice(),
+                        [AppAction::SetStatus(status)] if status.text.contains(UNKNOWN_VERSION)
+                    ),
+                    "{message:?}: {actions:?}"
+                );
+            }
+            press_key(&mut app, KeyCode::Char('C'));
+            let shown = screen(&mut app, 80, 24);
+            let notes = shown.matches(UNKNOWN_VERSION).count();
+            assert_eq!(notes, 2, "the header and the status line:\n{shown}");
+
+            // Nothing is checked in the background either.
+            let addon_dir = app.effective_addon_dir.clone().expect("addon dir");
+            app.scan_state = ScanState::Succeeded {
+                path: addon_dir,
+                summary: ScanSummary::default(),
+            };
+            app.config_pane.draft.auto_check_enabled = true;
+            assert_eq!(app.auto_check_due_targets(), None);
+            // A message that offered `U` no longer does, and Setup opened from Settings
+            // still goes back to the list.
+            assert!(!app.status_offer_works(StatusOffer::UpdateAll));
+            assert!(app.setup_is_rerun());
+            app.unknown_game_version = None;
+            assert!(app.auto_check_due_targets().is_some());
+            assert!(app.status_offer_works(StatusOffer::UpdateAll));
+        }
+
+        /// A list with no addons says so too: `i install` is all it would otherwise offer.
+        #[test]
+        fn an_empty_list_says_so_on_a_game_version_without_rules() {
+            let games = games(false);
+            let anniversary = install(games._temp.path(), "_anniversary_");
+            anniversary_version(games._temp.path(), "2.5.5.65000");
+            let created = lemonup_core::profiles::create_profile(&games.roots, &anniversary, None)
+                .expect("create anniversary");
+            anniversary_version(games._temp.path(), "6.0.1.65000");
+            let mut app = open_app(&games, &created.paths.profile);
+            app.scan_state = ScanState::Succeeded {
+                path: anniversary,
+                summary: ScanSummary::default(),
+            };
+
+            let shown = screen(&mut app, 80, 24);
+            assert!(
+                shown.contains(&format!("No addons yet · {UNKNOWN_VERSION}")),
+                "{shown}"
+            );
+            assert!(shown.contains("Your AddOns folder is empty."), "{shown}");
+            assert!(shown.contains("check that this is the right game folder"));
+            assert!(!shown.contains("install your first addon"), "{shown}");
+            assert_eq!(work_keys(&app, 80), Vec::<String>::new());
+
+            // With addons that are all Not linked, the welcome card and its `f` and `F`
+            // stay away too.
+            app.apply(AppAction::ReplaceDashboardAddons(vec![AddonRecord::new(
+                "Local",
+                "Local",
+                SourceKind::Manual,
+            )]));
+            assert!(!app.first_run_card_visible());
+            let shown = screen(&mut app, 80, 24);
+            assert!(!shown.contains("find it online"), "{shown}");
+            app.unknown_game_version = None;
+            assert!(app.first_run_card_visible());
+        }
+
+        /// Only a list already set up for the folder opens. A game version without rules
+        /// is never set up, and `--addon-dir` for one is refused as before.
+        #[test]
+        fn a_folder_never_set_up_does_not_open_on_a_game_version_without_rules() {
+            let games = games(false);
+            let anniversary = install(games._temp.path(), "_anniversary_");
+            anniversary_version(games._temp.path(), "6.0.1.65000");
+
+            // A config that names the folder, with no addon list tied to it.
+            let paths = games.roots.paths("anniversary").expect("paths");
+            paths.ensure().expect("ensure");
+            let mut config = AppConfig::new_unconfigured();
+            config.addon_dir = Some(anniversary.clone());
+            ConfigStore::for_profile(&paths)
+                .write_config(&config)
+                .expect("write config");
+            let app = open_app(&games, "anniversary");
+            assert_eq!(app.shell_mode, ShellMode::Onboarding);
+            assert_eq!(app.unknown_game_version, None);
+
+            let Err(error) = App::bootstrap(
+                games.roots.paths("other").expect("paths"),
+                AppRuntime::new("other".to_string(), Some(anniversary.clone()), Vec::new()),
+            ) else {
+                panic!("refused");
+            };
+            assert!(
+                error
+                    .to_string()
+                    .contains("reason: LemonUp doesn't support game version 6.0.1 yet."),
+                "{error}"
+            );
+        }
+
+        /// Switching to a game on a version without rules opens its list the same way.
+        #[test]
+        fn switching_to_a_game_on_a_version_without_rules_opens_its_list() {
+            let games = games(false);
+            let (profile, _anniversary) = anniversary_game(&games);
+            // Opened once on the version it was set up on, as any game in use was.
+            drop(open_app(&games, &profile));
+            anniversary_version(games._temp.path(), "6.0.1.65000");
+            let mut app = open_app(&games, DEFAULT_PROFILE);
+            assert_eq!(app.unknown_game_version, None);
+
+            app.switch_game(&profile).expect("switch");
+
+            assert_eq!(app.shell_mode, ShellMode::Dashboard);
+            assert_eq!(app.unknown_game_version.as_deref(), Some("6.0.1"));
+            let shown = screen(&mut app, 80, 24);
+            assert!(shown.contains("Switched to TBC Anniversary."), "{shown}");
+            assert!(shown.contains(UNKNOWN_VERSION), "{shown}");
+        }
+
+        /// `--addon-dir` for the folder the list is already tied to opens the same way.
+        #[test]
+        fn addon_dir_for_a_set_up_list_opens_on_a_game_version_without_rules() {
+            let games = games(false);
+            let (profile, anniversary) = anniversary_game(&games);
+            anniversary_version(games._temp.path(), "6.0.1.65000");
+
+            let app = App::bootstrap(
+                games.roots.paths(&profile).expect("paths"),
+                AppRuntime::new(profile.clone(), Some(anniversary), Vec::new()),
+            )
+            .expect("opens");
+
+            assert_eq!(app.shell_mode, ShellMode::Dashboard);
+            assert_eq!(app.unknown_game_version.as_deref(), Some("6.0.1"));
+        }
+
+        /// The game is patched while LemonUp is open: the next time the list is read,
+        /// the keys go, and they come back when the version is one LemonUp knows.
+        #[test]
+        fn the_list_follows_a_game_patched_while_lemonup_is_open() {
+            let games = games(false);
+            let (profile, _anniversary) = anniversary_game(&games);
+            let mut app = open_app(&games, &profile);
+            let rows = || {
+                vec![
+                    linked("Linked", "1.0", "2.0", true),
+                    AddonRecord::new("Local", "Local", SourceKind::Manual),
+                ]
+            };
+            assert!(!work_keys(&app, 160).is_empty());
+
+            anniversary_version(games._temp.path(), "6.0.1.65000");
+            app.apply(AppAction::ReplaceDashboardAddons(rows()));
+            assert_eq!(app.unknown_game_version.as_deref(), Some("6.0.1"));
+            assert_eq!(work_keys(&app, 160), Vec::<String>::new());
+
+            anniversary_version(games._temp.path(), "3.4.5.65000");
+            app.apply(AppAction::ReplaceDashboardAddons(rows()));
+            assert_eq!(app.unknown_game_version, None);
+            assert!(!work_keys(&app, 160).is_empty());
+
+            // Without a new list too: the look for another LemonUp's changes reads it. The
+            // first look takes the list as it is now, so the second has no new rows.
+            app.apply(AppAction::ReloadIfStateChanged);
+            assert_eq!(app.unknown_game_version, None);
+            anniversary_version(games._temp.path(), "6.0.1.65000");
+            app.apply(AppAction::ReloadIfStateChanged);
+            assert_eq!(app.unknown_game_version.as_deref(), Some("6.0.1"));
+        }
+
+        /// Setup says why a typed folder of a game on a version without rules can't be
+        /// set up, instead of listing the install's other games with no word about it.
+        #[test]
+        fn setup_says_so_for_a_folder_on_a_game_version_without_rules() {
+            let games = games(false);
+            let anniversary = install(games._temp.path(), "_anniversary_");
+            anniversary_version(games._temp.path(), "6.0.1.65000");
+            let mut app = app_for_tests(ShellMode::Onboarding);
+            app.onboarding = app
+                .onboarding
+                .not_found("nothing", crate::onboarding::not_found_choices())
+                .begin_typing();
+
+            for typed in [
+                anniversary.clone(),
+                anniversary.parent().expect("Interface").to_path_buf(),
+            ] {
+                app.onboarding.folder_box = TextInput::new(typed.display().to_string());
+                send(&mut app, AppMessage::OnboardingCheckFolder);
+                let OnboardingPhase::Typing(typing) = &app.onboarding.phase else {
+                    panic!("still typing: {:?}", app.onboarding.phase);
+                };
+                assert_eq!(
+                    typing.error.as_deref(),
+                    Some(
+                        "LemonUp doesn't support game version 6.0.1 yet. Update LemonUp, then \
+                         try again."
+                    )
+                );
+            }
+            let shown = screen(&mut app, 80, 24);
+            assert!(shown.contains("Update LemonUp, then try"), "{shown}");
+
+            // The install folder still lists the games LemonUp can set up.
+            let wow = games._temp.path().join("World of Warcraft");
+            app.onboarding.folder_box = TextInput::new(wow.display().to_string());
+            send(&mut app, AppMessage::OnboardingCheckFolder);
+            assert!(
+                matches!(app.onboarding.phase, OnboardingPhase::Found(_)),
+                "{:?}",
+                app.onboarding.phase
+            );
+        }
+
+        /// A check of a folder with no addons left still notes the game the folder runs
+        /// now: the scan only notes it when it finds an addon.
+        #[tokio::test]
+        async fn a_check_of_an_empty_folder_notes_the_game_it_runs_now() {
+            use lemonup_core::GameFlavor;
+            let temp = tempdir().expect("tempdir");
+            let anniversary = install(temp.path(), "_anniversary_");
+            anniversary_version(temp.path(), "2.5.5.65000");
+            let state_db_file = temp.path().join("state.sqlite");
+            let database = StateDatabase::open(&state_db_file).expect("db");
+            database.bind_addon_dir(&anniversary).expect("bind");
+            database
+                .set_last_known_game(GameFlavor::Tbc)
+                .expect("noted when it was set up");
+
+            anniversary_version(temp.path(), "3.4.5.65000");
+            crate::app::run_dashboard_check_task(
+                &state_db_file,
+                Some(&anniversary),
+                &[],
+                None,
+                3600,
+                |_| {},
+            )
+            .await
+            .expect("checked");
+
+            assert_eq!(
+                database.last_known_game().expect("read"),
+                Some(GameFlavor::Wrath)
             );
         }
 

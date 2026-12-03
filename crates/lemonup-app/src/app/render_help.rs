@@ -38,9 +38,14 @@ impl App {
             HelpWhen::Always => true,
             HelpWhen::NoWagoKey => self.wago_api_key.is_none(),
             HelpWhen::HasWagoKey => self.wago_api_key.is_some(),
-            HelpWhen::NotLinked => self.not_linked_current_item().is_some(),
+            HelpWhen::NotLinked => {
+                self.not_linked_current_item().is_some() && self.unknown_game_version.is_none()
+            }
             HelpWhen::FirstRunCard => self.first_run_card_visible(),
-            HelpWhen::NoJob => self.dashboard_job_running().is_none(),
+            HelpWhen::NoJob => {
+                self.dashboard_job_running().is_none() && self.unknown_game_version.is_none()
+            }
+            HelpWhen::KnownGameVersion => self.unknown_game_version.is_none(),
             HelpWhen::CurseForgeManages => self.details_curseforge_mark().is_some(),
             HelpWhen::InstallableResult => !self.known_row_cannot_install(),
             // From the box, Help still lists space for the results.

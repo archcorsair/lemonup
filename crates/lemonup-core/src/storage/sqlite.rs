@@ -660,7 +660,10 @@ impl StateDatabase {
 
         // The rows now say this scan's game, so the note does too: a later run whose
         // install can't say counts the folder as the game its list was last scanned as.
-        if let Some(scanned) = scanned_addons.first() {
+        // Nothing reads the note of a game whose folder never changes game.
+        if let Some(scanned) = scanned_addons.first()
+            && crate::client::changes_with_patches(scanned.flavor)
+        {
             Self::note_last_known_game(&tx, scanned.flavor)?;
         }
 
@@ -1847,6 +1850,23 @@ mod tests {
             database.last_known_game().expect("read"),
             Some(GameFlavor::Wrath)
         );
+    }
+
+    /// A Retail or WoW Forever folder always runs that game, so its scans note nothing.
+    #[test]
+    fn a_scan_notes_nothing_for_a_game_whose_folder_never_changes_game() {
+        for game in [GameFlavor::Retail, GameFlavor::Forever] {
+            let temp = tempdir().expect("tempdir");
+            let mut database =
+                StateDatabase::open(temp.path().join("state.sqlite")).expect("open db");
+            database.bind_addon_dir(temp.path()).expect("bind");
+
+            database
+                .reconcile_scanned_addons(&[scanned_for("Foo", game)])
+                .expect("scan");
+
+            assert_eq!(database.last_known_game().expect("read"), None, "{game:?}");
+        }
     }
 
     #[test]

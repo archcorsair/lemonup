@@ -168,13 +168,17 @@ pub(super) enum HelpWhen {
     NoWagoKey,
     /// A Wago.io key is saved: only then does a key that uses it do anything.
     HasWagoKey,
-    /// The current addon is "Not linked": `f` finds it online.
+    /// The current addon is "Not linked", and LemonUp has rules for the game
+    /// version: `f` finds it online.
     NotLinked,
     /// The welcome card is on the list.
     FirstRunCard,
-    /// No check or update is running: only then do the keys that start one
-    /// do anything.
+    /// No check or update is running, and LemonUp has rules for the game
+    /// version: only then do the keys that start one do anything.
     NoJob,
+    /// LemonUp has rules for the game version the AddOns folder runs: only
+    /// then do the keys that install or find addons do anything.
+    KnownGameVersion,
     /// Docked Details does not fit beside the list: PgUp and PgDn scroll it.
     DetailsOverflow,
     /// CurseForge manages the linked addon Details shows, and LemonUp can
@@ -402,14 +406,15 @@ static LIST_HELP: HelpPage = HelpPage {
                     "F",
                     "find your addons online, or the selected ones",
                     K_FIND_ALL,
-                ),
+                )
+                .when(HelpWhen::KnownGameVersion),
                 HelpRow::key("d", "hide the welcome card", &[ch('d')]).when(HelpWhen::FirstRunCard),
             ],
         },
         HelpSection {
             title: "Other screens",
             rows: &[
-                HelpRow::key("i", "install an addon", &[ch('i')]),
+                HelpRow::key("i", "install an addon", &[ch('i')]).when(HelpWhen::KnownGameVersion),
                 HelpRow::key("b", "backups of your game settings", &[ch('b')]),
                 HelpRow::key("p", "switch game", &[ch('p')]),
                 HelpRow::key("s  or  ,", "settings", &[ch('s'), ch(',')]),
@@ -485,7 +490,8 @@ static DOCKED_DETAILS_HELP: HelpPage = HelpPage {
                 HelpRow::key("f", "find this one online", K_FIND).when(HelpWhen::NotLinked),
                 HelpRow::key("m", "mark this one Ignored in CurseForge", K_MARK_IGNORED)
                     .when(HelpWhen::CurseForgeManages),
-                HelpRow::key("F", "find your addons online", K_FIND_ALL),
+                HelpRow::key("F", "find your addons online", K_FIND_ALL)
+                    .when(HelpWhen::KnownGameVersion),
                 HelpRow::key("PgUp PgDn", "scroll Details", K_PAGE).when(HelpWhen::DetailsOverflow),
                 HelpRow::key(
                     "enter  esc  q",
@@ -533,7 +539,7 @@ static DOCKED_DETAILS_HELP: HelpPage = HelpPage {
         HelpSection {
             title: "Other screens",
             rows: &[
-                HelpRow::key("i", "install an addon", &[ch('i')]),
+                HelpRow::key("i", "install an addon", &[ch('i')]).when(HelpWhen::KnownGameVersion),
                 HelpRow::key("b", "backups of your game settings", &[ch('b')]),
                 HelpRow::key("p", "switch game", &[ch('p')]),
                 HelpRow::key("s  or  ,", "settings", &[ch('s'), ch(',')]),
@@ -888,11 +894,35 @@ impl App {
             return self.onboarding_key_table();
         }
         match self.shell_ui.overlay.active {
-            Some(OverlayKind::Inspect) => self.inspect_key_table(width),
+            Some(OverlayKind::Inspect) => self.known_version_keys(self.inspect_key_table(width)),
             Some(OverlayKind::Help) => self.help_key_table(),
             Some(_) => self.sheet_key_table(),
-            None => self.dashboard_key_table(width),
+            None => self.known_version_keys(self.dashboard_key_table(width)),
         }
+    }
+
+    /// The list's or Details' keys without the ones that check, install, find
+    /// or update, while the AddOns folder runs a game version LemonUp has no
+    /// rules for: those keys only say so.
+    fn known_version_keys(&self, mut hints: Vec<KeyHint>) -> Vec<KeyHint> {
+        use FooterHintId as Id;
+        if self.unknown_game_version.is_some() {
+            hints.retain(|hint| {
+                !matches!(
+                    hint.id,
+                    Some(
+                        Id::Check
+                            | Id::CheckAll
+                            | Id::Update
+                            | Id::UpdateAll
+                            | Id::Install
+                            | Id::FindOnline
+                            | Id::FindAll
+                    )
+                )
+            });
+        }
+        hints
     }
 
     /// The table entry a key press answers to, for the pulse on the key line.
