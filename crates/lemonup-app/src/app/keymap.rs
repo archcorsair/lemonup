@@ -586,7 +586,7 @@ static INSTALL_HELP: HelpPage = HelpPage {
                     "a link",
                     "installs from GitHub, WoWInterface, Wago.io or TukUI",
                 ),
-                HelpRow::typed("elvui  tukui", "installs ElvUI or Tukui from TukUI"),
+                HelpRow::typed("elvui  tukui", "searches, with ElvUI or Tukui listed first"),
             ],
         },
         HelpSection {

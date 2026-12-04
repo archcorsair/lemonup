@@ -3044,6 +3044,7 @@ impl SearchPaneState {
         next.known_rows = known;
         next.known_only = false;
         rank_search_results(&query, &mut results);
+        pin_tukui_name_row(&query, &mut results);
         next.last_query = Some(query);
         next.results = results;
         next.install_state = SearchInstallState::Idle;
@@ -10793,6 +10794,19 @@ fn rank_search_results(query: &str, results: &mut Vec<WagoSearchResult>) {
     let order = rank_results(query, &GAME_WORDS, &items).order;
     let mut slots: Vec<Option<WagoSearchResult>> = results.drain(..).map(Some).collect();
     results.extend(order.into_iter().filter_map(|index| slots[index].take()));
+}
+
+/// A search for exactly `elvui` or `tukui` lists that TukUI addon first,
+/// above the addons named after it. It has no download count to rank by.
+fn pin_tukui_name_row(query: &str, results: &mut Vec<WagoSearchResult>) {
+    let Some(slug) = direct_install::tukui_name_search(query) else {
+        return;
+    };
+    let id = format!("{KNOWN_ROW_ID_PREFIX}tukui/{slug}");
+    if let Some(index) = results.iter().position(|result| result.id == id) {
+        let row = results.remove(index);
+        results.insert(0, row);
+    }
 }
 
 fn format_compact_count(count: u64, divisor: u64, suffix: &str) -> String {
@@ -21427,7 +21441,7 @@ pick = "A Pick from TukUI."
                         "a GitHub link",
                         "a WoWInterface link",
                         "a Wago.io link",
-                        "installs ElvUI or Tukui",
+                        "finds ElvUI or Tukui",
                     ]),
                     keys: &["type or paste", "esc close"],
                 },
@@ -24090,9 +24104,116 @@ pick = "A Pick from TukUI."
             }
         }
 
+        fn wago_row(id: &str, name: &str, downloads: u64) -> WagoSearchResult {
+            WagoSearchResult {
+                id: id.to_string(),
+                display_name: name.to_string(),
+                summary: None,
+                owner: Some("Plugin Author".to_string()),
+                authors: vec!["Plugin Author".to_string()],
+                website_url: None,
+                download_count: Some(downloads),
+                version: Some("1.0.0".to_string()),
+            }
+        }
+
+        #[test]
+        fn typing_elvui_searches_and_lists_elvui_first_above_its_plugins() {
+            let mut app = search_app("ElvUI");
+            app.known_addons = lemonup_core::known_addons::known_addons().to_vec();
+            app.wago_api_key = Some("key".to_string());
+            // Enter searches; nothing installs yet.
+            assert!(key_line_has(&app, "enter", "search"));
+            let actions = app.update(AppMessage::SearchSubmit);
+            for action in actions.clone() {
+                // No Wago.io request runs in a test.
+                if !matches!(action, AppAction::StartWagoSearch { .. }) {
+                    app.apply(action);
+                }
+            }
+            assert!(start_install_request(&actions).is_none());
+            assert!(app.search_pane.pending_direct_install().is_none());
+            assert!(actions.iter().any(|action| matches!(
+                action,
+                AppAction::StartWagoSearch { query, .. } if query == "ElvUI"
+            )));
+
+            run(
+                &mut app,
+                AppMessage::BackgroundTask(AppTaskEvent::WagoSearchFinished(Ok(
+                    WagoSearchOutcome {
+                        query: "ElvUI".to_string(),
+                        results: vec![
+                            wago_row("fct", "ElvUI_FCT", 20_000),
+                            wago_row("windtools", "ElvUI_WindTools", 900_000),
+                        ],
+                    },
+                ))),
+            );
+            let names: Vec<&str> = app
+                .search_pane
+                .results
+                .iter()
+                .map(|result| result.display_name.as_str())
+                .collect();
+            assert_eq!(names, ["ElvUI", "ElvUI_WindTools", "ElvUI_FCT"]);
+            assert!(app.status_line.text.contains("Found 3 addons"));
+            // The listed entry, with its Pick line for the pane.
+            let elvui = app.search_pane.known_rows.first().expect("ElvUI row");
+            assert!(elvui.pick.is_some());
+
+            // Enter on it asks what typing the name used to ask.
+            app.search_pane.focus = SearchFocus::Results;
+            app.search_pane.selected_result = Some(0);
+            run(&mut app, AppMessage::SearchInstallSelected);
+            let expected = request(DirectInstallProvider::Tukui, "elvui", "ElvUI");
+            assert_eq!(app.search_pane.pending_direct_install(), Some(&expected));
+            let actions = run(&mut app, AppMessage::SearchConfirmDirectInstall);
+            assert_eq!(start_install_request(&actions), Some(&expected));
+        }
+
+        #[test]
+        fn typing_elvui_or_tukui_without_a_key_shows_its_row_alone() {
+            for (query, name, slug) in [("elvui", "ElvUI", "elvui"), ("tukui", "Tukui", "tukui")] {
+                let mut app = search_app(query);
+                app.wago_api_key = None;
+                run(&mut app, AppMessage::SearchSubmit);
+                assert!(app.search_pane.key_box.is_none(), "{query}");
+                let names: Vec<&str> = app
+                    .search_pane
+                    .results
+                    .iter()
+                    .map(|result| result.display_name.as_str())
+                    .collect();
+                assert_eq!(names, [name], "{query}");
+
+                app.search_pane.focus = SearchFocus::Results;
+                app.search_pane.selected_result = Some(0);
+                run(&mut app, AppMessage::SearchInstallSelected);
+                assert_eq!(
+                    app.search_pane.pending_direct_install(),
+                    Some(&request(DirectInstallProvider::Tukui, slug, name)),
+                    "{query}"
+                );
+            }
+        }
+
+        #[test]
+        fn other_searches_get_no_tukui_row() {
+            let app = search_app("");
+            for query in [
+                "elvui windtools",
+                "ElvUI_WindTools",
+                "elv",
+                "tukui.org/elvui",
+            ] {
+                assert!(app.matching_known_rows(query).is_empty(), "{query}");
+            }
+        }
+
         #[test]
         fn esc_cancels_pending_direct_install_and_resumes_editing() {
-            let mut app = search_app("elvui");
+            let mut app = search_app("tukui.org/elvui");
             run(&mut app, AppMessage::SearchSubmit);
             assert!(app.search_pane.pending_direct_install().is_some());
             // A letter answers "not now" and types it into the box.
@@ -24111,7 +24232,7 @@ pick = "A Pick from TukUI."
             assert!(start_install_request(&actions).is_none());
             assert_eq!(app.search_pane.install_state, SearchInstallState::Idle);
             assert_eq!(app.focused_text_box(), Some(TextBox::Search));
-            assert_eq!(app.search_pane.query, "elvui");
+            assert_eq!(app.search_pane.query, "tukui.org/elvui");
             assert!(!app.direct_install_in_progress);
             assert_eq!(app.shell_ui.overlay.active, Some(OverlayKind::Search));
         }
@@ -24124,11 +24245,11 @@ pick = "A Pick from TukUI."
                     request(DirectInstallProvider::Wowinterface, "25687", "addon 25687"),
                 ),
                 (
-                    "elvui",
+                    "https://tukui.org/elvui",
                     request(DirectInstallProvider::Tukui, "elvui", "ElvUI"),
                 ),
                 (
-                    "tukui",
+                    "tukui.org/tukui",
                     request(DirectInstallProvider::Tukui, "tukui", "Tukui"),
                 ),
                 (
@@ -24281,7 +24402,7 @@ pick = "A Pick from TukUI."
                 "{rows}"
             );
             assert!(rows.contains("github.com/BigWigsMods/LittleWigs"), "{rows}");
-            assert!(rows.contains("installs ElvUI or Tukui"), "{rows}");
+            assert!(rows.contains("finds ElvUI or Tukui"), "{rows}");
             // No detour to Settings, no label lines.
             assert!(!rows.contains("press , to open"), "{rows}");
             assert!(!rows.contains("Use:"), "{rows}");

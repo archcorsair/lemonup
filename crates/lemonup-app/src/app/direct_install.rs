@@ -116,18 +116,16 @@ pub(super) fn classify_search_input(input: &str) -> SearchInputIntent {
         });
     }
 
+    // Only a TukUI link installs at once. The bare name `elvui` or `tukui`
+    // is a search, so addons named after it (ElvUI_WindTools) show too.
     let tukui = parse_tukui_target(trimmed);
-    if let Ok(slug) = &tukui {
-        let display = match slug.as_str() {
-            "elvui" => "ElvUI",
-            "tukui" => "Tukui",
-            other => other,
-        }
-        .to_string();
+    if let Ok(slug) = &tukui
+        && looks_like_url(trimmed)
+    {
         return SearchInputIntent::Direct(DirectInstallRequest {
             provider: DirectInstallProvider::Tukui,
             target: slug.clone(),
-            display,
+            display: tukui_display_name(slug),
         });
     }
 
@@ -195,6 +193,25 @@ pub(super) fn known_direct_request(addon: &KnownAddon) -> Option<DirectInstallRe
         }
         KnownSource::Wago { .. } | KnownSource::CurseForgeOnly => None,
     }
+}
+
+/// The TukUI addon a search for exactly its name means: `elvui` or
+/// `tukui`, in any case. A link is not a name.
+pub(super) fn tukui_name_search(query: &str) -> Option<String> {
+    let trimmed = query.trim();
+    if looks_like_url(trimmed) {
+        return None;
+    }
+    parse_tukui_target(trimmed).ok()
+}
+
+fn tukui_display_name(slug: &str) -> String {
+    match slug {
+        "elvui" => "ElvUI",
+        "tukui" => "Tukui",
+        other => other,
+    }
+    .to_string()
 }
 
 fn looks_like_url(value: &str) -> bool {
@@ -413,11 +430,27 @@ impl App {
     }
 
     /// The known addons for this game whose name has every word of `query`.
+    /// A search for exactly `elvui` or `tukui` also gets that TukUI addon,
+    /// first, so it installs as the name used to install it at once.
     pub(super) fn matching_known_rows(&self, query: &str) -> Vec<KnownAddon> {
-        matching_known_addons(&self.known_addons, query, self.search_flavor())
-            .into_iter()
-            .cloned()
-            .collect()
+        let mut rows: Vec<KnownAddon> =
+            matching_known_addons(&self.known_addons, query, self.search_flavor())
+                .into_iter()
+                .cloned()
+                .collect();
+        if let Some(slug) = tukui_name_search(query) {
+            let listed = self.known_addons.iter().find(|addon| {
+                matches!(&addon.source, KnownSource::Tukui { slug: listed } if *listed == slug)
+            });
+            let row = listed.cloned().unwrap_or_else(|| KnownAddon {
+                name: tukui_display_name(&slug),
+                source: KnownSource::Tukui { slug },
+                games: vec![self.search_flavor()],
+                pick: None,
+            });
+            rows.insert(0, row);
+        }
+        rows
     }
 
     /// Enter on a known addon's row: the question a pasted link to its
@@ -623,6 +656,7 @@ pub(super) fn installed_addon_name(sync: &AddonScanOutcome, parent_folder: &str)
 mod tests {
     use super::{
         DirectInstallProvider, DirectInstallRequest, SearchInputIntent, classify_search_input,
+        tukui_name_search,
     };
 
     fn direct(provider: DirectInstallProvider, target: &str, display: &str) -> SearchInputIntent {
@@ -656,17 +690,27 @@ mod tests {
     }
 
     #[test]
-    fn classifies_elvui_and_tukui_keywords_as_tukui_installs() {
+    fn elvui_and_tukui_names_are_searches_and_their_links_install() {
+        // The bare name searches, so addons named after it show too.
+        for name in ["elvui", "ElvUI", " tukui "] {
+            assert_eq!(
+                classify_search_input(name),
+                SearchInputIntent::WagoSearch(name.trim().to_string()),
+                "{name}"
+            );
+        }
+        assert_eq!(tukui_name_search(" ElvUI "), Some("elvui".to_string()));
+        assert_eq!(tukui_name_search("tukui"), Some("tukui".to_string()));
+        assert_eq!(tukui_name_search("elvui windtools"), None);
+        assert_eq!(tukui_name_search("ElvUI_WindTools"), None);
+        assert_eq!(tukui_name_search("tukui.org/elvui"), None);
+        // A link to either still installs at once.
         assert_eq!(
-            classify_search_input("elvui"),
+            classify_search_input("https://tukui.org/elvui"),
             direct(DirectInstallProvider::Tukui, "elvui", "ElvUI")
         );
         assert_eq!(
-            classify_search_input("ElvUI"),
-            direct(DirectInstallProvider::Tukui, "elvui", "ElvUI")
-        );
-        assert_eq!(
-            classify_search_input("tukui"),
+            classify_search_input("tukui.org/tukui"),
             direct(DirectInstallProvider::Tukui, "tukui", "Tukui")
         );
     }
@@ -803,7 +847,7 @@ mod tests {
     fn only_wago_intents_need_the_wago_key() {
         assert!(classify_search_input("details").needs_wago_key());
         assert!(classify_search_input("https://addons.wago.io/addons/details").needs_wago_key());
-        assert!(!classify_search_input("elvui").needs_wago_key());
+        assert!(!classify_search_input("https://tukui.org/elvui").needs_wago_key());
         assert!(!classify_search_input("https://github.com/owner/repo").needs_wago_key());
         assert!(!classify_search_input("https://example.com/addon").needs_wago_key());
     }

@@ -1585,7 +1585,7 @@ impl App {
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::raw(" ".repeat(22 - 16)),
-                Span::styled("installs ElvUI or Tukui", muted),
+                Span::styled("finds ElvUI or Tukui", muted),
             ]),
         ]
     }
