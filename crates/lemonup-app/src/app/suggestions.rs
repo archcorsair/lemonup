@@ -125,7 +125,7 @@ enum ListLine {
 }
 
 /// The line under a section that has no rows: why, in a few words.
-fn section_note(kind: SourceErrorKind, provider: &str) -> String {
+pub(super) fn section_note(kind: SourceErrorKind, provider: &str) -> String {
     match kind {
         SourceErrorKind::NoConnection => format!("LemonUp couldn't reach {provider}."),
         SourceErrorKind::KeyRejected if provider == "Wago.io" => {

@@ -2739,6 +2739,9 @@ pub struct SearchPaneState {
     /// The results are only known addons, shown without a Wago.io search
     /// because no Wago.io key is saved.
     known_only: bool,
+    /// Why Wago.io's addons are missing from a search that still lists the
+    /// ElvUI or Tukui row: the Wago.io search failed.
+    wago_failed: Option<String>,
     /// The results marked to install together. They stay while the search
     /// changes, until the sheet closes.
     marks: InstallMarks,
@@ -2766,6 +2769,7 @@ impl std::fmt::Debug for SearchPaneState {
             .field("install_state", &self.install_state)
             .field("known_rows", &self.known_rows)
             .field("known_only", &self.known_only)
+            .field("wago_failed", &self.wago_failed)
             .field("marks", &self.marks)
             .field("batch", &self.batch)
             .field("suggestions", &self.suggestions)
@@ -2846,6 +2850,7 @@ impl Default for SearchPaneState {
             install_state: SearchInstallState::Idle,
             known_rows: Vec::new(),
             known_only: false,
+            wago_failed: None,
             marks: InstallMarks::default(),
             batch: None,
             suggestions: None,
@@ -3043,6 +3048,7 @@ impl SearchPaneState {
         results.extend(known.iter().map(known_row));
         next.known_rows = known;
         next.known_only = false;
+        next.wago_failed = None;
         rank_search_results(&query, &mut results);
         pin_tukui_name_row(&query, &mut results);
         next.last_query = Some(query);
@@ -3135,6 +3141,7 @@ impl SearchPaneState {
         next.results.clear();
         next.known_rows.clear();
         next.known_only = false;
+        next.wago_failed = None;
         next.selected_result = None;
         next.focus = SearchFocus::Box;
         next.install_state = SearchInstallState::Error {
@@ -3255,6 +3262,7 @@ impl SearchPaneState {
         next.results.clear();
         next.known_rows.clear();
         next.known_only = false;
+        next.wago_failed = None;
         next.selected_result = None;
         next.last_query = None;
         next.focus = SearchFocus::Box;
@@ -3283,6 +3291,7 @@ impl SearchPaneState {
         next.results.clear();
         next.known_rows.clear();
         next.known_only = false;
+        next.wago_failed = None;
         next.selected_result = None;
         next.last_query = None;
         next.install_state = SearchInstallState::ConfirmDirect { request };
@@ -7099,6 +7108,31 @@ impl App {
                     )]
                 }
                 AppTaskEvent::WagoSearchFinished(Err(error)) => {
+                    // The ElvUI or Tukui row needs no Wago.io, so it still
+                    // shows, with why Wago.io's addons don't. A rejected key
+                    // opens the key box as for any search.
+                    let query = self.search_pane.last_query.clone().unwrap_or_default();
+                    let known = if error.kind != SourceErrorKind::KeyRejected
+                        && direct_install::tukui_name_search(&query).is_some()
+                    {
+                        self.matching_known_rows(&query)
+                    } else {
+                        Vec::new()
+                    };
+                    if !known.is_empty() {
+                        let mut pane = self.search_pane.finish_search(query, Vec::new(), known);
+                        pane.wago_failed = Some(suggestions::section_note(error.kind, "Wago.io"));
+                        let advice =
+                            render_install_search::source_error_advice(error.kind, "Wago.io", None);
+                        return vec![
+                            AppAction::SetSearchPaneState(pane),
+                            AppAction::SetStatus(self.dashboard_status_for(
+                                StatusKind::Problem,
+                                DetailMode::Search,
+                                &advice,
+                            )),
+                        ];
+                    }
                     let mut pane = self.search_pane.fail_search(&error);
                     if error.kind == SourceErrorKind::KeyRejected {
                         pane = pane.open_key_box_after_rejection(&error);
@@ -13381,6 +13415,7 @@ mod tests {
             install_state: SearchInstallState::Idle,
             known_rows: Vec::new(),
             known_only: false,
+            wago_failed: None,
             marks: Default::default(),
             batch: None,
             suggestions: None,
@@ -13455,6 +13490,7 @@ mod tests {
             install_state: SearchInstallState::Idle,
             known_rows: Vec::new(),
             known_only: false,
+            wago_failed: None,
             marks: Default::default(),
             batch: None,
             suggestions: None,
@@ -24196,6 +24232,87 @@ pick = "A Pick from TukUI."
                     "{query}"
                 );
             }
+        }
+
+        #[test]
+        fn a_failed_wago_search_for_elvui_still_lists_elvui() {
+            for (kind, note) in [
+                (
+                    SourceErrorKind::NoConnection,
+                    "LemonUp couldn't reach Wago.io.",
+                ),
+                (
+                    SourceErrorKind::SlowDown,
+                    "Wago.io asked LemonUp to slow down.",
+                ),
+            ] {
+                let mut app = search_app("elvui");
+                app.wago_api_key = Some("key".to_string());
+                app.search_pane = app.search_pane.start_search();
+                run(
+                    &mut app,
+                    AppMessage::BackgroundTask(AppTaskEvent::WagoSearchFinished(Err(
+                        SourceError::new(kind, "down"),
+                    ))),
+                );
+                let names: Vec<&str> = app
+                    .search_pane
+                    .results
+                    .iter()
+                    .map(|result| result.display_name.as_str())
+                    .collect();
+                assert_eq!(names, ["ElvUI"], "{kind:?}");
+                assert_eq!(app.search_pane.install_state, SearchInstallState::Idle);
+                // The line under the box says why Wago.io's addons are missing.
+                assert_eq!(app.search_hint_line().to_string(), note, "{kind:?}");
+                assert!(
+                    app.status_line.text.contains("Wago.io"),
+                    "{kind:?}: {}",
+                    app.status_line.text
+                );
+                app.search_pane.focus = SearchFocus::Results;
+                run(&mut app, AppMessage::SearchInstallSelected);
+                assert_eq!(
+                    app.search_pane.pending_direct_install(),
+                    Some(&request(DirectInstallProvider::Tukui, "elvui", "ElvUI")),
+                    "{kind:?}"
+                );
+            }
+
+            // A rejected key asks for the key again, as for any search.
+            let mut app = search_app("elvui");
+            app.wago_api_key = Some("key".to_string());
+            app.search_pane = app.search_pane.start_search();
+            run(
+                &mut app,
+                AppMessage::BackgroundTask(AppTaskEvent::WagoSearchFinished(Err(
+                    SourceError::new(SourceErrorKind::KeyRejected, "401"),
+                ))),
+            );
+            assert!(app.search_pane.key_box.is_some());
+        }
+
+        #[test]
+        fn a_listed_elvui_shows_only_for_its_games() {
+            let mut app = search_app("");
+            app.known_addons = lemonup_core::known_addons::parse_known_addons(
+                r#"
+[[addon]]
+name = "ElvUI"
+tukui = "elvui"
+games = ["forever"]
+pick = "A Pick from TukUI."
+"#,
+            )
+            .expect("test list parses");
+            // The sandbox is Retail.
+            assert!(app.matching_known_rows("elvui").is_empty());
+            let tukui: Vec<String> = app
+                .matching_known_rows("tukui")
+                .into_iter()
+                .map(|addon| addon.name)
+                .collect();
+            assert_eq!(tukui, ["Tukui"]);
         }
 
         #[test]

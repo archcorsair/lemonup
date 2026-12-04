@@ -442,13 +442,23 @@ impl App {
             let listed = self.known_addons.iter().find(|addon| {
                 matches!(&addon.source, KnownSource::Tukui { slug: listed } if *listed == slug)
             });
-            let row = listed.cloned().unwrap_or_else(|| KnownAddon {
-                name: tukui_display_name(&slug),
-                source: KnownSource::Tukui { slug },
-                games: vec![self.search_flavor()],
-                pick: None,
-            });
-            rows.insert(0, row);
+            // A listed addon shows only for its games, as in Picks. Tukui
+            // isn't listed; its install checks the game.
+            let row = match listed {
+                Some(addon) => addon
+                    .games
+                    .contains(&self.search_flavor())
+                    .then(|| addon.clone()),
+                None => Some(KnownAddon {
+                    name: tukui_display_name(&slug),
+                    source: KnownSource::Tukui { slug },
+                    games: Vec::new(),
+                    pick: None,
+                }),
+            };
+            if let Some(row) = row {
+                rows.insert(0, row);
+            }
         }
         rows
     }
