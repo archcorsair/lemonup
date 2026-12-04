@@ -352,6 +352,31 @@ mod tests {
     }
 
     #[test]
+    fn questie_s_one_zip_is_the_zip_of_the_classic_games_it_lists() {
+        // Questie's release.json of 2026-12-02: one zip, and keys of its own beside `releases`.
+        let json = release_json(
+            r#"{"releases":[{"filename":"Questie-v12.18.0+v1.1.10.zip","nolib":false,"metadata":[
+                {"flavor":"classic","interface":11508},{"flavor":"classic","interface":11509},
+                {"flavor":"bcc","interface":20506},{"flavor":"wrath","interface":38002},
+                {"flavor":"mists","interface":50503},{"flavor":"mists","interface":50504},
+                {"flavor":"forever","interface":16001}]}],
+                "questie":{"repository":"https://github.com/Questie/Questie","version":"12.18.0"}}"#,
+        );
+        let names = ["Questie-v12.18.0+v1.1.10.zip", "release.json"];
+        for flavor in [GameFlavor::ClassicEra, GameFlavor::Tbc, GameFlavor::Mists] {
+            assert_eq!(
+                chosen(flavor, &names, Some(&json)).as_deref(),
+                Some("Questie-v12.18.0+v1.1.10.zip"),
+                "{flavor:?}"
+            );
+        }
+        // It lists neither Retail nor Cataclysm, so those get the source, not this zip.
+        for flavor in [GameFlavor::Retail, GameFlavor::Cata] {
+            assert_eq!(chosen(flavor, &names, Some(&json)), None, "{flavor:?}");
+        }
+    }
+
+    #[test]
     fn release_json_prefers_the_zip_with_its_libraries() {
         let json = release_json(
             r#"{"releases":[

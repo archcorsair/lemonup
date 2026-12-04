@@ -1014,15 +1014,110 @@ pick = "A whole new interface."
     }
 
     #[test]
-    fn the_embedded_file_has_picks_for_forever_and_retail() {
-        for flavor in [GameFlavor::Forever, GameFlavor::Retail] {
+    fn the_embedded_file_has_the_picks_of_each_game_in_order() {
+        let names = |flavor| -> Vec<&str> {
             let found = picks(known_addons(), flavor);
-            assert!(!found.is_empty(), "{flavor:?} has no picks");
             assert!(
                 found
                     .iter()
                     .all(|addon| addon.source != KnownSource::CurseForgeOnly)
             );
+            found.into_iter().map(|addon| addon.name.as_str()).collect()
+        };
+        assert_eq!(
+            names(GameFlavor::Forever),
+            [
+                "OpenMap",
+                "Forever Loot Sparkles",
+                "Dungeon Journal",
+                "LayerSwap",
+                "What's Training?",
+                "EllesmereUI: Standalone AuraBuff Reminders",
+                "ElvUI",
+            ]
+        );
+        assert_eq!(
+            names(GameFlavor::Retail),
+            [
+                "OpenMap",
+                "Baganator",
+                "Auctionator",
+                "Premade Groups Filter",
+                "HandyNotes: Midnight Treasures and Rares",
+                "Clique",
+                "Dialogue UI",
+                "SavedInstances",
+                "ElvUI",
+            ]
+        );
+        assert_eq!(
+            names(GameFlavor::ClassicEra),
+            [
+                "Questie",
+                "LayerSwap",
+                "Baganator",
+                "Auctionator",
+                "ThreatClassic2",
+                "Nova Instance Tracker",
+                "LFG Bulletin Board",
+                "Clique",
+                "Dialogue UI",
+                "ElvUI",
+            ]
+        );
+        assert_eq!(
+            names(GameFlavor::Tbc),
+            [
+                "Questie",
+                "LayerSwap",
+                "Baganator",
+                "Auctionator",
+                "ThreatClassic2",
+                "Nova Instance Tracker",
+                "LFG Bulletin Board",
+                "RatingBuster",
+                "sArena Reloaded",
+                "Clique",
+                "Dialogue UI",
+                "ElvUI",
+            ]
+        );
+        assert_eq!(
+            names(GameFlavor::Mists),
+            [
+                "Questie",
+                "Baganator",
+                "Auctionator",
+                "RatingBuster",
+                "sArena Reloaded",
+                "HandyNotes: Mists of Pandaria Treasures and Rares",
+                "Clique",
+                "Dialogue UI",
+                "ElvUI",
+            ]
+        );
+        // No live game runs Wrath or Cataclysm, so nothing was checked for them.
+        for flavor in [GameFlavor::Wrath, GameFlavor::Cata] {
+            assert!(names(flavor).is_empty(), "{flavor:?}");
+        }
+    }
+
+    #[test]
+    fn questie_is_known_by_name_for_the_classic_games_only() {
+        for flavor in [GameFlavor::ClassicEra, GameFlavor::Tbc, GameFlavor::Mists] {
+            let found = matching_known_addons(known_addons(), "questie", flavor);
+            assert_eq!(found.len(), 1, "{flavor:?}");
+            assert_eq!(
+                found[0].source,
+                KnownSource::GitHub {
+                    owner: "Questie".to_string(),
+                    repo: "Questie".to_string(),
+                    id: 31859273,
+                }
+            );
+        }
+        for flavor in [GameFlavor::Retail, GameFlavor::Forever] {
+            assert!(matching_known_addons(known_addons(), "questie", flavor).is_empty());
         }
     }
 

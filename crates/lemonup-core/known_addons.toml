@@ -7,6 +7,13 @@
 # `games` takes `retail`, `forever`, `classic_era`, `tbc`, `wrath`, `cata` and `mists`.
 
 [[addon]]
+name = "Questie"
+github = "Questie/Questie"
+github_id = 31859273
+games = ["classic_era", "tbc", "mists"]
+pick = "Shows quests, objectives and turn-ins on your map and minimap."
+
+[[addon]]
 name = "OpenMap"
 github = "openmap-world/openmap"
 github_id = 1442012554
@@ -31,7 +38,7 @@ pick = "Boss, loot and quest journal for the Classic dungeons."
 name = "LayerSwap"
 wago = "layerswap"
 wago_id = "BKpEqZGE"
-games = ["forever"]
+games = ["forever", "classic_era", "tbc"]
 pick = "Shows the layer you're on and finds someone to swap you. Type /ls."
 
 [[addon]]
@@ -51,15 +58,50 @@ pick = "Reminds you of missing buffs, consumables and talents, without the rest 
 name = "Baganator"
 wago = "baganator"
 wago_id = "4N2kdZ6L"
-games = ["retail"]
+games = ["retail", "classic_era", "tbc", "mists"]
 pick = "One combined bag with search and sorting, plus your bank and other characters' bags."
 
 [[addon]]
 name = "Auctionator"
 wago = "auctionator"
 wago_id = "rN4k3xGD"
-games = ["retail"]
+games = ["retail", "classic_era", "tbc", "mists"]
 pick = "Faster Auction House searches, posting and price history."
+
+[[addon]]
+name = "ThreatClassic2"
+wago = "threatclassic2"
+wago_id = "pkNM1ONz"
+games = ["classic_era", "tbc"]
+pick = "A simple threat meter, so you know before you pull the boss off the tank."
+
+[[addon]]
+name = "Nova Instance Tracker"
+wago = "nova-instance-tracker"
+wago_id = "5bGov1K0"
+games = ["classic_era", "tbc"]
+pick = "Tracks your instance lockouts and the hourly limit across all your characters."
+
+[[addon]]
+name = "LFG Bulletin Board"
+wago = "lfg-bulletin-board"
+wago_id = "aN0YWP6j"
+games = ["classic_era", "tbc"]
+pick = "Sorts the group requests from chat into a list by dungeon."
+
+[[addon]]
+name = "RatingBuster"
+wago = "ratingbuster"
+wago_id = "RaN0eM6j"
+games = ["tbc", "mists"]
+pick = "Shows what an item's ratings give you in real stats, next to what you wear."
+
+[[addon]]
+name = "sArena Reloaded"
+wago = "sarena-reloaded"
+wago_id = "5NRebvG3"
+games = ["tbc", "mists"]
+pick = "Arena frames with trinkets, diminishing returns and cast bars."
 
 [[addon]]
 name = "Premade Groups Filter"
@@ -76,17 +118,24 @@ games = ["retail"]
 pick = "Treasures and rares for the current expansion, on your map."
 
 [[addon]]
+name = "HandyNotes: Mists of Pandaria Treasures and Rares"
+wago = "handynotes-mistsofpandaria"
+wago_id = "RBKp1vGE"
+games = ["mists"]
+pick = "Treasures and rares of Pandaria, on your map."
+
+[[addon]]
 name = "Clique"
 wago = "clique"
 wago_id = "Mj6jLxGR"
-games = ["retail"]
+games = ["retail", "classic_era", "tbc", "mists"]
 pick = "Click-casting on unit and raid frames."
 
 [[addon]]
 name = "Dialogue UI"
 wago = "dui"
 wago_id = "bGoMjq60"
-games = ["retail"]
+games = ["retail", "classic_era", "tbc", "mists"]
 pick = "Replaces quest and NPC dialogue windows with a cleaner, readable one."
 
 [[addon]]
@@ -99,7 +148,7 @@ pick = "Tracks lockouts, currencies and weekly progress across all your characte
 [[addon]]
 name = "ElvUI"
 tukui = "elvui"
-games = ["forever", "retail"]
+games = ["forever", "retail", "classic_era", "tbc", "mists"]
 pick = "A full replacement for the game's interface, set up in a few clicks."
 
 [[addon]]
