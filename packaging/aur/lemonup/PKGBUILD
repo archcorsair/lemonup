@@ -1,7 +1,7 @@
 pkgname=lemonup
 pkgver=2.11.0
 pkgrel=1
-pkgdesc='Terminal addon manager for World of Warcraft (Retail and WoW Forever)'
+pkgdesc='Terminal addon manager for World of Warcraft'
 arch=('x86_64' 'aarch64')
 url='https://github.com/archcorsair/lemonup'
 license=('MIT')

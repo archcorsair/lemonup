@@ -49,7 +49,7 @@ rustPlatform.buildRustPackage {
   __darwinAllowLocalNetworking = true;
 
   meta = {
-    description = "Terminal addon manager for World of Warcraft (Retail and WoW Forever)";
+    description = "Terminal addon manager for World of Warcraft";
     homepage = "https://lemonup.org";
     license = lib.licenses.mit;
     mainProgram = "lemonup";
