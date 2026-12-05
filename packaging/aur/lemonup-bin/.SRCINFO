@@ -1,5 +1,5 @@
 pkgbase = lemonup-bin
-	pkgdesc = Terminal addon manager for World of Warcraft (Retail and WoW Forever)
+	pkgdesc = Terminal addon manager for World of Warcraft
 	pkgver = 2.11.0
 	pkgrel = 1
 	url = https://github.com/archcorsair/lemonup

@@ -1,5 +1,5 @@
 {
-  description = "Terminal addon manager for World of Warcraft (Retail and WoW Forever)";
+  description = "Terminal addon manager for World of Warcraft";
 
   # Prebuilt binaries from the lemonup Cachix cache, which CI fills for every
   # system. Nix asks once whether to trust it (or add both lines to nix.conf).
