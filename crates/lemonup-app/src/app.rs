@@ -27455,7 +27455,7 @@ pick = "A Pick from TukUI."
                 "Set up another game?",
                 "[ ] WoW Forever",
                 "[ ] Classic Era",
-                "They share the Wago.io key and preferences you just chose.",
+                "They share the Wago.io key, theme and addon icons you just chose.",
                 "press p on the addon list",
                 "space select",
                 "enter show my addons",
@@ -27864,7 +27864,7 @@ pick = "A Pick from TukUI."
             // A taller window has room for them.
             let shown = screen(&mut app, 120, 36);
             assert!(
-                shown.contains("They share the Wago.io key and preferences you just chose."),
+                shown.contains("They share the Wago.io key, theme and addon icons you just chose."),
                 "{shown}"
             );
             assert!(shown.contains("press p on the addon list"), "{shown}");

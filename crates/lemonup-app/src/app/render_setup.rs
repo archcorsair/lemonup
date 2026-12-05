@@ -476,8 +476,8 @@ impl App {
         }
         lines.push(Line::from(""));
         lines.extend(self.setup_prose(
-            "Each game has its own addon list and backups. They share the Wago.io key and \
-             preferences you just chose.",
+            "Each game has its own addon list and backups. They share the Wago.io key, theme \
+             and addon icons you just chose.",
             roles.muted,
             width,
         ));
