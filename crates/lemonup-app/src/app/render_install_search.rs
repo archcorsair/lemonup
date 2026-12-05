@@ -889,6 +889,12 @@ impl App {
             SearchInputIntent::WagoSearch(query) => {
                 let count = pane.results.len();
                 let shown = count > 0 && pane.last_query.as_deref() == Some(query.as_str());
+                if shown && let Some(note) = &pane.wago_failed {
+                    return Line::from(Span::styled(
+                        note.clone(),
+                        Style::default().fg(self.ui_theme.roles.amber),
+                    ));
+                }
                 let text = if shown && pane.known_only {
                     known_rows_need_key_message(count)
                 } else if shown && !pane.some_result_has_every_word() {
@@ -1585,7 +1591,7 @@ impl App {
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::raw(" ".repeat(22 - 16)),
-                Span::styled("installs ElvUI or Tukui", muted),
+                Span::styled("finds ElvUI or Tukui", muted),
             ]),
         ]
     }
