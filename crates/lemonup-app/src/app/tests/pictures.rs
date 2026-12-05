@@ -213,9 +213,10 @@ fn a_question_over_the_list_keeps_its_pictures_off() {
     assert!(app.active_question().is_some());
     let text = frame_text(&mut app, 80, 24);
     assert!(!text.contains('\u{10EEEE}'), "{text:?}");
+    // Third is the cursor's row; the question covers its name.
     let rows = render_rows(&mut app, 80, 24);
     assert!(
-        row_with(&rows, "Third").contains("Th Third"),
+        row_with(&rows, "▌").starts_with("▌    Th "),
         "{}",
         rows.join("\n")
     );

@@ -361,7 +361,7 @@ fn settings_has_the_terminal_progress_bar_row_and_says_when_the_terminal_draws_n
         narrow.contains("off, because this terminal isn't known to draw one"),
         "{narrow}"
     );
-    let wide = render_rows(&mut app, 120, 37).join("\n");
+    let wide = render_rows(&mut app, 120, 38).join("\n");
     assert!(wide.contains("It is off now:"), "{wide}");
     // The key line names no key for changing it, because none does.
     assert!(!narrow.contains("←/→"), "{narrow}");

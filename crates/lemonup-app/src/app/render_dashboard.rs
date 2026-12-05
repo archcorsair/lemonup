@@ -15,9 +15,18 @@ const JOB_BAR_WIDTH: usize = 28;
 /// Beside the newer LemonUp badge, the folder shows only when this much of it fits.
 const MIN_HEADER_PATH_WIDTH: usize = 8;
 
+/// Blank rows above the header, on the addon list and in Setup, in a window `height` rows
+/// tall. Below 24 rows, the smallest window LemonUp is made for, the blank row goes first,
+/// before any row that says something.
+pub(super) fn top_margin_rows(height: u16) -> u16 {
+    if height >= 24 { 1 } else { 0 }
+}
+
 /// The rows of the dashboard frame, top to bottom.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct DashboardFrameLayout {
+    /// Blank above the header.
+    pub(super) margin: Rect,
     pub(super) header: Rect,
     /// Blank under the header. While the filter is open or applied, the
     /// filter box covers the header and this row (see `filter_box`).
@@ -33,6 +42,7 @@ pub(super) struct DashboardFrameLayout {
 impl DashboardFrameLayout {
     pub(super) fn new(area: Rect) -> Self {
         let [
+            margin,
             header,
             filter,
             column_header,
@@ -44,6 +54,7 @@ impl DashboardFrameLayout {
         ] = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
+                Constraint::Length(top_margin_rows(area.height)),
                 Constraint::Length(2),
                 Constraint::Length(1),
                 Constraint::Length(1),
@@ -55,6 +66,7 @@ impl DashboardFrameLayout {
             ])
             .areas(area);
         Self {
+            margin,
             header,
             filter,
             column_header,
@@ -77,9 +89,10 @@ impl DashboardFrameLayout {
         )
     }
 
-    /// Where sheets draw: everything above the status line and the key line.
+    /// Where sheets draw: everything above the status line and the key line, the blank
+    /// above the header too, so a sheet has the same room as without it.
     pub(super) fn sheet_region(&self) -> Rect {
-        let top = self.header.y;
+        let top = self.margin.y;
         Rect::new(
             self.header.x,
             top,
@@ -517,7 +530,7 @@ fn spans_width(spans: &[Span<'_>]) -> usize {
 }
 
 impl App {
-    /// The dashboard frame: two header rows and a blank row (or the filter
+    /// The dashboard frame: a blank row, two header rows and a blank row (or the filter
     /// box over all three), the column header and a rule, the list, then a
     /// rule, the status line and the key line.
     pub(super) fn draw_dashboard_frame(&mut self, frame: &mut Frame<'_>) {
@@ -607,7 +620,11 @@ impl App {
             let panel = |row: Rect| Rect::new(divider_x + 1, row.y, panel_width, row.height);
             self.render_docked_details(frame, panel(layout.column_header), panel(layout.list));
         } else {
-            self.render_overlay_host(frame, layout.sheet_region(), top_rows);
+            self.render_overlay_host(
+                frame,
+                layout.sheet_region(),
+                layout.margin.height + top_rows,
+            );
         }
         // A question sits on top of everything, sheets and docked Details too.
         self.render_question(frame, layout.sheet_region());

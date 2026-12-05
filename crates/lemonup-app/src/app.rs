@@ -14257,7 +14257,7 @@ mod tests {
     fn settings_explains_a_wago_key_from_the_environment() {
         let (mut app, _temp) = app_with_environment_wago_key("ENVKEY1234567890");
         select_config_field(&mut app, ConfigField::WagoApiKey);
-        let wide = render_rows(&mut app, 120, 37).join("\n");
+        let wide = render_rows(&mut app, 120, 38).join("\n");
         assert!(wide.contains("WAGO_API_KEY environment variable"), "{wide}");
         assert!(wide.contains("A key you save here is used"), "{wide}");
         let narrow = render_rows(&mut app, 80, 24).join("\n");
@@ -14280,7 +14280,7 @@ mod tests {
 
         app.config_pane.draft.github_token = Some(secret.to_string());
         open_overlay(&mut app, DetailMode::Config, OverlayKind::Config);
-        for (width, height) in [(80, 24), (120, 37)] {
+        for (width, height) in [(80, 24), (120, 38)] {
             let rows = render_rows(&mut app, width, height);
             let text = rows.join("\n");
             let at = |label: &str| rows.iter().position(|row| row.contains(label));
@@ -14295,18 +14295,18 @@ mod tests {
         apply_all(&mut app, AppMessage::ConfigToggleSelected);
         assert!(app.config_pane.edit.is_some());
         type_text(&mut app, "XYZ");
-        for (width, height) in [(80, 24), (120, 37)] {
+        for (width, height) in [(80, 24), (120, 38)] {
             let text = render_rows(&mut app, width, height).join("\n");
             assert!(!text.contains(secret), "{text}");
             assert!(!text.contains("XYZ"), "{text}");
             assert!(text.contains(&"•".repeat(secret.len() + 3)), "{text}");
         }
-        let wide = render_rows(&mut app, 120, 37).join("\n");
+        let wide = render_rows(&mut app, 120, 38).join("\n");
         assert!(wide.contains("An empty box removes the token."), "{wide}");
 
         app.config_pane.draft.github_token = None;
         app.config_pane.edit = None;
-        let rows = render_rows(&mut app, 120, 37);
+        let rows = render_rows(&mut app, 120, 38);
         let row = rows.iter().find(|row| row.contains("GitHub token"));
         assert!(row.expect("row").contains("Not set"), "{rows:?}");
     }
@@ -14319,7 +14319,7 @@ mod tests {
         open_overlay(&mut app, DetailMode::Config, OverlayKind::Config);
         select_config_field(&mut app, ConfigField::GithubToken);
         // At 80x24 the row has room only for its one-line explanation, which has no link.
-        for (width, height) in [(120, 37), (160, 48)] {
+        for (width, height) in [(120, 38), (160, 48)] {
             let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("terminal");
             terminal.draw(|frame| app.draw(frame)).expect("draw");
             let buffer = terminal.backend().buffer().clone();
@@ -14432,7 +14432,7 @@ mod tests {
         app.config_pane.draft.github_token = None;
         open_overlay(&mut app, DetailMode::Config, OverlayKind::Config);
         select_config_field(&mut app, ConfigField::GithubToken);
-        let wide = render_rows(&mut app, 120, 37).join("\n");
+        let wide = render_rows(&mut app, 120, 38).join("\n");
         assert!(
             wide.contains("Optional: raises GitHub's limit from 60 to 5,000 requests an hour."),
             "{wide}"
@@ -14472,12 +14472,12 @@ mod tests {
         app.github_env_var = Some("GH_TOKEN");
         open_overlay(&mut app, DetailMode::Config, OverlayKind::Config);
         select_config_field(&mut app, ConfigField::GithubToken);
-        for (width, height) in [(80, 24), (120, 37)] {
+        for (width, height) in [(80, 24), (120, 38)] {
             let rows = render_rows(&mut app, width, height);
             let row = rows.iter().find(|row| row.contains("GitHub token"));
             assert!(row.expect("row").contains("From GH_TOKEN"), "{rows:?}");
         }
-        let wide = render_rows(&mut app, 120, 37).join("\n");
+        let wide = render_rows(&mut app, 120, 38).join("\n");
         assert!(wide.contains("GH_TOKEN environment variable"), "{wide}");
         let long = app.config_description_text(ConfigField::GithubToken, false, 200, true);
         assert_eq!(
@@ -17481,27 +17481,29 @@ pick = "A Pick from TukUI."
             let at = |index: usize| rows[index].as_str();
             let wide = width >= 110;
 
-            // Header: logo, client and folder; then the answer line.
+            // A blank row above the header, then the logo, client and folder, then the
+            // answer line.
+            assert_eq!(at(0).trim(), "", "{text}");
             if wide {
-                assert!(at(0).contains("█   █▀▀ █▀▄▀█"), "{text}");
+                assert!(at(1).contains("█   █▀▀ █▀▄▀█"), "{text}");
             } else {
-                assert!(at(0).starts_with(" LEMONUP  Retail  "), "{text}");
+                assert!(at(1).starts_with(" LEMONUP  Retail  "), "{text}");
             }
-            assert!(at(0).contains("Interface/AddOns"), "{text}");
+            assert!(at(1).contains("Interface/AddOns"), "{text}");
             assert!(
-                at(1).contains("3 addons · 2 updates ready · checked 5 min ago"),
+                at(2).contains("3 addons · 2 updates ready · checked 5 min ago"),
                 "{text}"
             );
-            assert_eq!(at(2).trim(), "", "{text}");
+            assert_eq!(at(3).trim(), "", "{text}");
             // Column headers: the narrow set drops Author.
             for label in ["Addon", "Status ▲", "Version", "Source"] {
                 assert!(
-                    at(3).contains(label),
+                    at(4).contains(label),
                     "{label} missing at {width}x{height}\n{text}"
                 );
             }
-            assert_eq!(at(3).contains("Author"), wide, "{text}");
-            assert!(at(4).chars().all(|ch| ch == '─'), "{text}");
+            assert_eq!(at(4).contains("Author"), wide, "{text}");
+            assert!(at(5).chars().all(|ch| ch == '─'), "{text}");
             // Rows.
             assert!(text.contains("↑ Update ready"), "{text}");
             assert!(text.contains("12.0.8 → 12.0.10"), "{text}");
@@ -17561,12 +17563,35 @@ pick = "A Pick from TukUI."
     }
 
     #[test]
+    fn windows_under_24_rows_drop_the_blank_row_above_the_header() {
+        let mut app = app_for_tests(ShellMode::Dashboard);
+        let rows = render_rows(&mut app, 80, 24);
+        assert_eq!(rows[0].trim(), "", "{}", rows.join("\n"));
+        let rows = render_rows(&mut app, 80, 23);
+        assert!(rows[0].starts_with(" LEMONUP"), "{}", rows.join("\n"));
+        // A tiny window keeps the answer line, the status line and the key line.
+        let rows = render_rows(&mut app, 80, 8);
+        let text = rows.join("\n");
+        assert!(rows[1].contains("3 addons"), "{text}");
+        assert!(rows[6].trim_end().ends_with("1 of 3"), "{text}");
+        assert!(rows[7].contains("? help"), "{text}");
+
+        let mut app = app_for_tests(ShellMode::Onboarding);
+        let rows = render_rows(&mut app, 80, 24);
+        assert_eq!(rows[0].trim(), "", "{}", rows.join("\n"));
+        let rows = render_rows(&mut app, 80, 11);
+        let text = rows.join("\n");
+        assert!(rows[0].contains("Welcome."), "{text}");
+        assert!(rows[10].contains("esc"), "{text}");
+    }
+
+    #[test]
     fn overlay_keeps_the_frame_and_shows_its_own_keys() {
         let mut app = app_for_tests(ShellMode::Dashboard);
         press_key(&mut app, KeyCode::Char('?'));
         let rows = render_rows(&mut app, 120, 30);
         let text = rows.join("\n");
-        assert!(rows[0].contains("█"), "{text}");
+        assert!(rows[1].contains("█"), "{text}");
         assert!(rows[29].contains("esc or ? close"), "{text}");
         // Help is a sheet: it scrolls to the rest.
         assert!(text.contains("Getting things done"), "{text}");
@@ -17711,6 +17736,9 @@ pick = "A Pick from TukUI."
             );
             assert!(text.contains("● Find your game  ───  ○ Wago.io  ───  ○ Preferences"));
             assert!(text.contains("Step 1 of 3"), "{text}");
+            // A blank row above the header, as on the addon list.
+            assert_eq!(rows[0].trim(), "", "{text}");
+            assert!(rows[1].contains("Welcome."), "{text}");
             assert!(
                 rows[usize::from(height) - 1].contains("↑/↓ choose")
                     && rows[usize::from(height) - 1].contains("enter continue")
@@ -18430,7 +18458,7 @@ pick = "A Pick from TukUI."
         .expect("bootstrap");
         assert_eq!(app.shell_mode, ShellMode::Dashboard);
         assert_eq!(app.game_client_label(), "MoP Classic");
-        let header = render_rows(&mut app, 100, 30).remove(0);
+        let header = render_rows(&mut app, 100, 30).remove(1);
         assert!(header.contains("MoP Classic"), "{header}");
 
         app.apply(AppAction::SetDetailMode(DetailMode::Backup));
@@ -19865,10 +19893,10 @@ pick = "A Pick from TukUI."
             text.contains("Nothing you have installed matches \"zzz\"."),
             "{text}"
         );
-        // The filter box covers rows 1 to 3, so the table stays put.
-        assert!(rows[1].starts_with("│  / zzz▌"), "{text}");
-        assert!(rows[0].ends_with(" 0 of 3 shown ─╮"), "{text}");
-        assert!(rows[3].contains("Addon"), "{text}");
+        // The filter box covers rows 2 to 4, so the table stays put.
+        assert!(rows[2].starts_with("│  / zzz▌"), "{text}");
+        assert!(rows[1].ends_with(" 0 of 3 shown ─╮"), "{text}");
+        assert!(rows[4].contains("Addon"), "{text}");
         assert!(
             !text.contains("Looking through your AddOns folder"),
             "{text}"
@@ -19890,6 +19918,8 @@ pick = "A Pick from TukUI."
             let cleared = render_rows(&mut app, width, height);
 
             let bottom_rule = usize::from(height) - 3;
+            // The blank row above the header, from 24 rows.
+            let top = usize::from(height >= 24);
             // The row of the first addon in the list.
             let first_row = |rows: &[String]| {
                 rows.iter().position(|row| {
@@ -19904,14 +19934,27 @@ pick = "A Pick from TukUI."
                 ("applied", &applied),
             ] {
                 let text = rows.join("\n");
-                assert!(rows[0].starts_with("╭─ Filter "), "{label} {width}\n{text}");
-                assert!(rows[0].ends_with("─╮"), "{label} {width}\n{text}");
-                assert!(rows[1].starts_with("│  / "), "{label} {width}\n{text}");
-                assert!(rows[1].ends_with('│'), "{label} {width}\n{text}");
-                assert_eq!(rows[2], format!("╰{}╯", "─".repeat(usize::from(width) - 2)));
+                // The blank row above the header stays above the filter box.
+                if top == 1 {
+                    assert_eq!(rows[0].trim(), "", "{label} {width}\n{text}");
+                }
+                assert!(
+                    rows[top].starts_with("╭─ Filter "),
+                    "{label} {width}\n{text}"
+                );
+                assert!(rows[top].ends_with("─╮"), "{label} {width}\n{text}");
+                assert!(
+                    rows[top + 1].starts_with("│  / "),
+                    "{label} {width}\n{text}"
+                );
+                assert!(rows[top + 1].ends_with('│'), "{label} {width}\n{text}");
+                assert_eq!(
+                    rows[top + 2],
+                    format!("╰{}╯", "─".repeat(usize::from(width) - 2))
+                );
                 // The column header, both rules and the first list row stay put.
-                assert_eq!(rows[3], before[3], "{label} {width}\n{text}");
-                assert_eq!(rows[4], before[4], "{label} {width}\n{text}");
+                assert_eq!(rows[top + 3], before[top + 3], "{label} {width}\n{text}");
+                assert_eq!(rows[top + 4], before[top + 4], "{label} {width}\n{text}");
                 assert_eq!(rows[bottom_rule], before[bottom_rule], "{label} {width}");
                 assert_eq!(
                     first_row(rows),
@@ -19919,11 +19962,11 @@ pick = "A Pick from TukUI."
                     "{label} {width}\n{text}"
                 );
             }
-            assert_eq!(first_row(&before), Some(5));
+            assert_eq!(first_row(&before), Some(top + 5));
             // esc brings the header and the blank row back.
-            assert!(!cleared[0].starts_with('╭'), "{}", cleared.join("\n"));
-            assert!(cleared[2].trim().is_empty(), "{}", cleared.join("\n"));
-            assert_eq!(cleared[3], before[3]);
+            assert!(!cleared[top].starts_with('╭'), "{}", cleared.join("\n"));
+            assert!(cleared[top + 2].trim().is_empty(), "{}", cleared.join("\n"));
+            assert_eq!(cleared[top + 3], before[top + 3]);
         }
     }
 
@@ -19948,23 +19991,23 @@ pick = "A Pick from TukUI."
             }
             let rows = render_rows(&mut app, width, 30);
             let text = rows.join("\n");
-            let list_row = rows[5..]
+            let list_row = rows[6..]
                 .iter()
                 .find(|row| row.contains("First"))
                 .expect("list row");
             assert_eq!(
-                column(&rows[1], "First"),
+                column(&rows[2], "First"),
                 column(list_row, "First"),
                 "{text}"
             );
-            assert_eq!(column(&rows[1], "First"), 5, "{text}");
+            assert_eq!(column(&rows[2], "First"), 5, "{text}");
             if docked {
                 // The box spans the window over docked Details, and esc
                 // closes Details first, so the box does not offer it.
                 assert!(app.details_docked());
-                assert_eq!(rows[1].chars().count(), usize::from(width));
-                assert!(rows[1].ends_with("/ edit  │"), "{text}");
-                assert!(!rows[1].contains("esc"), "{text}");
+                assert_eq!(rows[2].chars().count(), usize::from(width));
+                assert!(rows[2].ends_with("/ edit  │"), "{text}");
+                assert!(!rows[2].contains("esc"), "{text}");
             }
         }
     }
@@ -20130,12 +20173,12 @@ pick = "A Pick from TukUI."
         let mut app = app_for_tests(ShellMode::Dashboard);
         let rows = render_rows(&mut app, 120, 30);
         let area = app.last_dashboard_list_area.expect("list area");
-        // Two header rows, the filter row, the column header and a rule.
-        assert_eq!(area.y, 5, "{}", rows.join("\n"));
-        assert_eq!(area.height, 30 - 8);
+        // The blank top row, two header rows, the filter row, the column header and a rule.
+        assert_eq!(area.y, 6, "{}", rows.join("\n"));
+        assert_eq!(area.height, 30 - 9);
         let second_name = app.dashboard.rows[1].name.clone();
-        assert!(rows[6].contains(&second_name), "{}", rows.join("\n"));
-        assert_eq!(app.dashboard_selection_for_pointer(10, 6), Some(1));
+        assert!(rows[7].contains(&second_name), "{}", rows.join("\n"));
+        assert_eq!(app.dashboard_selection_for_pointer(10, 7), Some(1));
     }
 
     mod sheets {
@@ -21207,7 +21250,7 @@ pick = "A Pick from TukUI."
                 select_field(&mut app, ConfigField::Theme);
                 press_key(&mut app, KeyCode::Right);
                 assert_eq!(app.config_pane.draft.theme, ThemeMode::Dark);
-                let rows = render_rows(&mut app, 138, 37);
+                let rows = render_rows(&mut app, 138, 38);
                 assert!(row_with(&rows, "Theme").contains("Terminal"));
                 assert!(rows.join("\n").contains("NO_COLOR is set now."));
             }
@@ -21776,8 +21819,8 @@ pick = "A Pick from TukUI."
             assert_eq!(placed.body.height, 24);
 
             // Drawn: the header and the status and key lines stay visible. Settings, the
-            // tallest, fits under the header from 31 rows.
-            for (width, height) in [(120, 31), (138, 36)] {
+            // tallest, fits under the header from 32 rows.
+            for (width, height) in [(120, 32), (138, 36)] {
                 for open in [
                     open_config as fn(&mut App),
                     open_backups_empty,
@@ -21787,8 +21830,8 @@ pick = "A Pick from TukUI."
                     open(&mut app);
                     let rows = render_rows(&mut app, width, height);
                     let text = rows.join("\n");
-                    assert!(rows[0].contains("█   █▀▀"), "{text}");
-                    assert!(rows[1].contains("3 addons"), "{text}");
+                    assert!(rows[1].contains("█   █▀▀"), "{text}");
+                    assert!(rows[2].contains("3 addons"), "{text}");
                     let key_line = &rows[usize::from(height) - 1];
                     assert!(key_line.contains("? help"), "{text}");
                     assert!(!key_line.contains('│'), "{text}");
@@ -22197,19 +22240,19 @@ pick = "A Pick from TukUI."
             assert!(app.details_docked(), "{text}");
             assert!(!text.contains("╭─"), "{text}");
             // The divider joins the rule under the column header.
-            assert_eq!(column_of(&rows[4], '┼'), Some(78), "{text}");
-            assert_eq!(column_of(&rows[3], '│'), Some(78), "{text}");
-            assert_eq!(column_of(&rows[6], '│'), Some(78), "{text}");
+            assert_eq!(column_of(&rows[5], '┼'), Some(78), "{text}");
+            assert_eq!(column_of(&rows[4], '│'), Some(78), "{text}");
+            assert_eq!(column_of(&rows[7], '│'), Some(78), "{text}");
             assert!(
-                rows[3][..].ends_with("│ Second") || rows[3].contains("│ Second"),
+                rows[4][..].ends_with("│ Second") || rows[4].contains("│ Second"),
                 "{text}"
             );
             // The list keeps Addon, Status and Version only.
-            assert!(rows[3].contains("Version"), "{text}");
-            assert!(!rows[3].contains("Author"), "{text}");
-            assert!(!rows[3].contains("Source"), "{text}");
+            assert!(rows[4].contains("Version"), "{text}");
+            assert!(!rows[4].contains("Author"), "{text}");
+            assert!(!rows[4].contains("Source"), "{text}");
             // Header and the bottom lines still span the window.
-            assert!(rows[0].contains("█   █▀▀"), "{text}");
+            assert!(rows[1].contains("█   █▀▀"), "{text}");
             assert!(!rows[34].contains('│'), "{text}");
             assert!(rows[35].contains("enter or esc close details"), "{text}");
             assert!(rows[35].contains("↑/↓ move"), "{text}");
@@ -22236,12 +22279,12 @@ pick = "A Pick from TukUI."
             open_inspect(&mut app);
             for (width, list) in [(120u16, 78usize), (130, 83), (160, 107)] {
                 let rows = render_rows(&mut app, width, 40);
-                assert_eq!(column_of(&rows[4], '┼'), Some(list), "{width}");
+                assert_eq!(column_of(&rows[5], '┼'), Some(list), "{width}");
                 let panel = usize::from(width) - list - 1;
                 assert!(panel <= 52, "{width}");
-                assert!(rows[4].chars().count() == usize::from(width), "{width}");
+                assert!(rows[5].chars().count() == usize::from(width), "{width}");
             }
-            assert_eq!(render_rows(&mut app, 120, 40)[4].chars().count(), 120);
+            assert_eq!(render_rows(&mut app, 120, 40)[5].chars().count(), 120);
         }
 
         #[test]
@@ -27909,7 +27952,7 @@ pick = "A Pick from TukUI."
             for (width, height) in [(80, 24), (120, 36)] {
                 let rows = render_rows(&mut app, width, height);
                 assert!(
-                    rows[0].contains(" TBC Anniversary PTR "),
+                    rows[1].contains(" TBC Anniversary PTR "),
                     "{}",
                     rows.join("\n")
                 );
