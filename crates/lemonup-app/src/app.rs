@@ -17563,6 +17563,29 @@ pick = "A Pick from TukUI."
     }
 
     #[test]
+    fn windows_under_24_rows_drop_the_blank_row_above_the_header() {
+        let mut app = app_for_tests(ShellMode::Dashboard);
+        let rows = render_rows(&mut app, 80, 24);
+        assert_eq!(rows[0].trim(), "", "{}", rows.join("\n"));
+        let rows = render_rows(&mut app, 80, 23);
+        assert!(rows[0].starts_with(" LEMONUP"), "{}", rows.join("\n"));
+        // A tiny window keeps the answer line, the status line and the key line.
+        let rows = render_rows(&mut app, 80, 8);
+        let text = rows.join("\n");
+        assert!(rows[1].contains("3 addons"), "{text}");
+        assert!(rows[6].trim_end().ends_with("1 of 3"), "{text}");
+        assert!(rows[7].contains("? help"), "{text}");
+
+        let mut app = app_for_tests(ShellMode::Onboarding);
+        let rows = render_rows(&mut app, 80, 24);
+        assert_eq!(rows[0].trim(), "", "{}", rows.join("\n"));
+        let rows = render_rows(&mut app, 80, 11);
+        let text = rows.join("\n");
+        assert!(rows[0].contains("Welcome."), "{text}");
+        assert!(rows[10].contains("esc"), "{text}");
+    }
+
+    #[test]
     fn overlay_keeps_the_frame_and_shows_its_own_keys() {
         let mut app = app_for_tests(ShellMode::Dashboard);
         press_key(&mut app, KeyCode::Char('?'));
@@ -19895,6 +19918,8 @@ pick = "A Pick from TukUI."
             let cleared = render_rows(&mut app, width, height);
 
             let bottom_rule = usize::from(height) - 3;
+            // The blank row above the header, from 24 rows.
+            let top = usize::from(height >= 24);
             // The row of the first addon in the list.
             let first_row = |rows: &[String]| {
                 rows.iter().position(|row| {
@@ -19910,15 +19935,26 @@ pick = "A Pick from TukUI."
             ] {
                 let text = rows.join("\n");
                 // The blank row above the header stays above the filter box.
-                assert_eq!(rows[0].trim(), "", "{label} {width}\n{text}");
-                assert!(rows[1].starts_with("╭─ Filter "), "{label} {width}\n{text}");
-                assert!(rows[1].ends_with("─╮"), "{label} {width}\n{text}");
-                assert!(rows[2].starts_with("│  / "), "{label} {width}\n{text}");
-                assert!(rows[2].ends_with('│'), "{label} {width}\n{text}");
-                assert_eq!(rows[3], format!("╰{}╯", "─".repeat(usize::from(width) - 2)));
+                if top == 1 {
+                    assert_eq!(rows[0].trim(), "", "{label} {width}\n{text}");
+                }
+                assert!(
+                    rows[top].starts_with("╭─ Filter "),
+                    "{label} {width}\n{text}"
+                );
+                assert!(rows[top].ends_with("─╮"), "{label} {width}\n{text}");
+                assert!(
+                    rows[top + 1].starts_with("│  / "),
+                    "{label} {width}\n{text}"
+                );
+                assert!(rows[top + 1].ends_with('│'), "{label} {width}\n{text}");
+                assert_eq!(
+                    rows[top + 2],
+                    format!("╰{}╯", "─".repeat(usize::from(width) - 2))
+                );
                 // The column header, both rules and the first list row stay put.
-                assert_eq!(rows[4], before[4], "{label} {width}\n{text}");
-                assert_eq!(rows[5], before[5], "{label} {width}\n{text}");
+                assert_eq!(rows[top + 3], before[top + 3], "{label} {width}\n{text}");
+                assert_eq!(rows[top + 4], before[top + 4], "{label} {width}\n{text}");
                 assert_eq!(rows[bottom_rule], before[bottom_rule], "{label} {width}");
                 assert_eq!(
                     first_row(rows),
@@ -19926,11 +19962,11 @@ pick = "A Pick from TukUI."
                     "{label} {width}\n{text}"
                 );
             }
-            assert_eq!(first_row(&before), Some(6));
+            assert_eq!(first_row(&before), Some(top + 5));
             // esc brings the header and the blank row back.
-            assert!(!cleared[1].starts_with('╭'), "{}", cleared.join("\n"));
-            assert!(cleared[3].trim().is_empty(), "{}", cleared.join("\n"));
-            assert_eq!(cleared[4], before[4]);
+            assert!(!cleared[top].starts_with('╭'), "{}", cleared.join("\n"));
+            assert!(cleared[top + 2].trim().is_empty(), "{}", cleared.join("\n"));
+            assert_eq!(cleared[top + 3], before[top + 3]);
         }
     }
 
@@ -22255,10 +22291,10 @@ pick = "A Pick from TukUI."
         fn docked_details_that_does_not_fit_ends_in_more() {
             let mut app = app_for_tests(ShellMode::Dashboard);
             open_inspect(&mut app);
-            let rows = render_rows(&mut app, 120, 15);
+            let rows = render_rows(&mut app, 120, 14);
             let text = rows.join("\n");
             // Six panel rows: five of content, then the count of the rest.
-            let panel: Vec<String> = rows[6..12]
+            let panel: Vec<String> = rows[5..11]
                 .iter()
                 .map(|row| row.chars().skip(79).collect())
                 .collect();

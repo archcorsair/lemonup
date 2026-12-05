@@ -4,7 +4,7 @@
 //! nothing.
 
 use super::pictures::{PictureId, PictureSize};
-use super::render_dashboard::{TOP_MARGIN_ROWS, WIDE_FRAME_MIN_WIDTH, shorten_path_middle};
+use super::render_dashboard::{WIDE_FRAME_MIN_WIDTH, shorten_path_middle, top_margin_rows};
 use super::sheet::wrap_lines;
 use super::*;
 use crate::onboarding::{
@@ -14,14 +14,18 @@ use crate::onboarding::{
 /// Columns before every line of the page.
 const INDENT: &str = "   ";
 /// The blank top margin, header (two rows), blank, stepper and the top rule: the rows
-/// above the page and any question over it.
-const ABOVE_PAGE_ROWS: u16 = TOP_MARGIN_ROWS + 5;
+/// above the page and any question over it, in a window `height` rows tall.
+fn above_page_rows(height: u16) -> u16 {
+    top_margin_rows(height) + 5
+}
 /// Rule, blank, keys.
 const BOTTOM_ROWS: u16 = 3;
 /// The widest a text box gets.
 const BOX_WIDTH: usize = 96;
 /// Rows above the page's body: those above the page, then a blank, the title and a blank.
-const ABOVE_BODY_ROWS: u16 = ABOVE_PAGE_ROWS + 3;
+fn above_body_rows(height: u16) -> u16 {
+    above_page_rows(height) + 3
+}
 /// The game the preview's pictures are asked for: Dungeon Journal is a Forever addon.
 pub(super) const PREVIEW_FLAVOR: GameFlavor = GameFlavor::Forever;
 
@@ -78,7 +82,7 @@ impl App {
             self.keep_last_row_out_of_the_padding(frame, keys);
         }
         // "Quit setup?" sits over the page, between the two rules.
-        let top = ABOVE_PAGE_ROWS.min(area.height);
+        let top = above_page_rows(area.height).min(area.height);
         let region = Rect::new(
             area.x,
             area.y + top,
@@ -100,7 +104,7 @@ impl App {
         let area = frame.area();
         let x = area.x + u16::try_from(INDENT.len() + 2).unwrap_or(5);
         for (offset, (name, id)) in preview_addons().iter().enumerate() {
-            let y = area.y + ABOVE_BODY_ROWS + first + offset as u16;
+            let y = area.y + above_body_rows(area.height) + first + offset as u16;
             if y + BOTTOM_ROWS >= area.bottom() || x + 2 > area.right() {
                 return;
             }
@@ -140,7 +144,7 @@ impl App {
             Style::default().fg(roles.dim),
         ));
         let (title, mut body) = self.setup_page(width);
-        let mut lines = vec![Line::from(""); usize::from(TOP_MARGIN_ROWS)];
+        let mut lines = vec![Line::from(""); usize::from(top_margin_rows(height))];
         lines.extend(self.setup_header_lines(width));
         lines.push(Line::from(""));
         lines.push(self.setup_stepper_line());

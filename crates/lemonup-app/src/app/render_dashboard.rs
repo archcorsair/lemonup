@@ -15,8 +15,12 @@ const JOB_BAR_WIDTH: usize = 28;
 /// Beside the newer LemonUp badge, the folder shows only when this much of it fits.
 const MIN_HEADER_PATH_WIDTH: usize = 8;
 
-/// Blank rows above the header, on the addon list and in Setup.
-pub(super) const TOP_MARGIN_ROWS: u16 = 1;
+/// Blank rows above the header, on the addon list and in Setup, in a window `height` rows
+/// tall. Below 24 rows, the smallest window LemonUp is made for, the blank row goes first,
+/// before any row that says something.
+pub(super) fn top_margin_rows(height: u16) -> u16 {
+    if height >= 24 { 1 } else { 0 }
+}
 
 /// The rows of the dashboard frame, top to bottom.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,7 +54,7 @@ impl DashboardFrameLayout {
         ] = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Length(TOP_MARGIN_ROWS),
+                Constraint::Length(top_margin_rows(area.height)),
                 Constraint::Length(2),
                 Constraint::Length(1),
                 Constraint::Length(1),

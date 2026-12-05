@@ -34,11 +34,12 @@ screenshot="$site/docs/public/screens/dashboard.webp"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 cp "$here/card.html" "$work/card.html"
-# The screenshot is 2880x1620 (a 2x image of a ~140x36 terminal).
+# The screenshot is 2880x1620 (a 2x image of a ~140x36 terminal, about 44px a row). The
+# blank row above the header puts the header one row down.
 # Logo: the block LEMONUP in the header, with the terminal background made transparent.
-magick "$screenshot" -crop 640x100+48+108 +repage -fuzz 4% -transparent "srgb(35,38,58)" -trim +repage "$work/logo.png"
+magick "$screenshot" -crop 640x100+48+152 +repage -fuzz 4% -transparent "srgb(35,38,58)" -trim +repage "$work/logo.png"
 # List: the column header and the first rows, Addon, Status and Version columns only.
-magick "$screenshot" -crop 1780x530+40+232 +repage "$work/list.png"
+magick "$screenshot" -crop 1780x530+40+276 +repage "$work/list.png"
 
 "$chrome" --headless --disable-gpu --hide-scrollbars --force-device-scale-factor=1 \
     --window-size=1200,630 --screenshot="$work/card.png" "file://$work/card.html" >/dev/null 2>&1
