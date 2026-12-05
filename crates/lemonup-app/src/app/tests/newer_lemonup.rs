@@ -41,8 +41,9 @@ fn newer_app() -> App {
     app_knowing(Some(answer("9.9.9", Duration::days(2))))
 }
 
+/// The header's rows and the blank under them, without the blank above.
 fn header(app: &mut App, width: u16, height: u16) -> Vec<String> {
-    render_rows(app, width, height)[..3].to_vec()
+    render_rows(app, width, height)[1..4].to_vec()
 }
 
 /// The end of Help, drawn tall enough to show it whole.

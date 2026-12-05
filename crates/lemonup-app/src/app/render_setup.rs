@@ -4,7 +4,7 @@
 //! nothing.
 
 use super::pictures::{PictureId, PictureSize};
-use super::render_dashboard::{WIDE_FRAME_MIN_WIDTH, shorten_path_middle};
+use super::render_dashboard::{TOP_MARGIN_ROWS, WIDE_FRAME_MIN_WIDTH, shorten_path_middle};
 use super::sheet::wrap_lines;
 use super::*;
 use crate::onboarding::{
@@ -13,9 +13,9 @@ use crate::onboarding::{
 
 /// Columns before every line of the page.
 const INDENT: &str = "   ";
-/// Header (two rows), blank, stepper and the top rule: the rows above the
-/// page and any question over it.
-const ABOVE_PAGE_ROWS: u16 = 5;
+/// The blank top margin, header (two rows), blank, stepper and the top rule: the rows
+/// above the page and any question over it.
+const ABOVE_PAGE_ROWS: u16 = TOP_MARGIN_ROWS + 5;
 /// Rule, blank, keys.
 const BOTTOM_ROWS: u16 = 3;
 /// The widest a text box gets.
@@ -140,7 +140,8 @@ impl App {
             Style::default().fg(roles.dim),
         ));
         let (title, mut body) = self.setup_page(width);
-        let mut lines = self.setup_header_lines(width);
+        let mut lines = vec![Line::from(""); usize::from(TOP_MARGIN_ROWS)];
+        lines.extend(self.setup_header_lines(width));
         lines.push(Line::from(""));
         lines.push(self.setup_stepper_line());
         lines.push(rule.clone());

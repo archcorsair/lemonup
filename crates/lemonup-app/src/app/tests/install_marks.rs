@@ -841,7 +841,7 @@ fn many_selected_addons_end_in_a_count_of_the_rest() {
             .any(|row| row.contains("│ ● Long Addon Name 1 ")),
         "{rows:#?}"
     );
-    assert!(rows.iter().any(|row| row.contains("+21 more")), "{rows:#?}");
+    assert!(rows.iter().any(|row| row.contains("+22 more")), "{rows:#?}");
     assert!(
         !rows
             .iter()
@@ -1682,7 +1682,7 @@ fn a_known_addons_folders_in_the_way_still_ask_and_name_them() {
         ))
     );
     // The list stays under the question, and the row says it waits on you.
-    let text = render_rows(&mut app, 140, 40).join("\n");
+    let text = render_rows(&mut app, 140, 41).join("\n");
     assert!(text.contains("Needs your answer"), "{text}");
     assert!(text.contains("Bagnon"), "{text}");
     app.note_question_shown(Instant::now());
