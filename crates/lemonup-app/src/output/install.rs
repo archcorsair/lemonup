@@ -101,9 +101,59 @@ pub(crate) fn failure(error: &SourceError, request: InstallRequest) -> (String, 
             )
         }
         (SourceErrorKind::FoldersInTheWay, _) => error.detail.clone(),
+        (SourceErrorKind::MultipleReleaseAssets, _) => {
+            if let Some(choices) = error.release_assets.as_deref() {
+                let listed = choices
+                    .assets
+                    .iter()
+                    .map(|asset| match asset.size {
+                        Some(bytes) => format!(
+                            "{} ({})",
+                            asset.name,
+                            lemonup_core::github_release::format_asset_size(bytes)
+                        ),
+                        None => asset.name.clone(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let reason = format!(
+                    "Release {} has several zip files: {listed}",
+                    choices.release_tag
+                );
+                let hint = choices
+                    .assets
+                    .first()
+                    .map(|first| choose_asset_hint(&first.name, request));
+                return (reason, hint);
+            }
+            error.detail.clone()
+        }
         _ => advice(),
     };
     (reason, None)
+}
+
+fn choose_asset_hint(asset_name: &str, request: InstallRequest) -> String {
+    let lemonup = if request.profile == lemonup_core::DEFAULT_PROFILE {
+        "lemonup".to_string()
+    } else {
+        format!("lemonup --profile {}", request.profile)
+    };
+    let with = if request.addon_dir_given {
+        " with the same `--addon-dir`"
+    } else {
+        ""
+    };
+    match update_selector(asset_name) {
+        Some(asset_arg) => format!(
+            "Run `{lemonup} install-github {} --asset {asset_arg}`{with} to install one, or pass `--source` for the repository source.",
+            request.target
+        ),
+        None => format!(
+            "Run `{lemonup} install-github {} --asset <file>`{with} to install one, or pass `--source` for the repository source.",
+            request.target
+        ),
+    }
 }
 
 /// The command that installs the linked addon in `folder` again from its source. The folder
@@ -180,6 +230,9 @@ pub(crate) struct InstalledAddon {
     /// GitHub only: the release whose zip was installed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) release: Option<String>,
+    /// GitHub only: the saved release asset pattern (or `"source"`), when explicitly chosen.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) release_asset: Option<String>,
     /// GitHub only: the commit of the source that was installed, when there is no release zip.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) commit: Option<String>,
@@ -331,6 +384,7 @@ mod tests {
             version: Some("5.19.0".to_string()),
             channel: None,
             release: Some("5.19.0".to_string()),
+            release_asset: None,
             commit: None,
             parent_folder: "WeakAuras".to_string(),
             folders: vec![
@@ -349,6 +403,7 @@ mod tests {
             version: Some("12.0.10".to_string()),
             channel: Some(channel),
             release: None,
+            release_asset: None,
             commit: None,
             parent_folder: "DBM-Core".to_string(),
             folders: vec!["DBM-Core".to_string()],
@@ -843,6 +898,53 @@ mod tests {
                 r#""folders":["DBM-Core"]},"warnings":["careful"]}"#
             )),
             "{document}"
+        );
+
+        let mut polestar = weakauras();
+        polestar.release_asset = Some("Polestar-{version}.zip".to_string());
+        let doc = json_document(&report(false, polestar), Some(github.addon_dir()), &[]);
+        assert!(
+            doc.contains(r#""release_asset":"Polestar-{version}.zip""#),
+            "{doc}"
+        );
+    }
+
+    #[test]
+    fn multiple_release_assets_failure_lists_zips_and_suggests_asset_flag() {
+        let error = crate::source_error::SourceError::multiple_release_assets(
+            "several zips",
+            crate::source_error::ReleaseAssetChoices {
+                release_tag: "v0.4.5.2".to_string(),
+                assets: vec![
+                    lemonup_core::github_release::ReleaseAsset {
+                        name: "Polestar-0.4.5.2.zip".to_string(),
+                        download_url: "https://github.com/Polestar-Guides/polestar/releases/download/v0.4.5.2/Polestar-0.4.5.2.zip".to_string(),
+                        size: Some(98_939_128),
+                    },
+                    lemonup_core::github_release::ReleaseAsset {
+                        name: "Polestar_Recorder-0.4.5.2.zip".to_string(),
+                        download_url: "https://github.com/Polestar-Guides/polestar/releases/download/v0.4.5.2/Polestar_Recorder-0.4.5.2.zip".to_string(),
+                        size: Some(122_880),
+                    },
+                ],
+            },
+        );
+        let (reason, hint) = super::failure(
+            &error,
+            request(
+                SourceKind::GitHub,
+                "https://github.com/Polestar-Guides/polestar",
+            ),
+        );
+        assert_eq!(
+            reason,
+            "Release v0.4.5.2 has several zip files: Polestar-0.4.5.2.zip (94.4 MB), Polestar_Recorder-0.4.5.2.zip (120 KB)"
+        );
+        assert_eq!(
+            hint.as_deref(),
+            Some(
+                "Run `lemonup install-github https://github.com/Polestar-Guides/polestar --asset Polestar-0.4.5.2.zip` to install one, or pass `--source` for the repository source."
+            )
         );
     }
 }

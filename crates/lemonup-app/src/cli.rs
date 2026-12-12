@@ -114,6 +114,12 @@ pub enum Commands {
     InstallGithub {
         #[arg(value_name = "GITHUB_REPO", value_parser = parse_github_install_target)]
         addon: String,
+        /// Release zip filename or pattern to install when a release has several zips
+        #[arg(long, value_name = "NAME", conflicts_with = "source")]
+        asset: Option<String>,
+        /// Install the repository source archive (default branch) instead of a release zip
+        #[arg(long, conflicts_with = "asset")]
+        source: bool,
         #[arg(long)]
         dry_run: bool,
     },
@@ -674,12 +680,73 @@ mod tests {
         .expect("parse install-github");
 
         match cli.command.expect("subcommand") {
-            Commands::InstallGithub { addon, dry_run } => {
+            Commands::InstallGithub {
+                addon,
+                asset,
+                source,
+                dry_run,
+            } => {
                 assert_eq!(addon, "https://github.com/WeakAuras/WeakAuras2");
+                assert_eq!(asset, None);
+                assert!(!source);
                 assert!(dry_run);
             }
             other => panic!("expected install-github command, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn install_github_command_parses_asset_and_source_flags() {
+        let with_asset = Cli::try_parse_from([
+            "lemonup",
+            "install-github",
+            "https://github.com/Polestar-Guides/polestar",
+            "--asset",
+            "Polestar-0.4.5.2.zip",
+        ])
+        .expect("parse --asset");
+        match with_asset.command.expect("subcommand") {
+            Commands::InstallGithub {
+                addon,
+                asset,
+                source,
+                dry_run,
+            } => {
+                assert_eq!(addon, "https://github.com/Polestar-Guides/polestar");
+                assert_eq!(asset.as_deref(), Some("Polestar-0.4.5.2.zip"));
+                assert!(!source);
+                assert!(!dry_run);
+            }
+            other => panic!("expected install-github command, got {other:?}"),
+        }
+
+        let with_source = Cli::try_parse_from([
+            "lemonup",
+            "install-github",
+            "https://github.com/Polestar-Guides/polestar",
+            "--source",
+        ])
+        .expect("parse --source");
+        match with_source.command.expect("subcommand") {
+            Commands::InstallGithub { asset, source, .. } => {
+                assert_eq!(asset, None);
+                assert!(source);
+            }
+            other => panic!("expected install-github command, got {other:?}"),
+        }
+
+        assert!(
+            Cli::try_parse_from([
+                "lemonup",
+                "install-github",
+                "https://github.com/Polestar-Guides/polestar",
+                "--asset",
+                "Polestar-0.4.5.2.zip",
+                "--source",
+            ])
+            .is_err(),
+            "--asset and --source cannot be combined"
+        );
     }
 
     #[test]

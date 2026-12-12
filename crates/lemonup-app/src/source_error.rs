@@ -29,8 +29,18 @@ pub(crate) enum SourceErrorKind {
     /// vetted (GitHub reports another repository id or another owner): it may
     /// have changed owners, so LemonUp won't install, update or check it.
     WrongRepository,
+    /// A GitHub release has several zip files that could fit this game, so the
+    /// user must pick which one to install (`SourceError::release_assets`).
+    MultipleReleaseAssets,
     /// Anything else.
     Other,
+}
+
+/// The candidate zip files of a multi-zip GitHub release.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ReleaseAssetChoices {
+    pub(crate) release_tag: String,
+    pub(crate) assets: Vec<lemonup_core::github_release::ReleaseAsset>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,6 +50,9 @@ pub(crate) struct SourceError {
     /// The folders in the way, for `FoldersInTheWay` and `FoldersOfLinkedAddon`. Boxed to keep
     /// the error small.
     pub(crate) clash: Option<Box<FolderClash>>,
+    /// For `MultipleReleaseAssets`: the release tag and candidate zip files. Boxed to keep
+    /// the error small.
+    pub(crate) release_assets: Option<Box<ReleaseAssetChoices>>,
     /// For `SlowDown`: when the source said LemonUp may ask again, if it named a time.
     pub(crate) retry_at: Option<OffsetDateTime>,
     /// For `SlowDown`: LemonUp didn't ask, because the source asked it to slow down before.
@@ -91,6 +104,7 @@ impl SourceError {
             kind,
             detail: detail.into(),
             clash: None,
+            release_assets: None,
             retry_at: None,
             skipped: false,
         }
@@ -133,6 +147,17 @@ impl SourceError {
         Self {
             clash: Some(Box::new(clash)),
             ..Self::new(kind, detail)
+        }
+    }
+
+    /// A `MultipleReleaseAssets` error carrying the release tag and candidate zip files.
+    pub(crate) fn multiple_release_assets(
+        detail: impl Into<String>,
+        choices: ReleaseAssetChoices,
+    ) -> Self {
+        Self {
+            release_assets: Some(Box::new(choices)),
+            ..Self::new(SourceErrorKind::MultipleReleaseAssets, detail)
         }
     }
 

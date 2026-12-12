@@ -174,6 +174,9 @@ pub(crate) fn source_error_advice(
         SourceErrorKind::WrongRepository => "The repository may have a new owner. LemonUp won't \
                                              install it until its list is updated."
             .to_string(),
+        SourceErrorKind::MultipleReleaseAssets => "This GitHub release has several zip files. \
+                                                   Open its link directly to choose one."
+            .to_string(),
         SourceErrorKind::Other => "Something went wrong on the way. Try again; if it keeps \
                                    happening, the technical detail helps with a bug report."
             .to_string(),
@@ -323,6 +326,81 @@ impl App {
                     )
                     .render(card_area, buffer);
             });
+            return body;
+        }
+        if let Some((request, release_tag, assets, selected)) = pane.pending_github_asset_choice() {
+            let roles = self.ui_theme.roles;
+            let cursor_bar = if self.ui_theme.symbols.simple {
+                "> "
+            } else {
+                "▌ "
+            };
+            body.text(vec![
+                Line::from(Span::styled(
+                    format!("Choose a file from {} ({release_tag})", request.name()),
+                    Style::default().fg(roles.text).add_modifier(Modifier::BOLD),
+                )),
+                Line::from(Span::styled(
+                    "This GitHub release has several zip files. Pick one to install.",
+                    roles.muted,
+                )),
+            ])
+            .gap(1);
+            for (index, asset) in assets.iter().enumerate() {
+                let is_selected = index == selected;
+                let mut name_style =
+                    Style::default().fg(if is_selected { roles.lemon } else { roles.text });
+                if is_selected {
+                    name_style = name_style.add_modifier(Modifier::BOLD);
+                }
+                let mut spans = vec![
+                    Span::styled(
+                        if is_selected { cursor_bar } else { "  " },
+                        Style::default().fg(roles.lemon),
+                    ),
+                    Span::styled(asset.name.clone(), name_style),
+                ];
+                if let Some(size) = asset.size {
+                    spans.push(Span::styled(
+                        format!(
+                            "  {}",
+                            lemonup_core::github_release::format_asset_size(size)
+                        ),
+                        roles.muted,
+                    ));
+                }
+                body.text(vec![Line::from(spans)])
+                    .list_row(index, is_selected);
+            }
+            let source_index = assets.len();
+            let source_selected = selected == source_index;
+            let mut source_style = Style::default().fg(if source_selected {
+                roles.amber
+            } else {
+                roles.text
+            });
+            if source_selected {
+                source_style = source_style.add_modifier(Modifier::BOLD);
+            }
+            let source_lines = vec![
+                Line::from(vec![
+                    Span::styled(
+                        if source_selected { cursor_bar } else { "  " },
+                        Style::default().fg(roles.amber),
+                    ),
+                    Span::styled("Source code (default branch)", source_style),
+                ]),
+                Line::from(Span::styled(
+                    "  May not be what you want: source archives can lack packaged files or the folder layout WoW expects.",
+                    if source_selected {
+                        Style::default().fg(roles.amber)
+                    } else {
+                        roles.muted
+                    },
+                )),
+            ];
+            body.text(source_lines)
+                .list_row(source_index, source_selected);
             return body;
         }
         // While the selected ones install, a row for each. A question about
@@ -677,6 +755,7 @@ impl App {
                 // space does something else or nothing.
                 let rows_shown = pane.key_box.is_none()
                     && pane.pending_direct_install().is_none()
+                    && pane.pending_github_asset_choice().is_none()
                     && !self.install_running()
                     && (pane.showing_suggestions || !pane.results.is_empty())
                     && self
@@ -781,6 +860,7 @@ impl App {
         let pane = &self.search_pane;
         pane.key_box.is_none()
             && pane.pending_direct_install().is_none()
+            && pane.pending_github_asset_choice().is_none()
             && pane.pending_direct_replace().is_none()
             && !pane.results_focused()
             && !self.install_running()
@@ -855,6 +935,7 @@ impl App {
                 | SearchInstallState::Checking { .. }
                 | SearchInstallState::Installing { .. }
                 | SearchInstallState::InstallingDirect { .. }
+                | SearchInstallState::ChooseGithubAsset { .. }
         ) || pane.in_progress;
         // During a run, also while a question waits between two installs.
         if (self.install_running() || pane.batch.is_some()) && pane.key_box.is_none() {
@@ -1177,7 +1258,8 @@ impl App {
             }
             SearchInstallState::Idle
             | SearchInstallState::ConfirmReplace { .. }
-            | SearchInstallState::ConfirmDirect { .. } => {}
+            | SearchInstallState::ConfirmDirect { .. }
+            | SearchInstallState::ChooseGithubAsset { .. } => {}
         }
         if pane.in_progress {
             let query = pane.last_query.clone().unwrap_or_default();

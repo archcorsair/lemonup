@@ -266,9 +266,19 @@ async fn run() -> Result<CommandOutcome, Box<dyn std::error::Error>> {
             let mut output = command_output(&paths, &runtime, json);
             run_install_wowinterface(paths, runtime, &addon, dry_run, &mut output).await?
         }
-        Commands::InstallGithub { addon, dry_run } => {
+        Commands::InstallGithub {
+            addon,
+            asset,
+            source,
+            dry_run,
+        } => {
             let mut output = command_output(&paths, &runtime, json);
-            run_install_github(paths, runtime, &addon, dry_run, &mut output).await?
+            let chosen = if source {
+                Some(lemonup_core::github_release::GITHUB_SOURCE_ASSET)
+            } else {
+                asset.as_deref()
+            };
+            run_install_github(paths, runtime, &addon, chosen, dry_run, &mut output).await?
         }
         Commands::ExportAddons { output: file } => {
             let mut output = command_output(&paths, &runtime, json);
@@ -1734,10 +1744,12 @@ async fn run_install_github<O: std::io::Write, E: std::io::Write>(
     paths: AppPaths,
     runtime: AppRuntime,
     addon: &str,
+    asset: Option<&str>,
     dry_run: bool,
     output: &mut output::Output<O, E>,
 ) -> Result<CommandOutcome, Box<dyn std::error::Error>> {
-    let done = install_github_report(&paths, &runtime, addon, dry_run, &output.status()).await;
+    let done =
+        install_github_report(&paths, &runtime, addon, asset, dry_run, &output.status()).await;
     let request = install_request(lemonup_core::SourceKind::GitHub, addon, &runtime);
     finish_install(done, request, output)
 }
@@ -1820,6 +1832,7 @@ async fn install_wago_report(
             version: summary.version,
             channel: Some(summary.stability.as_str()),
             release: None,
+            release_asset: None,
             commit: None,
             parent_folder: summary.parent_folder,
             folders: summary.installed_folders,
@@ -1885,6 +1898,7 @@ async fn install_tukui_report(
             version: summary.version,
             channel: None,
             release: None,
+            release_asset: None,
             commit: None,
             parent_folder: summary.parent_folder,
             folders: summary.installed_folders,
@@ -1951,6 +1965,7 @@ async fn install_wowinterface_report(
             version: summary.version,
             channel: None,
             release: None,
+            release_asset: None,
             commit: None,
             parent_folder: summary.parent_folder,
             folders: summary.installed_folders,
@@ -1963,6 +1978,7 @@ async fn install_github_report(
     paths: &AppPaths,
     runtime: &AppRuntime,
     addon: &str,
+    asset: Option<&str>,
     dry_run: bool,
     status: &output::Status,
 ) -> Result<InstallDone, Box<dyn std::error::Error>> {
@@ -2003,7 +2019,7 @@ async fn install_github_report(
 
     let summary = {
         let _waiting = status.waiting(&downloading(addon));
-        install_github_addon_checked(&mut database, &addon_dir, addon, dry_run, &[]).await
+        install_github_addon_checked(&mut database, &addon_dir, addon, asset, dry_run, &[]).await
     }?;
 
     let report = output::InstallReport::new(
@@ -2016,6 +2032,7 @@ async fn install_github_report(
             version: summary.version,
             channel: None,
             release: summary.release_tag,
+            release_asset: summary.release_asset,
             commit: summary.git_commit,
             parent_folder: summary.parent_folder,
             folders: summary.installed_folders,
@@ -3642,6 +3659,7 @@ mod addon_dir_binding_tests {
                         paths(),
                         runtime(None),
                         "https://github.com/example/GitAddon",
+                        None,
                         dry_run,
                         &mut output,
                     )
@@ -3680,6 +3698,7 @@ mod addon_dir_binding_tests {
                     version: Some("2.14.8".to_string()),
                     channel: Some("stable"),
                     release: None,
+                    release_asset: None,
                     commit: None,
                     parent_folder: "Pawn".to_string(),
                     folders: vec!["Pawn".to_string()],
@@ -3786,6 +3805,7 @@ mod addon_dir_binding_tests {
             &sandbox.paths,
             &runtime(None),
             "https://example.com/not/github",
+            None,
             true,
             &quiet,
         )

@@ -796,6 +796,7 @@ fn a_long_name_keeps_the_install_question_whole_beside_the_selected_column() {
             provider: DirectInstallProvider::Github,
             target: format!("https://github.com/someone/{repo}"),
             display: format!("someone/{repo}"),
+            github_asset: None,
         },
     };
     // The column narrows the card, so its question wraps; the card grows

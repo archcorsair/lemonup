@@ -693,6 +693,7 @@ pub(crate) fn error_kind_key(kind: SourceErrorKind) -> &'static str {
         SourceErrorKind::WrongRepository => "wrong_repository",
         SourceErrorKind::FoldersInTheWay => "folders_in_the_way",
         SourceErrorKind::FoldersOfLinkedAddon => "folders_of_linked_addon",
+        SourceErrorKind::MultipleReleaseAssets => "multiple_release_assets",
         SourceErrorKind::Other => "other",
     }
 }

@@ -431,6 +431,16 @@ impl App {
                 needs.join(", ")
             }),
         ));
+        if let Some(asset) = item.release_asset.as_deref().map(str::trim)
+            && !asset.is_empty()
+        {
+            let label = if lemonup_core::github_release::is_github_source_asset(asset) {
+                "Source code (default branch)".to_string()
+            } else {
+                asset.to_string()
+            };
+            rows.push(("Release file", DetailValue::Text(label)));
+        }
         if let Some(url) = item.source_url.as_deref().map(str::trim)
             && !url.is_empty()
         {
@@ -827,6 +837,11 @@ pub(super) fn check_failed_sentence(
         // Pressing c would fail the same way, so the sentence names no key.
         Some(SourceErrorKind::WrongRepository) => vec![(
             "The repository may have a new owner. LemonUp won't update it until its list is updated."
+                .to_string(),
+            false,
+        )],
+        Some(SourceErrorKind::MultipleReleaseAssets) => vec![(
+            "This GitHub release has several zip files. Reinstall from its link to pick which file to track."
                 .to_string(),
             false,
         )],

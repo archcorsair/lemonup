@@ -84,6 +84,7 @@ mod tests {
             folder: name.to_string(),
             source,
             url: Some(format!("https://example.com/{name}")),
+            release_asset: None,
             owned_folders: None,
             reinstallable: true,
         }

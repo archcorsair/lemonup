@@ -1454,6 +1454,18 @@ impl App {
                 KeyHint::key(Id::Cancel, "esc", "not now", ESC).kept(),
             ];
         }
+        if pane.pending_github_asset_choice().is_some() {
+            let mut hints = vec![
+                KeyHint::key(Id::Results, "↑/↓", "choose", UP_DOWN),
+                KeyHint::key(Id::Confirm, "enter", "install", ENTER)
+                    .kept()
+                    .main(),
+                KeyHint::key(Id::Cancel, "esc", "back", ESC).kept(),
+            ];
+            hints.extend(self.sheet_scroll_hint(false));
+            hints.push(self.help_hint());
+            return hints;
+        }
         if pane.key_box.is_some() {
             // With nothing typed, saving the key searches nothing.
             let save = if pane.query.value().trim().is_empty() {

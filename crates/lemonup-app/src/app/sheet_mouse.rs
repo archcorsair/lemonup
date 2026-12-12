@@ -74,11 +74,15 @@ impl App {
                         && last_row == row
                         && now.saturating_duration_since(at) <= DOUBLE_CLICK
                         && self.sheet_cursor_position(kind) == Some(last_position)
-                        && (kind != OverlayKind::Search || self.search_pane.results_focused())
+                        && (kind != OverlayKind::Search
+                            || self.search_pane.results_focused()
+                            || self.search_pane.pending_github_asset_choice().is_some())
                 });
         if again {
             self.last_sheet_click.set(None);
-            let key = if kind == OverlayKind::Search {
+            let key = if kind == OverlayKind::Search
+                && self.search_pane.pending_github_asset_choice().is_none()
+            {
                 KeyCode::Char(' ')
             } else {
                 KeyCode::Enter
@@ -110,7 +114,9 @@ impl App {
     /// `None` where the arrow keys don't move the cursor now.
     fn sheet_moves_to(&self, kind: OverlayKind, position: usize) -> Option<Vec<AppMessage>> {
         let mut moves = Vec::new();
-        let from_box = kind == OverlayKind::Search && !self.search_pane.results_focused();
+        let from_box = kind == OverlayKind::Search
+            && !self.search_pane.results_focused()
+            && self.search_pane.pending_github_asset_choice().is_none();
         let current = if from_box {
             // From the box, down takes the cursor to the results, back on
             // the row it was on.
@@ -165,7 +171,11 @@ impl App {
                         .unwrap_or(0),
                 )
             }
-            OverlayKind::Search => self.search_pane.selected_result,
+            OverlayKind::Search => self
+                .search_pane
+                .pending_github_asset_choice()
+                .map(|(_, _, _, selected)| selected)
+                .or(self.search_pane.selected_result),
             _ => None,
         }
     }

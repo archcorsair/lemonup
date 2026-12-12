@@ -22,7 +22,7 @@ pub struct StateDatabase {
 const BOUND_ADDON_DIR_KEY: &str = "bound_addon_dir";
 const LAST_KNOWN_GAME_KEY: &str = "last_known_game";
 /// The `addons` schema this version creates and migrates to (`PRAGMA user_version`).
-const SCHEMA_VERSION: i64 = 6;
+const SCHEMA_VERSION: i64 = 7;
 
 /// How long a connection waits for another process's write lock before failing, so a
 /// TUI session and a scheduled `lemonup sync` overlap instead of erroring with
@@ -154,7 +154,14 @@ impl StateDatabase {
         let source_name = column_or_null("source_name")?;
         let release_tag = column_or_null("release_tag")?;
         let installed_for = column_or_null("installed_for")?;
-        match Self::select_addons(&connection, source_name, release_tag, installed_for) {
+        let release_asset = column_or_null("release_asset")?;
+        match Self::select_addons(
+            &connection,
+            source_name,
+            release_tag,
+            installed_for,
+            release_asset,
+        ) {
             Ok(addons) => Ok(Some(addons)),
             Err(LemonupError::Sqlite(rusqlite::Error::SqliteFailure(_, Some(message))))
                 if message.contains("no such table") =>
@@ -262,7 +269,7 @@ impl StateDatabase {
                 version, git_commit, author, interface, source, source_url,
                 required_deps, optional_deps, embedded_libs,
                 installed_at, updated_at, last_checked_at, remote_version, toc_overrides,
-                source_name, release_tag, installed_for
+                source_name, release_tag, installed_for, release_asset
              FROM addons
              WHERE folder = ?1",
         )?;
@@ -778,9 +785,10 @@ impl StateDatabase {
                     toc_overrides TEXT,
                     source_name TEXT,
                     release_tag TEXT,
-                    installed_for TEXT
+                    installed_for TEXT,
+                    release_asset TEXT
                 );
-                PRAGMA user_version = 6;
+                PRAGMA user_version = 7;
                 ",
             )?;
             return Ok(());
@@ -843,20 +851,38 @@ impl StateDatabase {
                 ",
             )?;
         }
+
+        // Version 7 remembers the chosen GitHub release asset pattern (or `"source"`) when a
+        // repository attaches several release zips.
+        if (1..=6).contains(&user_version) {
+            connection.execute_batch(
+                "
+                ALTER TABLE addons ADD COLUMN release_asset TEXT;
+                PRAGMA user_version = 7;
+                ",
+            )?;
+        }
         Ok(())
     }
 
     fn list_addons_from_connection(connection: &Connection) -> Result<Vec<AddonRecord>> {
-        Self::select_addons(connection, "source_name", "release_tag", "installed_for")
+        Self::select_addons(
+            connection,
+            "source_name",
+            "release_tag",
+            "installed_for",
+            "release_asset",
+        )
     }
 
-    /// Every row, with `source_name`, `release_tag` and `installed_for` read from the
-    /// expressions given (`NULL` for a database from before the column).
+    /// Every row, with `source_name`, `release_tag`, `installed_for` and `release_asset` read from
+    /// the expressions given (`NULL` for a database from before the column).
     fn select_addons(
         connection: &Connection,
         source_name: &str,
         release_tag: &str,
         installed_for: &str,
+        release_asset: &str,
     ) -> Result<Vec<AddonRecord>> {
         let mut statement = connection.prepare(&format!(
             "SELECT
@@ -864,7 +890,7 @@ impl StateDatabase {
                 version, git_commit, author, interface, source, source_url,
                 required_deps, optional_deps, embedded_libs,
                 installed_at, updated_at, last_checked_at, remote_version, toc_overrides,
-                {source_name}, {release_tag}, {installed_for}
+                {source_name}, {release_tag}, {installed_for}, {release_asset}
              FROM addons
              ORDER BY name ASC"
         ))?;
@@ -903,8 +929,8 @@ impl StateDatabase {
                 version, git_commit, author, interface, source, source_url,
                 required_deps, optional_deps, embedded_libs,
                 installed_at, updated_at, last_checked_at, remote_version, toc_overrides,
-                source_name, release_tag, installed_for
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)
+                source_name, release_tag, installed_for, release_asset
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)
              ON CONFLICT(folder) DO UPDATE SET
                 name = excluded.name,
                 owned_folders = excluded.owned_folders,
@@ -926,7 +952,8 @@ impl StateDatabase {
                 last_checked_at = excluded.last_checked_at,
                 remote_version = excluded.remote_version,
                 release_tag = excluded.release_tag,
-                installed_for = CASE WHEN ?25 THEN installed_for ELSE excluded.installed_for END,
+                release_asset = excluded.release_asset,
+                installed_for = CASE WHEN ?26 THEN installed_for ELSE excluded.installed_for END,
                 source_name = CASE
                     WHEN excluded.source = source
                         AND (excluded.source_url IS NULL OR source_url IS NULL
@@ -962,6 +989,7 @@ impl StateDatabase {
                 // the stored value stays, and a row written anew (an undone delete) gets it back.
                 kept.and_then(|kept| kept.installed_for.as_deref())
                     .or(addon.installed_for.map(serialize_flavor)),
+                addon.release_asset,
                 kept.is_some(),
             ],
         )?;
@@ -1050,6 +1078,7 @@ impl StateDatabase {
                 .unwrap_or_default(),
             source_name: row.get(22)?,
             release_tag: row.get(23)?,
+            release_asset: row.get(25)?,
             installed_for,
             unrecognized: any_unrecognized.then_some(unrecognized),
         })
@@ -1194,10 +1223,13 @@ fn merge_scanned_addon(
         source_name: existing
             .filter(|addon| addon.source == merged_source)
             .and_then(|addon| addon.source_name.clone()),
-        // Likewise the release a GitHub addon was installed from.
+        // Likewise the release and chosen asset a GitHub addon was installed from.
         release_tag: existing
             .filter(|addon| addon.source == merged_source)
             .and_then(|addon| addon.release_tag.clone()),
+        release_asset: existing
+            .filter(|addon| addon.source == merged_source)
+            .and_then(|addon| addon.release_asset.clone()),
         installed_for,
         unrecognized: existing.and_then(|addon| addon.unrecognized.clone()),
     }
@@ -1412,8 +1444,9 @@ fn merge_managed_addon(
                 .filter(|addon| same_link(addon, incoming))
                 .and_then(|addon| addon.source_name.clone())
         }),
-        // An install or update says which release it installed, if any.
+        // An install or update says which release and asset pattern it installed, if any.
         release_tag: incoming.release_tag.clone(),
+        release_asset: incoming.release_asset.clone(),
         // And which game its files are for: the game of the record, which an install, an
         // update or a link builds for the game the folder runs. An undone delete brings its
         // own value back. An addon that is not linked has none.
@@ -3666,9 +3699,10 @@ mod tests {
         addon.toc_overrides = toc_overrides(&[("Title", "Bar")]);
         addon.source_name = Some("Foo at the source".to_string());
         addon.release_tag = Some("v1.0".to_string());
+        addon.release_asset = Some("Foo-{version}.zip".to_string());
         database.upsert_addon(&addon).expect("upsert");
         drop(database);
-        assert_eq!(user_version(&path), 6);
+        assert_eq!(user_version(&path), 7);
         let reopened = StateDatabase::open(&path).expect("reopen");
         let stored = reopened
             .get_addon_by_folder("Foo")
@@ -3676,11 +3710,18 @@ mod tests {
             .expect("row");
         assert_eq!(stored.source_name.as_deref(), Some("Foo at the source"));
         assert_eq!(stored.release_tag.as_deref(), Some("v1.0"));
+        assert_eq!(stored.release_asset.as_deref(), Some("Foo-{version}.zip"));
         assert_eq!(
             reopened.list_addons().expect("list")[0]
                 .release_tag
                 .as_deref(),
             Some("v1.0")
+        );
+        assert_eq!(
+            reopened.list_addons().expect("list")[0]
+                .release_asset
+                .as_deref(),
+            Some("Foo-{version}.zip")
         );
     }
 
@@ -3708,7 +3749,7 @@ mod tests {
         seed_v4_database(&path);
 
         let database = StateDatabase::open(&path).expect("migrate");
-        assert_eq!(user_version(&path), 6);
+        assert_eq!(user_version(&path), 7);
         let mut stored = database
             .get_addon_by_folder("Foo")
             .expect("get")
@@ -3795,10 +3836,11 @@ mod tests {
         let addons = StateDatabase::read_addons(&path).expect("read v5");
         assert_eq!(addons.len(), 1);
         assert_eq!(addons[0].installed_for, None);
+        assert_eq!(addons[0].release_asset, None);
         assert_eq!(user_version(&path), 5, "reading must not migrate");
 
         let database = StateDatabase::open(&path).expect("migrate");
-        assert_eq!(user_version(&path), 6);
+        assert_eq!(user_version(&path), 7);
         let stored = database
             .get_addon_by_folder("Foo")
             .expect("get")
@@ -3809,6 +3851,39 @@ mod tests {
         // The last check stays: the game did not change.
         assert_eq!(stored.remote_version.as_deref(), Some("1.0"));
         assert!(stored.last_checked_at.is_some());
+    }
+
+    #[test]
+    fn a_version_6_database_migrates_to_7_and_keeps_its_rows() {
+        let temp = tempdir().expect("tempdir");
+        let path = temp.path().join("v6.sqlite");
+        let raw = rusqlite::Connection::open(&path).expect("open raw");
+        raw.execute_batch(&format!(
+            "{}
+             INSERT INTO addons (name, folder, owned_folders, ownership_source, kind, kind_override, flavor, version, source, source_url, required_deps, optional_deps, embedded_libs, installed_at, updated_at, release_tag, installed_for)
+             VALUES ('Polestar', 'Polestar', '[]', 'managed', 'addon', 0, 'forever', '0.4.5.2', 'github', 'https://github.com/Polestar-Guides/polestar', '[]', '[]', '[]', 1, 1, 'v0.4.5.2', 'forever');
+             PRAGMA user_version = 6;",
+            v3_addons_table().replace(
+                "toc_overrides TEXT",
+                "toc_overrides TEXT, source_name TEXT, release_tag TEXT, installed_for TEXT"
+            )
+        ))
+        .expect("seed v6 database");
+        drop(raw);
+
+        let addons = StateDatabase::read_addons(&path).expect("read v6");
+        assert_eq!(addons.len(), 1);
+        assert_eq!(addons[0].release_asset, None);
+        assert_eq!(user_version(&path), 6, "reading must not migrate");
+
+        let database = StateDatabase::open(&path).expect("migrate");
+        assert_eq!(user_version(&path), 7);
+        let stored = database
+            .get_addon_by_folder("Polestar")
+            .expect("get")
+            .expect("row");
+        assert_eq!(stored.release_tag.as_deref(), Some("v0.4.5.2"));
+        assert_eq!(stored.release_asset, None);
     }
 
     fn scanned_for(folder: &str, game: GameFlavor) -> ScannedAddon {
@@ -4058,7 +4133,56 @@ mod tests {
         let addons = StateDatabase::read_addons(&path).expect("read v4");
         assert_eq!(addons.len(), 2);
         assert_eq!(addons[0].release_tag, None);
+        assert_eq!(addons[0].release_asset, None);
         assert_eq!(user_version(&path), 4, "reading must not migrate");
+    }
+
+    #[test]
+    fn two_addons_from_one_github_repo_keep_distinct_release_assets_across_scans() {
+        let temp = tempdir().expect("tempdir");
+        let mut database = StateDatabase::open(temp.path().join("state.sqlite")).expect("open db");
+        let url = "https://github.com/Polestar-Guides/polestar".to_string();
+
+        let mut main_addon = AddonRecord::new("Polestar", "Polestar", SourceKind::GitHub);
+        main_addon.source_url = Some(url.clone());
+        main_addon.release_tag = Some("v0.4.5.2".to_string());
+        main_addon.release_asset = Some("Polestar-{version}.zip".to_string());
+        main_addon.set_managed_owned_folders(vec![OwnedFolder {
+            name: "Polestar_Guides".to_string(),
+        }]);
+        database
+            .record_managed_addon(&main_addon)
+            .expect("record Polestar");
+
+        let mut recorder =
+            AddonRecord::new("Polestar Recorder", "Polestar_Recorder", SourceKind::GitHub);
+        recorder.source_url = Some(url.clone());
+        recorder.release_tag = Some("v0.4.5.2".to_string());
+        recorder.release_asset = Some("Polestar_Recorder-{version}.zip".to_string());
+        database
+            .record_managed_addon(&recorder)
+            .expect("record Polestar_Recorder");
+
+        database
+            .reconcile_scanned_addons(&[
+                scanned_for("Polestar", GameFlavor::Forever),
+                scanned_for("Polestar_Guides", GameFlavor::Forever),
+                scanned_for("Polestar_Recorder", GameFlavor::Forever),
+            ])
+            .expect("scan both");
+
+        let stored_main = stored(&database, "Polestar");
+        let stored_recorder = stored(&database, "Polestar_Recorder");
+        assert_eq!(
+            stored_main.release_asset.as_deref(),
+            Some("Polestar-{version}.zip")
+        );
+        assert_eq!(
+            stored_recorder.release_asset.as_deref(),
+            Some("Polestar_Recorder-{version}.zip")
+        );
+        assert_eq!(stored_main.owned_folders.len(), 1);
+        assert_eq!(stored_main.owned_folders[0].name, "Polestar_Guides");
     }
 
     #[test]
@@ -4120,7 +4244,7 @@ mod tests {
         seed_v3_database(&path);
 
         let database = StateDatabase::open(&path).expect("migrate");
-        assert_eq!(user_version(&path), 6);
+        assert_eq!(user_version(&path), 7);
         let stored = database
             .get_addon_by_folder("Foo")
             .expect("get")
@@ -4348,7 +4472,7 @@ mod tests {
                 .set_toc_override("Foo", TocField::Title, Some("Bar"))
                 .expect("set after migration");
             drop(database);
-            assert_eq!(user_version(&path), 6, "v{version}");
+            assert_eq!(user_version(&path), 7, "v{version}");
 
             let reopened = StateDatabase::open(&path).expect("reopen");
             assert_eq!(

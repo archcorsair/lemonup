@@ -91,6 +91,12 @@ pub struct TransferAddon {
     #[serde(rename = "type")]
     pub source: TransferSourceKind,
     pub url: Option<String>,
+    #[serde(
+        rename = "releaseAsset",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub release_asset: Option<String>,
     #[serde(rename = "ownedFolders", skip_serializing_if = "Option::is_none")]
     pub owned_folders: Option<Vec<String>>,
     pub reinstallable: bool,
@@ -119,6 +125,7 @@ impl TransferAddon {
             folder: addon.folder.clone(),
             source,
             url: addon.source_url.clone(),
+            release_asset: addon.release_asset.clone(),
             owned_folders,
             reinstallable,
         }
@@ -326,6 +333,7 @@ mod tests {
                     folder: "DBM-Core".to_string(),
                     source: TransferSourceKind::Wago,
                     url: Some("https://addons.wago.io/addons/dbm-core".to_string()),
+                    release_asset: None,
                     owned_folders: Some(vec!["DBM-Party".to_string()]),
                     reinstallable: true,
                 },
@@ -334,6 +342,7 @@ mod tests {
                     folder: "DBM-Core".to_string(),
                     source: TransferSourceKind::Wago,
                     url: Some("https://addons.wago.io/addons/dbm-core".to_string()),
+                    release_asset: None,
                     owned_folders: None,
                     reinstallable: true,
                 },
@@ -342,6 +351,7 @@ mod tests {
                     folder: "ManualAddon".to_string(),
                     source: TransferSourceKind::Manual,
                     url: None,
+                    release_asset: None,
                     owned_folders: None,
                     reinstallable: false,
                 },
@@ -395,5 +405,37 @@ mod tests {
                 .expect("warning")
                 .contains("linked to 'curseforge'")
         );
+    }
+
+    #[test]
+    fn export_and_import_preserve_release_asset_for_multiple_addons_from_one_repo() {
+        let temp = tempdir().expect("tempdir");
+        let output = temp.path().join("lemonup-addons.json");
+        let url = Some("https://github.com/Polestar-Guides/polestar".to_string());
+
+        let mut main_addon = AddonRecord::new("Polestar", "Polestar", SourceKind::GitHub);
+        main_addon.source_url = url.clone();
+        main_addon.release_asset = Some("Polestar-{version}.zip".to_string());
+
+        let mut recorder =
+            AddonRecord::new("Polestar Recorder", "Polestar_Recorder", SourceKind::GitHub);
+        recorder.source_url = url;
+        recorder.release_asset = Some("Polestar_Recorder-{version}.zip".to_string());
+
+        let exported = export_addons(&[main_addon, recorder], &output).expect("export");
+        let reparsed = parse_import_file(&output).expect("parse");
+        assert_eq!(reparsed, exported);
+        assert_eq!(
+            reparsed.addons[0].release_asset.as_deref(),
+            Some("Polestar-{version}.zip")
+        );
+        assert_eq!(
+            reparsed.addons[1].release_asset.as_deref(),
+            Some("Polestar_Recorder-{version}.zip")
+        );
+
+        let analysis = analyze_import(&reparsed, &HashSet::new());
+        assert_eq!(analysis.to_install.len(), 2);
+        assert_eq!(analysis.duplicate_addons.len(), 0);
     }
 }

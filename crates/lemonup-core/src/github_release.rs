@@ -32,11 +32,62 @@ use crate::GameFlavor;
 /// The file name of the BigWigs packager's release metadata.
 pub const RELEASE_JSON_NAME: &str = "release.json";
 
+/// Stored in `AddonRecord::release_asset` when the user explicitly chose the repository source
+/// archive (default branch) instead of a release zip. Release asset names always end in `.zip`,
+/// so this value can never collide with a real asset name or pattern.
+pub const GITHUB_SOURCE_ASSET: &str = "source";
+
+/// Placeholder substituted for the release version in a saved `release_asset` pattern
+/// (for example `Polestar-{version}.zip`).
+pub const VERSION_PLACEHOLDER: &str = "{version}";
+
 /// A file attached to a GitHub release.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReleaseAsset {
     pub name: String,
     pub download_url: String,
+    pub size: Option<u64>,
+}
+
+/// Result of automatically choosing a GitHub release zip for a game.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReleaseAssetChoice<'a> {
+    /// One unambiguous zip fits this game.
+    Selected(&'a ReleaseAsset),
+    /// Several packaged zips fit this game; the caller must ask which one to install.
+    Multiple(Vec<&'a ReleaseAsset>),
+    /// No release zip fits this game (fall back to the source zipball).
+    None,
+}
+
+/// Result of matching a user-chosen or saved asset name/pattern against a release's assets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AssetMatch<'a> {
+    Matched(&'a ReleaseAsset),
+    None,
+    Ambiguous(Vec<&'a ReleaseAsset>),
+}
+
+/// Whether `value` selects the repository source archive instead of a release zip.
+pub fn is_github_source_asset(value: &str) -> bool {
+    value.trim().eq_ignore_ascii_case(GITHUB_SOURCE_ASSET)
+}
+
+/// Formats an asset size in bytes as a compact human-readable string (`512 B`, `120 KB`, `94.4 MB`).
+pub fn format_asset_size(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let value = bytes as f64;
+    if value >= GB {
+        format!("{:.1} GB", value / GB)
+    } else if value >= MB {
+        format!("{:.1} MB", value / MB)
+    } else if value >= KB {
+        format!("{:.0} KB", value / KB)
+    } else {
+        format!("{bytes} B")
+    }
 }
 
 /// `release.json` as the BigWigs packager writes it.
@@ -76,18 +127,33 @@ pub fn release_json_asset(assets: &[ReleaseAsset]) -> Option<&ReleaseAsset> {
         .find(|asset| asset.name.eq_ignore_ascii_case(RELEASE_JSON_NAME))
 }
 
-/// The release zip to install for `flavor`, or `None` to install the source zipball.
+/// The release zip to install for `flavor`, or `None` when none or several fit.
 pub fn choose_release_asset<'a>(
     flavor: GameFlavor,
     assets: &'a [ReleaseAsset],
     release_json: Option<&ReleaseJson>,
 ) -> Option<&'a ReleaseAsset> {
+    match select_release_asset(flavor, assets, release_json, None) {
+        ReleaseAssetChoice::Selected(asset) => Some(asset),
+        ReleaseAssetChoice::Multiple(_) | ReleaseAssetChoice::None => None,
+    }
+}
+
+/// Chooses the release zip to install for `flavor`, distinguishing "no zip fits this game" from
+/// "several packaged zips fit and the user needs to pick one". When several zips fit, any zip
+/// whose base name matches `repo_name` is sorted first.
+pub fn select_release_asset<'a>(
+    flavor: GameFlavor,
+    assets: &'a [ReleaseAsset],
+    release_json: Option<&ReleaseJson>,
+    repo_name: Option<&str>,
+) -> ReleaseAssetChoice<'a> {
     let zips = assets
         .iter()
         .filter(|asset| zip_stem(&asset.name).is_some())
         .collect::<Vec<_>>();
     if zips.is_empty() {
-        return None;
+        return ReleaseAssetChoice::None;
     }
 
     let listed = release_json
@@ -112,27 +178,43 @@ pub fn choose_release_asset<'a>(
         .collect::<Vec<_>>();
 
     for tier in flavor_family(flavor) {
-        if let Some(asset) = choose_tier_by_release_json(tier, &listed) {
-            return Some(asset);
+        let by_json = choose_tier_by_release_json(tier, &listed);
+        match by_json.len() {
+            1 => return ReleaseAssetChoice::Selected(by_json[0]),
+            n if n > 1 => {
+                let mut candidates = by_json;
+                sort_candidates(&mut candidates, repo_name);
+                return ReleaseAssetChoice::Multiple(candidates);
+            }
+            _ => {}
         }
         // Check unlisted zips by filename suffix before falling back to a lower tier (such as
         // mainline for Forever): some packager setups attach a `-forever.zip` without listing
         // it in `release.json`. Zips listed in `release.json` keep their metadata flavor.
-        let mut matching = packaged.iter().copied().filter(|asset| {
-            !listed
-                .iter()
-                .any(|(_, described)| described.name == asset.name)
-                && tier
-                    .names
-                    .contains(&name_flavor_suffix(&asset.name).unwrap_or(""))
-        });
-        if let (Some(only), None) = (matching.next(), matching.next()) {
-            return Some(only);
+        let mut matching = packaged
+            .iter()
+            .copied()
+            .filter(|asset| {
+                !listed
+                    .iter()
+                    .any(|(_, described)| described.name == asset.name)
+                    && tier
+                        .names
+                        .contains(&name_flavor_suffix(&asset.name).unwrap_or(""))
+            })
+            .collect::<Vec<_>>();
+        match matching.len() {
+            1 => return ReleaseAssetChoice::Selected(matching[0]),
+            n if n > 1 => {
+                sort_candidates(&mut matching, repo_name);
+                return ReleaseAssetChoice::Multiple(matching);
+            }
+            _ => {}
         }
     }
 
     if has_listed {
-        return None;
+        return ReleaseAssetChoice::None;
     }
 
     // Zips whose name says another game are set aside too, so the unsuffixed Mainline zip
@@ -150,19 +232,24 @@ pub fn choose_release_asset<'a>(
         .filter(|asset| match name_flavor_suffix(&asset.name) {
             Some(suffix) => family_names(flavor).any(|name| name == suffix),
             None => loads_mainline || !a_zip_names_another_game,
-        });
-    match (left.next(), left.next()) {
-        (Some(only), None) => Some(only),
-        _ => None,
+        })
+        .collect::<Vec<_>>();
+    match left.len() {
+        0 => ReleaseAssetChoice::None,
+        1 => ReleaseAssetChoice::Selected(left[0]),
+        _ => {
+            sort_candidates(&mut left, repo_name);
+            ReleaseAssetChoice::Multiple(left)
+        }
     }
 }
 
-/// The best zip in `listed` matching `tier`, preferring a zip with its libraries (`nolib: false`).
+/// The best zip(s) in `listed` matching `tier`, preferring zips with libraries (`nolib: false`).
 fn choose_tier_by_release_json<'a>(
     tier: &FlavorTier,
     listed: &[(&ReleaseJsonEntry, &'a ReleaseAsset)],
-) -> Option<&'a ReleaseAsset> {
-    let mut supported = listed
+) -> Vec<&'a ReleaseAsset> {
+    let supported = listed
         .iter()
         .filter(|(entry, _)| {
             entry.metadata.iter().any(|metadata| {
@@ -172,8 +259,349 @@ fn choose_tier_by_release_json<'a>(
             })
         })
         .collect::<Vec<_>>();
-    supported.sort_by_key(|(entry, _)| entry.nolib);
-    supported.first().map(|(_, asset)| *asset)
+    let has_with_libs = supported.iter().any(|(entry, _)| !entry.nolib);
+    let mut best = Vec::new();
+    for (entry, asset) in supported {
+        if has_with_libs && entry.nolib {
+            continue;
+        }
+        if !best
+            .iter()
+            .any(|existing: &&ReleaseAsset| existing.name == asset.name)
+        {
+            best.push(*asset);
+        }
+    }
+    best
+}
+
+/// Sorts multiple candidate zips so one whose base name matches `repo_name` comes first,
+/// followed by the remaining candidates in case-insensitive name order.
+fn sort_candidates(candidates: &mut [&ReleaseAsset], repo_name: Option<&str>) {
+    candidates.sort_by(|left, right| {
+        let left_match = repo_name.is_some_and(|repo| asset_matches_repo_base(&left.name, repo));
+        let right_match = repo_name.is_some_and(|repo| asset_matches_repo_base(&right.name, repo));
+        right_match
+            .cmp(&left_match)
+            .then_with(|| {
+                left.name
+                    .to_ascii_lowercase()
+                    .cmp(&right.name.to_ascii_lowercase())
+            })
+            .then_with(|| left.name.cmp(&right.name))
+    });
+}
+
+/// Whether `asset_name` looks like the repository's main zip (`Polestar-0.4.5.2.zip`,
+/// `Polestar.zip`, `Polestar-forever.zip`) rather than a companion (`Polestar_Recorder-0.4.5.2.zip`).
+fn asset_matches_repo_base(asset_name: &str, repo_name: &str) -> bool {
+    let Some(stem) = zip_stem(asset_name) else {
+        return false;
+    };
+    let repo = repo_name.trim();
+    if repo.is_empty() {
+        return false;
+    }
+    if stem.eq_ignore_ascii_case(repo) {
+        return true;
+    }
+    let Some(rest) = stem
+        .len()
+        .checked_sub(repo.len())
+        .filter(|_| {
+            stem.get(..repo.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(repo))
+        })
+        .and_then(|_| stem.get(repo.len()..))
+    else {
+        return false;
+    };
+    let Some(after_sep) = rest.strip_prefix('-').or_else(|| rest.strip_prefix('_')) else {
+        return false;
+    };
+    starts_with_version(after_sep)
+        || KNOWN_FLAVOR_SUFFIXES
+            .iter()
+            .any(|suffix| after_sep.eq_ignore_ascii_case(suffix))
+}
+
+fn starts_with_version(value: &str) -> bool {
+    let mut chars = value.chars();
+    match chars.next() {
+        Some(ch) if ch.is_ascii_digit() => true,
+        Some('v' | 'V') => chars.next().is_some_and(|next| next.is_ascii_digit()),
+        _ => false,
+    }
+}
+
+/// Derives a version-independent pattern from a chosen release asset filename and release tag.
+///
+/// For example `Polestar-0.4.5.2.zip` with tag `v0.4.5.2` becomes `Polestar-{version}.zip`,
+/// while `Polestar.zip` stays `Polestar.zip`.
+pub fn derive_asset_pattern(asset_name: &str, tag_name: &str) -> String {
+    let Some(stem) = zip_stem(asset_name) else {
+        return asset_name.to_string();
+    };
+    let ext = &asset_name[stem.len()..];
+    let tag = tag_name.trim();
+    if !tag.is_empty() {
+        let stripped = tag.trim_start_matches(['v', 'V']);
+        let mut variants = Vec::new();
+        variants.push(tag.to_string());
+        if !stripped.is_empty() && stripped != tag {
+            variants.push(stripped.to_string());
+        } else if !stripped.is_empty() {
+            variants.push(format!("v{stripped}"));
+        }
+        variants.sort_by_key(|variant| std::cmp::Reverse(variant.len()));
+        for variant in variants {
+            if let Some(replaced) =
+                replace_unique_bounded_token(stem, &variant, VERSION_PLACEHOLDER)
+            {
+                return format!("{replaced}{ext}");
+            }
+        }
+    }
+
+    if let Some(replaced) = replace_unique_dotted_version(stem, VERSION_PLACEHOLDER) {
+        return format!("{replaced}{ext}");
+    }
+
+    asset_name.to_string()
+}
+
+/// Replaces `needle` in `haystack` (ASCII case-insensitive) with `replacement` when it appears
+/// exactly once on non-alphanumeric boundaries.
+fn replace_unique_bounded_token(haystack: &str, needle: &str, replacement: &str) -> Option<String> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    let hay_lower = haystack.to_ascii_lowercase();
+    let needle_lower = needle.to_ascii_lowercase();
+    let mut found: Option<usize> = None;
+    let mut offset = 0;
+    while let Some(pos) = hay_lower[offset..].find(&needle_lower) {
+        let start = offset + pos;
+        let end = start + needle.len();
+        let before_ok = haystack[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|ch| !ch.is_ascii_alphanumeric());
+        let after_ok = haystack[end..]
+            .chars()
+            .next()
+            .is_none_or(|ch| !ch.is_ascii_alphanumeric());
+        if before_ok && after_ok {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(start);
+        }
+        offset = start + 1;
+    }
+    let start = found?;
+    let end = start + needle.len();
+    Some(format!(
+        "{}{replacement}{}",
+        &haystack[..start],
+        &haystack[end..]
+    ))
+}
+
+/// Replaces a single standalone dotted version token (like `0.4.5.2` or `v1.2.3`) in `stem`.
+fn replace_unique_dotted_version(stem: &str, replacement: &str) -> Option<String> {
+    let mut matches: Vec<(usize, usize)> = Vec::new();
+    let mut start = 0;
+    for (index, ch) in stem.char_indices() {
+        if matches!(ch, '-' | '_') {
+            if is_dotted_version_segment(&stem[start..index]) {
+                matches.push((start, index));
+            }
+            start = index + ch.len_utf8();
+        }
+    }
+    if is_dotted_version_segment(&stem[start..]) {
+        matches.push((start, stem.len()));
+    }
+    if matches.len() != 1 {
+        return None;
+    }
+    let (seg_start, seg_end) = matches[0];
+    Some(format!(
+        "{}{replacement}{}",
+        &stem[..seg_start],
+        &stem[seg_end..]
+    ))
+}
+
+fn is_dotted_version_segment(segment: &str) -> bool {
+    let body = segment.strip_prefix(['v', 'V']).unwrap_or(segment);
+    if !body.contains('.') {
+        return false;
+    }
+    let mut parts = body.split('.');
+    let first_ok = parts
+        .next()
+        .is_some_and(|part| !part.is_empty() && part.chars().all(|ch| ch.is_ascii_digit()));
+    let rest_ok = parts.all(|part| {
+        !part.is_empty()
+            && part.chars().next().is_some_and(|ch| ch.is_ascii_digit())
+            && part
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '+')
+    });
+    first_ok && rest_ok
+}
+
+/// Matches a user-supplied or saved asset `pattern` against the `.zip` files in `assets`.
+///
+/// Supports exact filenames, `{version}` templates (matching the release tag first, then a
+/// version-like token), and `*` wildcards. Matching is ASCII case-insensitive.
+pub fn match_release_asset<'a>(
+    pattern: &str,
+    tag_name: &str,
+    assets: &'a [ReleaseAsset],
+) -> AssetMatch<'a> {
+    let pattern = pattern.trim();
+    if pattern.is_empty() {
+        return AssetMatch::None;
+    }
+    let zips = assets
+        .iter()
+        .filter(|asset| zip_stem(&asset.name).is_some())
+        .collect::<Vec<_>>();
+    if zips.is_empty() {
+        return AssetMatch::None;
+    }
+
+    // 1. Exact case-insensitive filename match.
+    let exact = zips
+        .iter()
+        .copied()
+        .filter(|asset| asset.name.eq_ignore_ascii_case(pattern))
+        .collect::<Vec<_>>();
+    if !exact.is_empty() {
+        return into_asset_match(exact);
+    }
+
+    // 2. `{version}` template match.
+    if let Some((prefix, suffix)) = split_single_placeholder(pattern, VERSION_PLACEHOLDER) {
+        let tag = tag_name.trim();
+        if !tag.is_empty() {
+            let stripped = tag.trim_start_matches(['v', 'V']);
+            let mut variants = vec![tag.to_string()];
+            if !stripped.is_empty() && stripped != tag {
+                variants.push(stripped.to_string());
+            } else if !stripped.is_empty() {
+                variants.push(format!("v{stripped}"));
+            }
+            let by_tag = zips
+                .iter()
+                .copied()
+                .filter(|asset| {
+                    variants.iter().any(|variant| {
+                        let candidate = format!("{prefix}{variant}{suffix}");
+                        asset.name.eq_ignore_ascii_case(&candidate)
+                    })
+                })
+                .collect::<Vec<_>>();
+            if !by_tag.is_empty() {
+                return into_asset_match(by_tag);
+            }
+        }
+
+        let by_token = zips
+            .iter()
+            .copied()
+            .filter(|asset| {
+                extract_template_middle(&asset.name, prefix, suffix)
+                    .is_some_and(looks_like_version_token)
+            })
+            .collect::<Vec<_>>();
+        return into_asset_match(by_token);
+    }
+
+    // 3. Simple `*` wildcard match (ASCII case-insensitive).
+    if pattern.contains('*') {
+        let lower_pattern = pattern.to_ascii_lowercase();
+        let by_glob = zips
+            .iter()
+            .copied()
+            .filter(|asset| wildcard_match(&lower_pattern, &asset.name.to_ascii_lowercase()))
+            .collect::<Vec<_>>();
+        return into_asset_match(by_glob);
+    }
+
+    AssetMatch::None
+}
+
+fn into_asset_match(mut matches: Vec<&ReleaseAsset>) -> AssetMatch<'_> {
+    match matches.len() {
+        0 => AssetMatch::None,
+        1 => AssetMatch::Matched(matches.remove(0)),
+        _ => AssetMatch::Ambiguous(matches),
+    }
+}
+
+fn split_single_placeholder<'a>(value: &'a str, placeholder: &str) -> Option<(&'a str, &'a str)> {
+    let (prefix, suffix) = value.split_once(placeholder)?;
+    (!suffix.contains(placeholder)).then_some((prefix, suffix))
+}
+
+fn extract_template_middle<'a>(name: &'a str, prefix: &str, suffix: &str) -> Option<&'a str> {
+    if name.len() < prefix.len() + suffix.len() {
+        return None;
+    }
+    let head = name.get(..prefix.len())?;
+    let tail_start = name.len() - suffix.len();
+    let tail = name.get(tail_start..)?;
+    if head.eq_ignore_ascii_case(prefix) && tail.eq_ignore_ascii_case(suffix) {
+        name.get(prefix.len()..tail_start)
+    } else {
+        None
+    }
+}
+
+/// Whether `token` looks like a release version (`0.4.6.0`, `v1.2.3`, `1.0-rc1`) rather than
+/// another addon's name (`Recorder-0.4.6.0`).
+fn looks_like_version_token(token: &str) -> bool {
+    if token.is_empty() || !starts_with_version(token) {
+        return false;
+    }
+    if token.contains('_') {
+        return false;
+    }
+    token
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '+'))
+}
+
+fn wildcard_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == t[ti] {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_ti = ti;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
 }
 
 /// The flavor names one game accepts, best first.
@@ -304,7 +732,11 @@ fn ends_with_token(stem: &str, token: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{ReleaseAsset, ReleaseJson, choose_release_asset, release_json_asset};
+    use super::{
+        AssetMatch, ReleaseAsset, ReleaseAssetChoice, ReleaseJson, choose_release_asset,
+        derive_asset_pattern, format_asset_size, is_github_source_asset, match_release_asset,
+        release_json_asset, select_release_asset,
+    };
     use crate::GameFlavor;
 
     fn assets(names: &[&str]) -> Vec<ReleaseAsset> {
@@ -313,6 +745,7 @@ mod tests {
             .map(|name| ReleaseAsset {
                 name: (*name).to_string(),
                 download_url: format!("https://example.invalid/{name}"),
+                size: None,
             })
             .collect()
     }
@@ -844,5 +1277,112 @@ mod tests {
             .as_deref(),
             Some("ClassicCastbars-1.0-classic.zip")
         );
+    }
+
+    #[test]
+    fn select_release_asset_returns_multiple_with_repo_match_sorted_first() {
+        let list = assets(&[
+            "Polestar_Recorder-0.4.5.2.zip",
+            "Polestar-0.4.5.2.zip",
+            "SHA256SUMS",
+        ]);
+        let choice = select_release_asset(GameFlavor::Forever, &list, None, Some("polestar"));
+        let ReleaseAssetChoice::Multiple(candidates) = choice else {
+            panic!("expected Multiple, got {choice:?}");
+        };
+        let names: Vec<&str> = candidates.iter().map(|asset| asset.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["Polestar-0.4.5.2.zip", "Polestar_Recorder-0.4.5.2.zip"]
+        );
+    }
+
+    #[test]
+    fn select_release_asset_keeps_none_distinct_from_multiple() {
+        let classic_only = assets(&["Foo-1.0-classic.zip"]);
+        assert_eq!(
+            select_release_asset(GameFlavor::Retail, &classic_only, None, Some("Foo")),
+            ReleaseAssetChoice::None
+        );
+
+        let two_forever = assets(&[
+            "Bar-1.0-forever.zip",
+            "Foo-1.0-forever.zip",
+            "Foo-1.0-nolib-forever.zip",
+        ]);
+        let ReleaseAssetChoice::Multiple(candidates) =
+            select_release_asset(GameFlavor::Forever, &two_forever, None, Some("Foo"))
+        else {
+            panic!("expected Multiple");
+        };
+        let names: Vec<&str> = candidates.iter().map(|asset| asset.name.as_str()).collect();
+        assert_eq!(names, ["Foo-1.0-forever.zip", "Bar-1.0-forever.zip"]);
+    }
+
+    #[test]
+    fn derive_asset_pattern_replaces_release_version_and_keeps_static_names() {
+        assert_eq!(
+            derive_asset_pattern("Polestar-0.4.5.2.zip", "v0.4.5.2"),
+            "Polestar-{version}.zip"
+        );
+        assert_eq!(
+            derive_asset_pattern("Polestar_Recorder-0.4.5.2.zip", "v0.4.5.2"),
+            "Polestar_Recorder-{version}.zip"
+        );
+        assert_eq!(
+            derive_asset_pattern("OpenMap-v0.8.10-forever.zip", "v0.8.10"),
+            "OpenMap-{version}-forever.zip"
+        );
+        assert_eq!(
+            derive_asset_pattern("Polestar-0.4.5.2.zip", "release-2026"),
+            "Polestar-{version}.zip"
+        );
+        assert_eq!(
+            derive_asset_pattern("Polestar.zip", "v0.4.5.2"),
+            "Polestar.zip"
+        );
+    }
+
+    #[test]
+    fn match_release_asset_tracks_across_versions_without_matching_companion_zips() {
+        let next_release = assets(&[
+            "Polestar-0.4.6.0.zip",
+            "Polestar-Recorder-0.4.6.0.zip",
+            "Polestar_Recorder-0.4.6.0.zip",
+        ]);
+        assert_eq!(
+            match_release_asset("Polestar-{version}.zip", "v0.4.6.0", &next_release),
+            AssetMatch::Matched(&next_release[0])
+        );
+        assert_eq!(
+            match_release_asset("Polestar_Recorder-{version}.zip", "v0.4.6.0", &next_release),
+            AssetMatch::Matched(&next_release[2])
+        );
+        // Even when the tag does not match the filename's version string verbatim,
+        // `{version}` matches only a version-like token, never `Recorder-0.4.6.0`.
+        assert_eq!(
+            match_release_asset("Polestar-{version}.zip", "2026-12-20", &next_release),
+            AssetMatch::Matched(&next_release[0])
+        );
+        // Glob wildcard match works too.
+        assert_eq!(
+            match_release_asset("Polestar_*.zip", "v0.4.6.0", &next_release),
+            AssetMatch::Matched(&next_release[2])
+        );
+        // Missing asset returns None instead of guessing.
+        assert_eq!(
+            match_release_asset("Missing-{version}.zip", "v0.4.6.0", &next_release),
+            AssetMatch::None
+        );
+    }
+
+    #[test]
+    fn source_asset_helper_and_size_formatting() {
+        assert!(is_github_source_asset("source"));
+        assert!(is_github_source_asset(" SOURCE "));
+        assert!(!is_github_source_asset("source.zip"));
+        assert_eq!(format_asset_size(512), "512 B");
+        assert_eq!(format_asset_size(122_880), "120 KB");
+        assert_eq!(format_asset_size(98_939_128), "94.4 MB");
     }
 }

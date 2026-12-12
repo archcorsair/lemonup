@@ -48,6 +48,9 @@ pub struct DirectInstallRequest {
     pub(super) target: String,
     /// Short label for the confirmation line, e.g. `owner/repo`.
     pub(super) display: String,
+    /// Chosen GitHub release asset filename/pattern (or `"source"`), when the user picked one
+    /// from a multi-zip GitHub release.
+    pub(super) github_asset: Option<String>,
 }
 
 impl DirectInstallRequest {
@@ -104,6 +107,7 @@ pub(super) fn classify_search_input(input: &str) -> SearchInputIntent {
             provider: DirectInstallProvider::Github,
             target: target.clone(),
             display,
+            github_asset: None,
         });
     }
 
@@ -113,6 +117,7 @@ pub(super) fn classify_search_input(input: &str) -> SearchInputIntent {
             provider: DirectInstallProvider::Wowinterface,
             target: addon_id.clone(),
             display: format!("addon {addon_id}"),
+            github_asset: None,
         });
     }
 
@@ -126,6 +131,7 @@ pub(super) fn classify_search_input(input: &str) -> SearchInputIntent {
             provider: DirectInstallProvider::Tukui,
             target: slug.clone(),
             display: tukui_display_name(slug),
+            github_asset: None,
         });
     }
 
@@ -181,6 +187,7 @@ pub(super) fn known_direct_request(addon: &KnownAddon) -> Option<DirectInstallRe
             provider: DirectInstallProvider::Wowinterface,
             target: id.to_string(),
             display: addon.name.clone(),
+            github_asset: None,
         }),
         KnownSource::Tukui { slug } => {
             crate::tukui::parse_tukui_target(slug)
@@ -189,6 +196,7 @@ pub(super) fn known_direct_request(addon: &KnownAddon) -> Option<DirectInstallRe
                     provider: DirectInstallProvider::Tukui,
                     target,
                     display: addon.name.clone(),
+                    github_asset: None,
                 })
         }
         KnownSource::Wago { .. } | KnownSource::CurseForgeOnly => None,
@@ -612,6 +620,7 @@ pub(super) async fn run_direct_install_task(
                 &mut database,
                 addon_dir,
                 &request.target,
+                request.github_asset.as_deref(),
                 false,
                 replace_folders,
             )
@@ -674,6 +683,7 @@ mod tests {
             provider,
             target: target.to_string(),
             display: display.to_string(),
+            github_asset: None,
         })
     }
 

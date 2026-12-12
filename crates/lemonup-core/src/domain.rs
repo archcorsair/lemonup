@@ -172,6 +172,11 @@ pub struct AddonRecord {
     /// source. See [`AddonRecord::installed_release_tag`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release_tag: Option<String>,
+    /// The chosen GitHub release asset pattern (for example `Polestar-{version}.zip`) or `"source"`
+    /// when the user picked an explicit asset from a multi-zip GitHub release. `None` when LemonUp
+    /// chooses automatically.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_asset: Option<String>,
     /// The game the installed files of a linked addon were chosen for. `flavor` follows the
     /// AddOns folder, so the two differ once a Classic folder moves to a new expansion, until
     /// the addon is updated; see [`AddonRecord::files_for_another_game`]. `None` for an addon
@@ -211,6 +216,7 @@ impl AddonRecord {
             toc_overrides: BTreeMap::new(),
             source_name: None,
             release_tag: None,
+            release_asset: None,
             installed_for: None,
             unrecognized: None,
         }
