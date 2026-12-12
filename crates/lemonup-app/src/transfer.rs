@@ -107,9 +107,15 @@ async fn install_transfer_addon(
     };
 
     match addon.source {
-        TransferSourceKind::GitHub => install_github_addon(database, addon_dir, url, false)
-            .await
-            .map(|_| None),
+        TransferSourceKind::GitHub => install_github_addon(
+            database,
+            addon_dir,
+            url,
+            addon.release_asset.as_deref(),
+            false,
+        )
+        .await
+        .map(|_| None),
         TransferSourceKind::Tukui => install_tukui_addon(database, addon_dir, url, false)
             .await
             .map(|_| None),
@@ -156,6 +162,7 @@ mod tests {
             folder: name.to_string(),
             source,
             url: url.map(str::to_string),
+            release_asset: None,
             owned_folders: None,
             reinstallable: true,
         }

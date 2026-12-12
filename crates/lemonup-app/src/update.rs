@@ -958,7 +958,7 @@ fn apply_prepared(
             shown_name(snapshot)
         )
     };
-    if fresh.source_url != snapshot.source_url {
+    if fresh.source_url != snapshot.source_url || fresh.release_asset != snapshot.release_asset {
         return Err(changed());
     }
     match prepared {
@@ -1795,6 +1795,7 @@ pub(crate) fn build_managed_update_record(
         toc_overrides: existing.toc_overrides.clone(),
         source_name: existing.source_name.clone(),
         release_tag: existing.release_tag.clone(),
+        release_asset: existing.release_asset.clone(),
         installed_for: existing.installed_for,
         unrecognized: existing.unrecognized.clone(),
     };

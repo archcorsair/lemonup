@@ -536,6 +536,10 @@ enum AppMessage {
     InstallRunKeep(String),
     SearchConfirmDirectInstall,
     SearchCancelDirectInstall,
+    SearchGithubAssetNext,
+    SearchGithubAssetPrevious,
+    SearchConfirmGithubAsset,
+    SearchCancelGithubAsset,
     WagoConfirmInstall,
     WagoCancelInstall,
     ConfigSelectionNext,
@@ -1482,6 +1486,7 @@ struct DashboardItem {
     interface: Option<String>,
     git_commit: Option<String>,
     release_tag: Option<String>,
+    release_asset: Option<String>,
     /// The game its folder runs, and the game its files were installed for; see
     /// `AddonRecord::files_for_another_game`.
     flavor: GameFlavor,
@@ -1678,6 +1683,7 @@ impl DashboardState {
                     interface: addon.interface,
                     git_commit: addon.git_commit,
                     release_tag: addon.release_tag,
+                    release_asset: addon.release_asset,
                     flavor: addon.flavor,
                     installed_for: addon.installed_for,
                     remote_version: addon.remote_version,
@@ -2242,6 +2248,7 @@ impl DashboardState {
             let changed = addon.version != item.version
                 || addon.git_commit != item.git_commit
                 || addon.release_tag != item.release_tag
+                || addon.release_asset != item.release_asset
                 || addon.source != item.source
                 || addon.source_url != item.source_url
                 // An update at the same version that replaced another game's files.
@@ -2803,6 +2810,14 @@ enum SearchInstallState {
     /// A GitHub, WoWInterface or TukUI target waiting for enter (install) or esc (cancel).
     ConfirmDirect {
         request: DirectInstallRequest,
+    },
+    /// A multi-zip GitHub release waiting for the user to choose a release zip (or source code
+    /// at index `assets.len()`).
+    ChooseGithubAsset {
+        request: DirectInstallRequest,
+        release_tag: String,
+        assets: Vec<lemonup_core::github_release::ReleaseAsset>,
+        selected: usize,
     },
     InstallingDirect {
         request: DirectInstallRequest,
@@ -3394,6 +3409,72 @@ impl SearchPaneState {
         }
     }
 
+    fn choose_github_asset(
+        &self,
+        request: DirectInstallRequest,
+        release_tag: String,
+        assets: Vec<lemonup_core::github_release::ReleaseAsset>,
+    ) -> Self {
+        let mut next = self.clone();
+        next.install_state = SearchInstallState::ChooseGithubAsset {
+            request,
+            release_tag,
+            assets,
+            selected: 0,
+        };
+        next
+    }
+
+    pub(super) fn pending_github_asset_choice(
+        &self,
+    ) -> Option<(
+        &DirectInstallRequest,
+        &str,
+        &[lemonup_core::github_release::ReleaseAsset],
+        usize,
+    )> {
+        match &self.install_state {
+            SearchInstallState::ChooseGithubAsset {
+                request,
+                release_tag,
+                assets,
+                selected,
+            } => Some((request, release_tag.as_str(), assets.as_slice(), *selected)),
+            _ => None,
+        }
+    }
+
+    fn github_asset_next(&self) -> Self {
+        let mut next = self.clone();
+        if let SearchInstallState::ChooseGithubAsset {
+            assets, selected, ..
+        } = &mut next.install_state
+        {
+            // Last index (`assets.len()`) is "Source code (default branch)".
+            *selected = (*selected + 1).min(assets.len());
+        }
+        next
+    }
+
+    fn github_asset_previous(&self) -> Self {
+        let mut next = self.clone();
+        if let SearchInstallState::ChooseGithubAsset { selected, .. } = &mut next.install_state {
+            *selected = selected.saturating_sub(1);
+        }
+        next
+    }
+
+    fn selected_github_asset_request(&self) -> Option<DirectInstallRequest> {
+        let (request, _, assets, selected) = self.pending_github_asset_choice()?;
+        let mut chosen = request.clone();
+        chosen.github_asset = Some(if let Some(asset) = assets.get(selected) {
+            asset.name.clone()
+        } else {
+            lemonup_core::github_release::GITHUB_SOURCE_ASSET.to_string()
+        });
+        Some(chosen)
+    }
+
     fn fail_install(
         &self,
         addon_id: Option<String>,
@@ -3457,6 +3538,7 @@ impl SearchPaneState {
                 ..
             } => (Some(addon_id.clone()), Some(addon_name.clone())),
             SearchInstallState::ConfirmDirect { request }
+            | SearchInstallState::ChooseGithubAsset { request, .. }
             | SearchInstallState::InstallingDirect { request }
             | SearchInstallState::ConfirmDirectReplace { request, .. } => {
                 (Some(request.target.clone()), Some(request.name()))
@@ -4740,7 +4822,9 @@ impl App {
                     messages.as_slice(),
                     [AppMessage::SearchResultNext
                         | AppMessage::SearchResultPrevious
-                        | AppMessage::SearchFocusResults]
+                        | AppMessage::SearchFocusResults
+                        | AppMessage::SearchGithubAssetNext
+                        | AppMessage::SearchGithubAssetPrevious]
                 )
             }),
             _ => None,
@@ -5097,6 +5181,17 @@ impl App {
                     AppMessage::SearchCancelDirectInstall,
                     AppMessage::SearchInputChar(character),
                 ],
+                _ => vec![],
+            });
+        }
+
+        if pane.pending_github_asset_choice().is_some() {
+            return Some(match key.code {
+                KeyCode::Down | KeyCode::Char('j') => vec![AppMessage::SearchGithubAssetNext],
+                KeyCode::Up | KeyCode::Char('k') => vec![AppMessage::SearchGithubAssetPrevious],
+                KeyCode::Enter => vec![AppMessage::SearchConfirmGithubAsset],
+                KeyCode::Esc => vec![AppMessage::SearchCancelGithubAsset],
+                KeyCode::Char('?') => vec![AppMessage::DashboardOpenHelp],
                 _ => vec![],
             });
         }
@@ -6194,6 +6289,23 @@ impl App {
                 }
             }
             AppMessage::SearchCancelDirectInstall => vec![AppAction::SetSearchPaneState(
+                self.search_pane.cancel_direct_install(),
+            )],
+            AppMessage::SearchGithubAssetNext => vec![AppAction::SetSearchPaneState(
+                self.search_pane.github_asset_next(),
+            )],
+            AppMessage::SearchGithubAssetPrevious => vec![AppAction::SetSearchPaneState(
+                self.search_pane.github_asset_previous(),
+            )],
+            AppMessage::SearchConfirmGithubAsset => {
+                if let Some(request) = self.search_pane.selected_github_asset_request() {
+                    let name = request.name();
+                    self.start_direct_install_actions(request, Vec::new(), name)
+                } else {
+                    vec![]
+                }
+            }
+            AppMessage::SearchCancelGithubAsset => vec![AppAction::SetSearchPaneState(
                 self.search_pane.cancel_direct_install(),
             )],
             AppMessage::SearchConfirmReplace => {
@@ -7303,6 +7415,27 @@ impl App {
                             self.curseforge_now(),
                         )),
                         AppAction::SetDirectInstallInProgress(false),
+                    ]
+                }
+                AppTaskEvent::DirectInstallFinished {
+                    request,
+                    result: Err(error),
+                } if error.kind == SourceErrorKind::MultipleReleaseAssets
+                    && error.release_assets.is_some() =>
+                {
+                    let choices = error.release_assets.expect("checked above");
+                    vec![
+                        AppAction::SetSearchPaneState(self.search_pane.choose_github_asset(
+                            request,
+                            choices.release_tag,
+                            choices.assets,
+                        )),
+                        AppAction::SetDirectInstallInProgress(false),
+                        AppAction::SetStatus(self.dashboard_status_for(
+                            StatusKind::Note,
+                            DetailMode::Search,
+                            "Choose a release zip to install",
+                        )),
                     ]
                 }
                 AppTaskEvent::DirectInstallFinished {
@@ -10310,6 +10443,7 @@ fn dashboard_item_to_addon_record(item: &DashboardItem) -> AddonRecord {
     addon.remote_version = item.remote_version.clone();
     addon.git_commit = item.git_commit.clone();
     addon.release_tag = item.release_tag.clone();
+    addon.release_asset = item.release_asset.clone();
     addon.flavor = item.flavor;
     addon.installed_for = item.installed_for;
     addon.last_checked_at = item.last_checked_at;
@@ -12686,6 +12820,7 @@ mod tests {
             provider: crate::app::direct_install::DirectInstallProvider::Tukui,
             target: "elvui".to_string(),
             display: "ElvUI".to_string(),
+            github_asset: None,
         };
         apply_all(
             &mut app,
@@ -12784,6 +12919,7 @@ mod tests {
             provider: crate::app::direct_install::DirectInstallProvider::Tukui,
             target: "elvui".to_string(),
             display: "elvui".to_string(),
+            github_asset: None,
         }
     }
 
@@ -19484,6 +19620,7 @@ pick = "A Pick from TukUI."
                 provider: crate::app::direct_install::DirectInstallProvider::Tukui,
                 target: "elvui".to_string(),
                 display: "ElvUI".to_string(),
+                github_asset: None,
             },
         };
         paste_text(&mut app, "quit\n");
@@ -20807,6 +20944,7 @@ pick = "A Pick from TukUI."
                                 provider: crate::app::direct_install::DirectInstallProvider::Tukui,
                                 target: "elvui".to_string(),
                                 display: "ElvUI".to_string(),
+                                github_asset: None,
                             },
                         };
                     }),
@@ -23795,6 +23933,7 @@ pick = "A Pick from TukUI."
                 provider,
                 target: target.to_string(),
                 display: display.to_string(),
+                github_asset: None,
             }
         }
 
@@ -24395,6 +24534,199 @@ pick = "A Pick from TukUI."
             assert_eq!(app.search_pane.query, "tukui.org/elvui");
             assert!(!app.direct_install_in_progress);
             assert_eq!(app.shell_ui.overlay.active, Some(OverlayKind::Search));
+        }
+
+        #[test]
+        fn multi_zip_github_release_opens_asset_picker_and_installs_chosen_asset_or_source() {
+            let mut app = search_app("https://github.com/Polestar-Guides/polestar");
+            run(&mut app, AppMessage::SearchSubmit);
+            let req = request(
+                DirectInstallProvider::Github,
+                "https://github.com/Polestar-Guides/polestar",
+                "Polestar-Guides/polestar",
+            );
+            run(&mut app, AppMessage::SearchConfirmDirectInstall);
+
+            let multi = SourceError::multiple_release_assets(
+                "several zips",
+                crate::source_error::ReleaseAssetChoices {
+                    release_tag: "v0.4.5.2".to_string(),
+                    assets: vec![
+                        lemonup_core::github_release::ReleaseAsset {
+                            name: "Polestar-0.4.5.2.zip".to_string(),
+                            download_url: "https://github.com/Polestar-Guides/polestar/releases/download/v0.4.5.2/Polestar-0.4.5.2.zip".to_string(),
+                            size: Some(98_939_128),
+                        },
+                        lemonup_core::github_release::ReleaseAsset {
+                            name: "Polestar_Recorder-0.4.5.2.zip".to_string(),
+                            download_url: "https://github.com/Polestar-Guides/polestar/releases/download/v0.4.5.2/Polestar_Recorder-0.4.5.2.zip".to_string(),
+                            size: Some(122_880),
+                        },
+                    ],
+                },
+            );
+            run(
+                &mut app,
+                AppMessage::BackgroundTask(AppTaskEvent::DirectInstallFinished {
+                    request: req.clone(),
+                    result: Err(multi),
+                }),
+            );
+            assert!(!app.direct_install_in_progress);
+            let (_, tag, assets, selected) = app
+                .search_pane
+                .pending_github_asset_choice()
+                .expect("asset picker open");
+            assert_eq!(tag, "v0.4.5.2");
+            assert_eq!(assets.len(), 2);
+            assert_eq!(selected, 0);
+
+            // Render at both 80x24 and wide 140x40 without clipping or panics.
+            for (w, h) in [(80, 24), (140, 40)] {
+                let text = render_rows(&mut app, w, h).join("\n");
+                assert!(text.contains("Polestar-0.4.5.2.zip"), "{w}x{h}:\n{text}");
+                assert!(text.contains("94.4 MB"), "{w}x{h}:\n{text}");
+                assert!(
+                    text.contains("Polestar_Recorder-0.4.5.2.zip"),
+                    "{w}x{h}:\n{text}"
+                );
+                assert!(
+                    text.contains("Source code (default branch)"),
+                    "{w}x{h}:\n{text}"
+                );
+                assert!(
+                    text.contains("May not be what you want"),
+                    "{w}x{h}:\n{text}"
+                );
+            }
+
+            // Down moves to the second zip, then to Source code (default branch), clamping there.
+            assert_eq!(
+                app.messages_for_key(KeyEvent::from(KeyCode::Char('j'))),
+                vec![AppMessage::SearchGithubAssetNext]
+            );
+            run(&mut app, AppMessage::SearchGithubAssetNext);
+            assert_eq!(
+                app.search_pane.pending_github_asset_choice().map(|x| x.3),
+                Some(1)
+            );
+            run(&mut app, AppMessage::SearchGithubAssetNext);
+            assert_eq!(
+                app.search_pane.pending_github_asset_choice().map(|x| x.3),
+                Some(2)
+            );
+            run(&mut app, AppMessage::SearchGithubAssetNext);
+            assert_eq!(
+                app.search_pane.pending_github_asset_choice().map(|x| x.3),
+                Some(2)
+            );
+
+            // Confirming on Source code sends github_asset = Some("source").
+            let source_actions = run(&mut app, AppMessage::SearchConfirmGithubAsset);
+            let started = start_install_request(&source_actions).expect("started");
+            assert_eq!(started.github_asset.as_deref(), Some("source"));
+
+            // Re-enter picker, select the second zip, confirm, then verify FoldersInTheWay
+            // keeps that chosen asset when confirmed with `y`.
+            let multi_again = SourceError::multiple_release_assets(
+                "several zips",
+                crate::source_error::ReleaseAssetChoices {
+                    release_tag: "v0.4.5.2".to_string(),
+                    assets: vec![
+                        lemonup_core::github_release::ReleaseAsset {
+                            name: "Polestar-0.4.5.2.zip".to_string(),
+                            download_url: "https://github.com/Polestar-Guides/polestar/releases/download/v0.4.5.2/Polestar-0.4.5.2.zip".to_string(),
+                            size: Some(98_939_128),
+                        },
+                        lemonup_core::github_release::ReleaseAsset {
+                            name: "Polestar_Recorder-0.4.5.2.zip".to_string(),
+                            download_url: "https://github.com/Polestar-Guides/polestar/releases/download/v0.4.5.2/Polestar_Recorder-0.4.5.2.zip".to_string(),
+                            size: Some(122_880),
+                        },
+                    ],
+                },
+            );
+            run(
+                &mut app,
+                AppMessage::BackgroundTask(AppTaskEvent::DirectInstallFinished {
+                    request: req,
+                    result: Err(multi_again),
+                }),
+            );
+            run(&mut app, AppMessage::SearchGithubAssetNext);
+            let zip_actions = run(&mut app, AppMessage::SearchConfirmGithubAsset);
+            let chosen_req = start_install_request(&zip_actions)
+                .expect("started zip install")
+                .clone();
+            assert_eq!(
+                chosen_req.github_asset.as_deref(),
+                Some("Polestar_Recorder-0.4.5.2.zip")
+            );
+
+            // Folder clash asks to replace and preserves github_asset on confirm.
+            run(
+                &mut app,
+                AppMessage::BackgroundTask(AppTaskEvent::DirectInstallFinished {
+                    request: chosen_req,
+                    result: Err(folders_in_the_way(&["Polestar_Recorder"], None)),
+                }),
+            );
+            let replace_actions = run(&mut app, AppMessage::SearchConfirmReplace);
+            let replaced_req = start_install_request(&replace_actions).expect("replace install");
+            assert_eq!(
+                replaced_req.github_asset.as_deref(),
+                Some("Polestar_Recorder-0.4.5.2.zip")
+            );
+        }
+
+        #[test]
+        fn esc_in_github_asset_picker_returns_to_input_box() {
+            let mut app = search_app("https://github.com/Polestar-Guides/polestar");
+            let req = request(
+                DirectInstallProvider::Github,
+                "https://github.com/Polestar-Guides/polestar",
+                "Polestar-Guides/polestar",
+            );
+            app.search_pane = app.search_pane.choose_github_asset(
+                req,
+                "v0.4.5.2".to_string(),
+                vec![lemonup_core::github_release::ReleaseAsset {
+                    name: "Polestar-0.4.5.2.zip".to_string(),
+                    download_url: "https://github.com/Polestar-Guides/polestar/releases/download/v0.4.5.2/Polestar-0.4.5.2.zip".to_string(),
+                    size: None,
+                }],
+            );
+            assert_eq!(
+                app.messages_for_key(KeyEvent::from(KeyCode::Esc)),
+                vec![AppMessage::SearchCancelGithubAsset]
+            );
+            run(&mut app, AppMessage::SearchCancelGithubAsset);
+            assert_eq!(app.search_pane.install_state, SearchInstallState::Idle);
+            assert_eq!(app.focused_text_box(), Some(TextBox::Search));
+        }
+
+        #[test]
+        fn details_shows_release_file_when_tracked() {
+            let mut app = app_for_tests(ShellMode::Dashboard);
+            let mut polestar = AddonRecord::new("Polestar", "Polestar", SourceKind::GitHub);
+            polestar.source_url = Some("https://github.com/Polestar-Guides/polestar".to_string());
+            polestar.release_asset = Some("Polestar-{version}.zip".to_string());
+            let mut src_addon = AddonRecord::new("FromSource", "FromSource", SourceKind::GitHub);
+            src_addon.source_url = Some("https://github.com/example/src".to_string());
+            src_addon.release_asset = Some("source".to_string());
+            app.dashboard = DashboardState::from_addons(vec![polestar, src_addon]);
+            // Sorted alphabetically: FromSource is row 0, Polestar is row 1.
+            app.dashboard.list_state.select(Some(0));
+            apply_all(&mut app, AppMessage::DashboardOpenInspect);
+
+            let first = render_rows(&mut app, 140, 40).join("\n");
+            assert!(first.contains("Release file"), "{first}");
+            assert!(first.contains("Source code (default branch)"), "{first}");
+
+            app.dashboard.list_state.select(Some(1));
+            let second = render_rows(&mut app, 140, 40).join("\n");
+            assert!(second.contains("Release file"), "{second}");
+            assert!(second.contains("Polestar-{version}.zip"), "{second}");
         }
 
         #[test]
@@ -29937,6 +30269,7 @@ pick = "A Pick from TukUI."
                     provider: crate::app::direct_install::DirectInstallProvider::Github,
                     target: "https://github.com/example/addon".to_string(),
                     display: "example/addon".to_string(),
+                    github_asset: None,
                 },
                 &[],
             )

@@ -305,6 +305,9 @@ fn failure_note(row: &CheckRow, github_token: Option<GithubTokenSource>) -> Opti
         SourceErrorKind::WrongRepository => "The repository may have a new owner. LemonUp won't \
                                              update it until its list is updated."
             .to_string(),
+        SourceErrorKind::MultipleReleaseAssets => "This GitHub release has several zip files. \
+                                                   Reinstall with `--asset` to pick which file to track."
+            .to_string(),
         SourceErrorKind::Other
         | SourceErrorKind::FoldersInTheWay
         | SourceErrorKind::FoldersOfLinkedAddon => {
@@ -318,6 +321,7 @@ fn failure_note(row: &CheckRow, github_token: Option<GithubTokenSource>) -> Opti
             | SourceErrorKind::FoldersInTheWay
             | SourceErrorKind::FoldersOfLinkedAddon
             | SourceErrorKind::WrongRepository
+            | SourceErrorKind::MultipleReleaseAssets
     );
     if detailed && let Some(detail) = row.message.as_deref().filter(|detail| !detail.is_empty()) {
         note.push_str(&format!(" Details: {detail}"));

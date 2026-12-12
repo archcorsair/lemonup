@@ -6,9 +6,11 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::install_run::{Applied, InstalledPackage, PreparedInstall};
-use crate::source_error::{SourceError, SourceErrorKind};
+use crate::source_error::{ReleaseAssetChoices, SourceError, SourceErrorKind};
 use lemonup_core::github_release::{
-    ReleaseAsset, ReleaseJson, choose_release_asset, release_json_asset,
+    AssetMatch, GITHUB_SOURCE_ASSET, ReleaseAsset, ReleaseAssetChoice, ReleaseJson,
+    VERSION_PLACEHOLDER, derive_asset_pattern, is_github_source_asset, match_release_asset,
+    release_json_asset, select_release_asset,
 };
 use lemonup_core::known_addons::{KnownAddon, KnownSource, find_known_github_repo, known_addons};
 use lemonup_core::{
@@ -35,6 +37,8 @@ pub(crate) struct GithubInstallSummary {
     pub(crate) git_commit: Option<String>,
     /// The release whose zip was installed; `None` for the source zipball.
     pub(crate) release_tag: Option<String>,
+    /// The saved release asset pattern (or `"source"`) when a specific asset was chosen.
+    pub(crate) release_asset: Option<String>,
     pub(crate) dry_run: bool,
 }
 
@@ -100,6 +104,8 @@ struct GithubRepoMetadata {
 struct GithubResolvedRepo {
     metadata: GithubRepoMetadata,
     package: GithubPackage,
+    /// Saved release asset pattern (or `"source"`) when an explicit asset was chosen.
+    release_asset: Option<String>,
 }
 
 /// What a GitHub install or update downloads.
@@ -184,6 +190,8 @@ struct GithubReleaseResponse {
 struct GithubReleaseAssetResponse {
     name: String,
     browser_download_url: String,
+    #[serde(default)]
+    size: Option<u64>,
 }
 
 impl GithubReleaseResponse {
@@ -201,6 +209,7 @@ impl GithubReleaseResponse {
             .map(|asset| ReleaseAsset {
                 name: asset.name.clone(),
                 download_url: asset.browser_download_url.clone(),
+                size: asset.size,
             })
             .collect()
     }
@@ -233,9 +242,10 @@ pub(crate) async fn install_github_addon(
     state_database: &mut StateDatabase,
     addon_dir: &Path,
     target: &str,
+    asset: Option<&str>,
     dry_run: bool,
 ) -> Result<GithubInstallSummary, String> {
-    install_github_addon_checked(state_database, addon_dir, target, dry_run, &[])
+    install_github_addon_checked(state_database, addon_dir, target, asset, dry_run, &[])
         .await
         .map_err(String::from)
 }
@@ -248,12 +258,14 @@ pub(crate) async fn install_github_addon_checked(
     state_database: &mut StateDatabase,
     addon_dir: &Path,
     target: &str,
+    asset: Option<&str>,
     dry_run: bool,
     replace: &[String],
 ) -> Result<GithubInstallSummary, SourceError> {
     let repo = parse_github_repo_url(target)?;
     let client = build_github_client()?;
-    let resolved = fetch_github_repo(&client, &repo, GameFlavor::for_addons_dir(addon_dir)).await?;
+    let resolved =
+        fetch_github_repo(&client, &repo, GameFlavor::for_addons_dir(addon_dir), asset).await?;
     let bytes = download_github_package_bytes(&client, &resolved).await?;
     install_downloaded_github_addon(
         state_database,
@@ -277,7 +289,7 @@ pub(crate) async fn prepare_github_install(
     flavor: GameFlavor,
 ) -> Result<PreparedInstall, SourceError> {
     let repo = parse_github_repo_url(&target)?;
-    let resolved = fetch_github_repo(&client, &repo, flavor).await?;
+    let resolved = fetch_github_repo(&client, &repo, flavor, None).await?;
     let bytes = download_github_package_bytes(&client, &resolved).await?;
     Ok(PreparedInstall::new(bytes, github_package_apply(resolved)))
 }
@@ -331,7 +343,11 @@ pub(crate) async fn fetch_github_remote_version(
     } else {
         None
     };
-    if let Some(package) = fetch_github_release_package(client, &repo, flavor).await? {
+    let chosen_asset = addon.release_asset.as_deref();
+    if !chosen_asset.is_some_and(is_github_source_asset)
+        && let Some((package, _)) =
+            fetch_github_release_package(client, &repo, flavor, chosen_asset).await?
+    {
         return Ok(GithubRemoteVersion {
             source_url: Some(canonical_github_url(&repo.owner, &repo.repo)),
             version: Some(package.remote_version().to_string()),
@@ -363,7 +379,8 @@ pub(crate) async fn prepare_github_update(
     }
 
     let repo = resolve_tracked_github_repo(&tracked)?;
-    let resolved = fetch_github_repo(&client, &repo, flavor).await?;
+    let resolved =
+        fetch_github_repo(&client, &repo, flavor, tracked.release_asset.as_deref()).await?;
     let remote_version = Some(resolved.package.remote_version().to_string());
 
     if !force && resolved.package.is_installed(&tracked) {
@@ -694,12 +711,13 @@ pub(crate) fn ensure_github_success(response: Response) -> Result<Response, Sour
     })
 }
 
-/// The repo and the package to install for `flavor`: a release zip when one fits, otherwise
-/// the source zipball of the head commit.
+/// The repo and the package to install for `flavor`: a release zip when one fits (or matches
+/// `asset`), otherwise the source zipball of the head commit.
 async fn fetch_github_repo(
     client: &Client,
     repo: &GithubRepoRef,
     flavor: GameFlavor,
+    asset: Option<&str>,
 ) -> Result<GithubResolvedRepo, SourceError> {
     let metadata = fetch_github_repo_metadata(client, repo).await?;
     check_known_repository(
@@ -709,17 +727,33 @@ async fn fetch_github_repo(
         metadata.id,
         &metadata.owner_login,
     )?;
+    if asset.is_some_and(is_github_source_asset) {
+        let head_sha = fetch_github_head_commit(client, &metadata).await?;
+        return Ok(GithubResolvedRepo {
+            metadata,
+            package: GithubPackage::Source { head_sha },
+            release_asset: Some(GITHUB_SOURCE_ASSET.to_string()),
+        });
+    }
     let release_repo = GithubRepoRef {
         owner: metadata.owner.clone(),
         repo: metadata.repo.clone(),
     };
-    let package = match fetch_github_release_package(client, &release_repo, flavor).await? {
-        Some(package) => package,
-        None => GithubPackage::Source {
-            head_sha: fetch_github_head_commit(client, &metadata).await?,
-        },
-    };
-    Ok(GithubResolvedRepo { metadata, package })
+    let (package, release_asset) =
+        match fetch_github_release_package(client, &release_repo, flavor, asset).await? {
+            Some((package, saved_asset)) => (package, saved_asset),
+            None => (
+                GithubPackage::Source {
+                    head_sha: fetch_github_head_commit(client, &metadata).await?,
+                },
+                None,
+            ),
+        };
+    Ok(GithubResolvedRepo {
+        metadata,
+        package,
+        release_asset,
+    })
 }
 
 /// Whether `owner/repo` is on the known addons list, so GitHub's metadata for it has to be read
@@ -761,13 +795,17 @@ fn check_known_repository(
     }
 }
 
-/// The latest release's zip for `flavor`, or `None` when the repo has no release (drafts and
-/// prereleases are never the latest) or none of its zips fits the game.
+/// The latest release's zip for `flavor` (or matching `chosen_asset`), or `None` when no
+/// explicit asset was requested and the repo has no fitting release zip.
+///
+/// When `chosen_asset` is `None` and several packaged zips fit, returns
+/// `SourceErrorKind::MultipleReleaseAssets` so the caller can ask the user to choose.
 async fn fetch_github_release_package(
     client: &Client,
     repo: &GithubRepoRef,
     flavor: GameFlavor,
-) -> Result<Option<GithubPackage>, SourceError> {
+    chosen_asset: Option<&str>,
+) -> Result<Option<(GithubPackage, Option<String>)>, SourceError> {
     crate::source_pause::guard(SourceKind::GitHub)?;
     let url = format!(
         "{API_BASE}/repos/{}/{}/releases/latest",
@@ -780,6 +818,15 @@ async fn fetch_github_release_package(
         .await
         .map_err(SourceError::from_reqwest)?;
     if response.status() == StatusCode::NOT_FOUND {
+        if let Some(pattern) = chosen_asset {
+            return Err(SourceError::new(
+                SourceErrorKind::Other,
+                format!(
+                    "GitHub repo '{}/{}' has no latest release matching asset '{pattern}'",
+                    repo.owner, repo.repo
+                ),
+            ));
+        }
         return Ok(None);
     }
     let release = ensure_github_success(response)?
@@ -787,19 +834,97 @@ async fn fetch_github_release_package(
         .await
         .map_err(SourceError::from_reqwest)?;
     if !release.is_installable() {
+        if let Some(pattern) = chosen_asset {
+            return Err(SourceError::new(
+                SourceErrorKind::Other,
+                format!(
+                    "GitHub repo '{}/{}' has no installable release matching asset '{pattern}'",
+                    repo.owner, repo.repo
+                ),
+            ));
+        }
         return Ok(None);
     }
     let assets = release.assets();
+    if let Some(pattern) = chosen_asset {
+        return resolve_explicit_release_asset(&release, &assets, pattern).map(Some);
+    }
     let release_json = match release_json_asset(&assets) {
         Some(asset) => read_release_json(download_github_asset_bytes(client, asset).await)?,
         None => None,
     };
-    Ok(release_package(
+    release_package(
         &release,
         &assets,
         flavor,
         release_json.as_ref(),
-    ))
+        Some(&repo.repo),
+    )
+    .map(|package| package.map(|package| (package, None)))
+}
+
+/// Resolves an explicit release asset filename or pattern against `release`.
+fn resolve_explicit_release_asset(
+    release: &GithubReleaseResponse,
+    assets: &[ReleaseAsset],
+    pattern: &str,
+) -> Result<(GithubPackage, Option<String>), SourceError> {
+    let tag = release.tag_name.trim().to_string();
+    let trimmed = pattern.trim();
+    match match_release_asset(trimmed, &tag, assets) {
+        AssetMatch::Matched(asset) => {
+            let derived = derive_asset_pattern(&asset.name, &tag);
+            let saved = if trimmed.contains(VERSION_PLACEHOLDER)
+                || (trimmed.contains('*') && !derived.contains(VERSION_PLACEHOLDER))
+            {
+                trimmed.to_string()
+            } else {
+                derived
+            };
+            Ok((
+                GithubPackage::Release {
+                    tag,
+                    asset: asset.clone(),
+                },
+                Some(saved),
+            ))
+        }
+        AssetMatch::None => {
+            let available = zip_asset_names(assets);
+            let list = if available.is_empty() {
+                "no .zip files".to_string()
+            } else {
+                available.join(", ")
+            };
+            Err(SourceError::new(
+                SourceErrorKind::Other,
+                format!(
+                    "GitHub release '{tag}' has no zip file matching '{trimmed}' (found: {list})"
+                ),
+            ))
+        }
+        AssetMatch::Ambiguous(matches) => {
+            let names = matches
+                .iter()
+                .map(|asset| asset.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            Err(SourceError::new(
+                SourceErrorKind::Other,
+                format!(
+                    "GitHub release '{tag}' has several zip files matching '{trimmed}': {names}"
+                ),
+            ))
+        }
+    }
+}
+
+fn zip_asset_names(assets: &[ReleaseAsset]) -> Vec<&str> {
+    assets
+        .iter()
+        .filter(|asset| asset.name.to_ascii_lowercase().ends_with(".zip"))
+        .map(|asset| asset.name.as_str())
+        .collect()
 }
 
 /// The release's `release.json` from its download. A failed download fails the check or update,
@@ -818,14 +943,33 @@ fn release_package(
     assets: &[ReleaseAsset],
     flavor: GameFlavor,
     release_json: Option<&ReleaseJson>,
-) -> Option<GithubPackage> {
+    repo_name: Option<&str>,
+) -> Result<Option<GithubPackage>, SourceError> {
     if !release.is_installable() {
-        return None;
+        return Ok(None);
     }
-    choose_release_asset(flavor, assets, release_json).map(|asset| GithubPackage::Release {
-        tag: release.tag_name.trim().to_string(),
-        asset: asset.clone(),
-    })
+    let tag = release.tag_name.trim().to_string();
+    match select_release_asset(flavor, assets, release_json, repo_name) {
+        ReleaseAssetChoice::Selected(asset) => Ok(Some(GithubPackage::Release {
+            tag,
+            asset: asset.clone(),
+        })),
+        ReleaseAssetChoice::Multiple(candidates) => {
+            let names = candidates
+                .iter()
+                .map(|asset| asset.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            Err(SourceError::multiple_release_assets(
+                format!("GitHub release '{tag}' has several zip files: {names}"),
+                ReleaseAssetChoices {
+                    release_tag: tag,
+                    assets: candidates.into_iter().cloned().collect(),
+                },
+            ))
+        }
+        ReleaseAssetChoice::None => Ok(None),
+    }
 }
 
 async fn download_github_asset_bytes(
@@ -999,6 +1143,7 @@ fn install_downloaded_github_addon(
                 version: install_version(parent_metadata.version.as_deref(), &resolved.package),
                 git_commit: resolved.package.git_commit().map(ToOwned::to_owned),
                 release_tag: resolved.package.release_tag().map(ToOwned::to_owned),
+                release_asset: resolved.release_asset.clone(),
                 dry_run: true,
             });
         }
@@ -1026,6 +1171,7 @@ fn install_downloaded_github_addon(
             version: install_version(parent_metadata.version.as_deref(), &resolved.package),
             git_commit: resolved.package.git_commit().map(ToOwned::to_owned),
             release_tag: resolved.package.release_tag().map(ToOwned::to_owned),
+            release_asset: resolved.release_asset.clone(),
             dry_run: false,
         })
     })();
@@ -1173,6 +1319,7 @@ fn build_managed_github_record(
     record.version = install_version(parent_metadata.version.as_deref(), &resolved.package);
     record.git_commit = resolved.package.git_commit().map(ToOwned::to_owned);
     record.release_tag = resolved.package.release_tag().map(ToOwned::to_owned);
+    record.release_asset = resolved.release_asset.clone();
     record.author = parent_metadata
         .author
         .clone()
@@ -1775,6 +1922,7 @@ mod tests {
         let asset = lemonup_core::github_release::ReleaseAsset {
             name: "Addon v1.zip".to_string(),
             download_url: server.url("/owner/addon/releases/download/v1/Addon.zip"),
+            size: None,
         };
 
         let bytes = super::download_github_asset_bytes(&client, &asset)
@@ -1807,6 +1955,7 @@ mod tests {
         let asset = lemonup_core::github_release::ReleaseAsset {
             name: "Addon.zip".to_string(),
             download_url: server.url("/owner/addon/releases/assets/1"),
+            size: None,
         };
 
         let error = super::download_github_asset_bytes(&client, &asset)
@@ -2497,6 +2646,7 @@ games = ["forever"]
             package: super::GithubPackage::Source {
                 head_sha: "abcdef0123456789".to_string(),
             },
+            release_asset: None,
         };
         let scanned = ScannedAddon {
             name: "AdiBags".to_string(),
@@ -2543,6 +2693,7 @@ games = ["forever"]
             package: super::GithubPackage::Source {
                 head_sha: "364f625cf8c4f2f1c0785ab12da2121e880ec560".to_string(),
             },
+            release_asset: None,
         };
         let scanned = ScannedAddon {
             name: "WeakAuras".to_string(),
@@ -2636,6 +2787,7 @@ games = ["forever"]
             package: super::GithubPackage::Source {
                 head_sha: "abcdef0123456789".to_string(),
             },
+            release_asset: None,
         };
         let toc = "## Title: AdiBags\n## Version: 1.1.0\n## Interface: 110205\n";
         let bytes = build_zip(&[
@@ -2723,6 +2875,7 @@ games = ["forever"]
             package: super::GithubPackage::Source {
                 head_sha: "abcdef0123456789".to_string(),
             },
+            release_asset: None,
         };
         let toc = "## Title: AdiBags\n## Version: 1.1.0\n## Interface: 110205\n";
         let bytes = build_zip(&[
@@ -2835,6 +2988,7 @@ games = ["forever"]
             package: super::GithubPackage::Source {
                 head_sha: "abcdef0123456789".to_string(),
             },
+            release_asset: None,
         };
         let bytes = build_zip(&[(
             "wrapper/AdiBags/AdiBags.toc",
@@ -2873,6 +3027,7 @@ games = ["forever"]
             package: super::GithubPackage::Source {
                 head_sha: "10808e8123456789".to_string(),
             },
+            release_asset: None,
         }
     }
 
@@ -3907,6 +4062,7 @@ games = ["forever"]
                     download_url: format!(
                         "https://github.com/{owner}/{repo}/releases/download/{tag}/{asset}"
                     ),
+                    size: None,
                 },
             },
             ..resolved_repo(owner, repo)
@@ -3939,8 +4095,15 @@ games = ["forever"]
         let assets = release.assets();
         assert_eq!(assets.len(), 2, "the off-site file is dropped");
 
-        let forever = super::release_package(&release, &assets, GameFlavor::Forever, None)
-            .expect("a zip for Forever");
+        let forever = super::release_package(
+            &release,
+            &assets,
+            GameFlavor::Forever,
+            None,
+            Some("openmap"),
+        )
+        .expect("ok")
+        .expect("a zip for Forever");
         assert_eq!(forever.release_tag(), Some("v0.8.10"));
         assert_eq!(forever.remote_version(), "v0.8.10");
         assert_eq!(forever.git_commit(), None);
@@ -3949,8 +4112,10 @@ games = ["forever"]
         };
         assert_eq!(asset.name, "OpenMap-v0.8.10-forever.zip");
 
-        let retail = super::release_package(&release, &assets, GameFlavor::Retail, None)
-            .expect("a zip for Retail");
+        let retail =
+            super::release_package(&release, &assets, GameFlavor::Retail, None, Some("openmap"))
+                .expect("ok")
+                .expect("a zip for Retail");
         let super::GithubPackage::Release { asset, .. } = retail else {
             panic!("expected a release package");
         };
@@ -3998,23 +4163,220 @@ games = ["forever"]
         let assets = release.assets();
         release.prerelease = true;
         assert_eq!(
-            super::release_package(&release, &assets, GameFlavor::Retail, None),
+            super::release_package(&release, &assets, GameFlavor::Retail, None, None).expect("ok"),
             None
         );
         release.prerelease = false;
         release.draft = true;
         assert_eq!(
-            super::release_package(&release, &assets, GameFlavor::Retail, None),
+            super::release_package(&release, &assets, GameFlavor::Retail, None, None).expect("ok"),
             None
         );
         release.draft = false;
         let classic_only = vec![lemonup_core::github_release::ReleaseAsset {
             name: "OpenMap-v0.8.10-classic.zip".to_string(),
             download_url: "https://github.com/openmap-world/openmap/releases/download/v0.8.10/OpenMap-v0.8.10-classic.zip".to_string(),
+            size: None,
         }];
         assert_eq!(
-            super::release_package(&release, &classic_only, GameFlavor::Retail, None),
+            super::release_package(&release, &classic_only, GameFlavor::Retail, None, None)
+                .expect("ok"),
             None
+        );
+    }
+
+    #[test]
+    fn multi_zip_release_returns_multiple_release_assets_and_explicit_choice_resolves_both() {
+        let release: super::GithubReleaseResponse = serde_json::from_str(
+            r#"{
+                "tag_name": "v0.4.5.2",
+                "draft": false,
+                "prerelease": false,
+                "assets": [
+                    {"name": "Polestar_Recorder-0.4.5.2.zip", "size": 122880, "browser_download_url": "https://github.com/Polestar-Guides/polestar/releases/download/v0.4.5.2/Polestar_Recorder-0.4.5.2.zip"},
+                    {"name": "Polestar-0.4.5.2.zip", "size": 98939128, "browser_download_url": "https://github.com/Polestar-Guides/polestar/releases/download/v0.4.5.2/Polestar-0.4.5.2.zip"},
+                    {"name": "SHA256SUMS", "size": 256, "browser_download_url": "https://github.com/Polestar-Guides/polestar/releases/download/v0.4.5.2/SHA256SUMS"}
+                ]
+            }"#,
+        )
+        .expect("release parses");
+        let assets = release.assets();
+
+        let err = super::release_package(
+            &release,
+            &assets,
+            GameFlavor::Forever,
+            None,
+            Some("polestar"),
+        )
+        .expect_err("multi-zip release should ask");
+        assert_eq!(
+            err.kind,
+            crate::source_error::SourceErrorKind::MultipleReleaseAssets
+        );
+        let choices = err.release_assets.expect("choices payload");
+        assert_eq!(choices.release_tag, "v0.4.5.2");
+        assert_eq!(choices.assets.len(), 2);
+        assert_eq!(choices.assets[0].name, "Polestar-0.4.5.2.zip");
+        assert_eq!(choices.assets[0].size, Some(98_939_128));
+        assert_eq!(choices.assets[1].name, "Polestar_Recorder-0.4.5.2.zip");
+        assert_eq!(choices.assets[1].size, Some(122_880));
+
+        // Choosing each zip yields the matching package and a version-independent pattern.
+        let (main_pkg, main_saved) =
+            super::resolve_explicit_release_asset(&release, &assets, "Polestar-0.4.5.2.zip")
+                .expect("main asset");
+        assert_eq!(main_saved.as_deref(), Some("Polestar-{version}.zip"));
+        assert!(matches!(
+            main_pkg,
+            super::GithubPackage::Release { ref asset, .. } if asset.name == "Polestar-0.4.5.2.zip"
+        ));
+
+        let (rec_pkg, rec_saved) = super::resolve_explicit_release_asset(
+            &release,
+            &assets,
+            "Polestar_Recorder-0.4.5.2.zip",
+        )
+        .expect("recorder asset");
+        assert_eq!(
+            rec_saved.as_deref(),
+            Some("Polestar_Recorder-{version}.zip")
+        );
+        assert!(matches!(
+            rec_pkg,
+            super::GithubPackage::Release { ref asset, .. }
+                if asset.name == "Polestar_Recorder-0.4.5.2.zip"
+        ));
+
+        // Next release matches each saved pattern independently.
+        let next_release: super::GithubReleaseResponse = serde_json::from_str(
+            r#"{
+                "tag_name": "v0.4.6.0",
+                "assets": [
+                    {"name": "Polestar-0.4.6.0.zip", "browser_download_url": "https://github.com/Polestar-Guides/polestar/releases/download/v0.4.6.0/Polestar-0.4.6.0.zip"},
+                    {"name": "Polestar_Recorder-0.4.6.0.zip", "browser_download_url": "https://github.com/Polestar-Guides/polestar/releases/download/v0.4.6.0/Polestar_Recorder-0.4.6.0.zip"}
+                ]
+            }"#,
+        )
+        .expect("next release");
+        let next_assets = next_release.assets();
+        let (next_main, _) = super::resolve_explicit_release_asset(
+            &next_release,
+            &next_assets,
+            main_saved.as_deref().unwrap(),
+        )
+        .expect("next main");
+        assert!(matches!(
+            next_main,
+            super::GithubPackage::Release { ref asset, .. } if asset.name == "Polestar-0.4.6.0.zip"
+        ));
+        let (next_rec, _) = super::resolve_explicit_release_asset(
+            &next_release,
+            &next_assets,
+            rec_saved.as_deref().unwrap(),
+        )
+        .expect("next recorder");
+        assert!(matches!(
+            next_rec,
+            super::GithubPackage::Release { ref asset, .. }
+                if asset.name == "Polestar_Recorder-0.4.6.0.zip"
+        ));
+
+        // Missing saved pattern fails loudly instead of guessing another zip.
+        let missing = super::resolve_explicit_release_asset(
+            &next_release,
+            &next_assets,
+            "Removed-{version}.zip",
+        )
+        .expect_err("missing pattern must fail");
+        assert!(
+            missing.detail.contains("Removed-{version}.zip"),
+            "{}",
+            missing.detail
+        );
+    }
+
+    #[test]
+    fn two_zips_from_one_repo_install_and_update_independently() {
+        let temp = tempdir().expect("tempdir");
+        let addon_dir = forever_addon_dir(temp.path());
+        let mut database = StateDatabase::open(temp.path().join("state.sqlite")).expect("open db");
+
+        let polestar_zip = build_zip(&[
+            (
+                "Polestar/Polestar.toc",
+                "## Interface: 16001\n## Title: Polestar\n## Version: 0.4.5.2\n",
+            ),
+            (
+                "Polestar_Guides/Polestar_Guides.toc",
+                "## Interface: 16001\n## Title: Polestar Guides\n",
+            ),
+        ]);
+        let recorder_zip = build_zip(&[(
+            "Polestar_Recorder/Polestar_Recorder.toc",
+            "## Interface: 16001\n## Title: Polestar Recorder\n## Version: 0.4.5.2\n",
+        )]);
+
+        let mut main_repo = released_repo(
+            "Polestar-Guides",
+            "polestar",
+            "v0.4.5.2",
+            "Polestar-0.4.5.2.zip",
+        );
+        main_repo.release_asset = Some("Polestar-{version}.zip".to_string());
+        let main_summary = install_downloaded_github_addon(
+            &mut database,
+            &addon_dir,
+            &main_repo,
+            &polestar_zip,
+            false,
+            &[],
+        )
+        .expect("install Polestar");
+        assert_eq!(main_summary.parent_folder, "Polestar");
+        assert_eq!(
+            main_summary.release_asset.as_deref(),
+            Some("Polestar-{version}.zip")
+        );
+
+        let mut rec_repo = released_repo(
+            "Polestar-Guides",
+            "polestar",
+            "v0.4.5.2",
+            "Polestar_Recorder-0.4.5.2.zip",
+        );
+        rec_repo.release_asset = Some("Polestar_Recorder-{version}.zip".to_string());
+        let rec_summary = install_downloaded_github_addon(
+            &mut database,
+            &addon_dir,
+            &rec_repo,
+            &recorder_zip,
+            false,
+            &[],
+        )
+        .expect("install Polestar_Recorder");
+        assert_eq!(rec_summary.parent_folder, "Polestar_Recorder");
+        assert_eq!(
+            rec_summary.release_asset.as_deref(),
+            Some("Polestar_Recorder-{version}.zip")
+        );
+
+        let stored_main = database
+            .get_addon_by_folder("Polestar")
+            .expect("get")
+            .expect("Polestar row");
+        let stored_rec = database
+            .get_addon_by_folder("Polestar_Recorder")
+            .expect("get")
+            .expect("Polestar_Recorder row");
+        assert_eq!(stored_main.source_url, stored_rec.source_url);
+        assert_eq!(
+            stored_main.release_asset.as_deref(),
+            Some("Polestar-{version}.zip")
+        );
+        assert_eq!(
+            stored_rec.release_asset.as_deref(),
+            Some("Polestar_Recorder-{version}.zip")
         );
     }
 
