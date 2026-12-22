@@ -699,13 +699,13 @@ pub(crate) fn ensure_github_success(response: Response) -> Result<Response, Sour
 }
 
 /// The repository name that picks its addon's zip among several, for the check and the update of
-/// `addon`: the name in its link, which both read, so they agree on the version.
+/// `addon`: the name in its link, which both read.
 ///
-/// `None` for a copy installed from the source, which stays on the source then. The source may
-/// hold folders that the release has in zips of their own, and moving to one zip would remove
-/// them.
+/// `None` unless the copy came from a release: one installed from the source stays on it then.
+/// The source may hold folders that the release has in zips of their own, and moving to one zip
+/// would remove them.
 fn main_zip_name<'a>(repo: &'a GithubRepoRef, addon: &AddonRecord) -> Option<&'a str> {
-    addon.git_commit.is_none().then_some(repo.repo.as_str())
+    addon.installed_release_tag().map(|_| repo.repo.as_str())
 }
 
 /// The repo and the package to install for `flavor`: a release zip when one fits, otherwise
@@ -4013,6 +4013,8 @@ games = ["forever"]
     fn a_copy_installed_from_the_source_stays_on_it_when_a_release_has_several_zips() {
         let repo = super::parse_github_repo_url("https://github.com/o/Foo").expect("link");
         let mut addon = AddonRecord::new("Foo", "Foo", SourceKind::GitHub);
+        // Neither a tag nor a commit: an old source install.
+        assert_eq!(super::main_zip_name(&repo, &addon), None);
         addon.release_tag = Some("v1.0".to_string());
         assert_eq!(super::main_zip_name(&repo, &addon), Some("Foo"));
         addon.git_commit = Some("0f4d2e4b6123456789".to_string());
