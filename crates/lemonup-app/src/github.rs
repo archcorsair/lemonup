@@ -253,7 +253,8 @@ pub(crate) async fn install_github_addon_checked(
 ) -> Result<GithubInstallSummary, SourceError> {
     let repo = parse_github_repo_url(target)?;
     let client = build_github_client()?;
-    let resolved = fetch_github_repo(&client, &repo, GameFlavor::for_addons_dir(addon_dir)).await?;
+    let flavor = GameFlavor::for_addons_dir(addon_dir);
+    let resolved = fetch_github_repo(&client, &repo, Some(&repo.repo), flavor).await?;
     let bytes = download_github_package_bytes(&client, &resolved).await?;
     install_downloaded_github_addon(
         state_database,
@@ -277,7 +278,7 @@ pub(crate) async fn prepare_github_install(
     flavor: GameFlavor,
 ) -> Result<PreparedInstall, SourceError> {
     let repo = parse_github_repo_url(&target)?;
-    let resolved = fetch_github_repo(&client, &repo, flavor).await?;
+    let resolved = fetch_github_repo(&client, &repo, Some(&repo.repo), flavor).await?;
     let bytes = download_github_package_bytes(&client, &resolved).await?;
     Ok(PreparedInstall::new(bytes, github_package_apply(resolved)))
 }
@@ -331,7 +332,9 @@ pub(crate) async fn fetch_github_remote_version(
     } else {
         None
     };
-    if let Some(package) = fetch_github_release_package(client, &repo, &repo.repo, flavor).await? {
+    if let Some(package) =
+        fetch_github_release_package(client, &repo, main_zip_name(&repo, addon), flavor).await?
+    {
         return Ok(GithubRemoteVersion {
             source_url: Some(canonical_github_url(&repo.owner, &repo.repo)),
             version: Some(package.remote_version().to_string()),
@@ -363,7 +366,8 @@ pub(crate) async fn prepare_github_update(
     }
 
     let repo = resolve_tracked_github_repo(&tracked)?;
-    let resolved = fetch_github_repo(&client, &repo, flavor).await?;
+    let main_zip = main_zip_name(&repo, &tracked);
+    let resolved = fetch_github_repo(&client, &repo, main_zip, flavor).await?;
     let remote_version = Some(resolved.package.remote_version().to_string());
 
     if !force && resolved.package.is_installed(&tracked) {
@@ -694,11 +698,22 @@ pub(crate) fn ensure_github_success(response: Response) -> Result<Response, Sour
     })
 }
 
+/// The repository name that picks its addon's zip among several, for the check and the update of
+/// `addon`: the name in its link, which both read, so they agree on the version.
+///
+/// `None` for a copy installed from the source, which stays on the source then. The source may
+/// hold folders that the release has in zips of their own, and moving to one zip would remove
+/// them.
+fn main_zip_name<'a>(repo: &'a GithubRepoRef, addon: &AddonRecord) -> Option<&'a str> {
+    addon.git_commit.is_none().then_some(repo.repo.as_str())
+}
+
 /// The repo and the package to install for `flavor`: a release zip when one fits, otherwise
 /// the source zipball of the head commit.
 async fn fetch_github_repo(
     client: &Client,
     repo: &GithubRepoRef,
+    main_zip: Option<&str>,
     flavor: GameFlavor,
 ) -> Result<GithubResolvedRepo, SourceError> {
     let metadata = fetch_github_repo_metadata(client, repo).await?;
@@ -714,7 +729,7 @@ async fn fetch_github_repo(
         repo: metadata.repo.clone(),
     };
     let package =
-        match fetch_github_release_package(client, &release_repo, &repo.repo, flavor).await? {
+        match fetch_github_release_package(client, &release_repo, main_zip, flavor).await? {
             Some(package) => package,
             None => GithubPackage::Source {
                 head_sha: fetch_github_head_commit(client, &metadata).await?,
@@ -765,12 +780,11 @@ fn check_known_repository(
 /// The latest release's zip for `flavor`, or `None` when the repo has no release (drafts and
 /// prereleases are never the latest) or none of its zips fits the game.
 ///
-/// `linked_name` is the repository's name in the link, which a renamed repository keeps. Checks
-/// and updates both pick the zip by it, so they always agree on the version.
+/// `main_zip` is the repository name that picks among several zips (see [`main_zip_name`]).
 async fn fetch_github_release_package(
     client: &Client,
     repo: &GithubRepoRef,
-    linked_name: &str,
+    main_zip: Option<&str>,
     flavor: GameFlavor,
 ) -> Result<Option<GithubPackage>, SourceError> {
     crate::source_pause::guard(SourceKind::GitHub)?;
@@ -800,7 +814,7 @@ async fn fetch_github_release_package(
         None => None,
     };
     Ok(release_package(
-        linked_name,
+        main_zip,
         &release,
         &assets,
         flavor,
@@ -818,10 +832,9 @@ fn read_release_json(
     Ok(ReleaseJson::parse(&String::from_utf8_lossy(&download?)))
 }
 
-/// The package `release` of the repository `repo_name` offers for `flavor`, given its files and
-/// its `release.json`.
+/// The package `release` offers for `flavor`, given its files and its `release.json`.
 fn release_package(
-    repo_name: &str,
+    main_zip: Option<&str>,
     release: &GithubReleaseResponse,
     assets: &[ReleaseAsset],
     flavor: GameFlavor,
@@ -830,7 +843,7 @@ fn release_package(
     if !release.is_installable() {
         return None;
     }
-    choose_release_asset(repo_name, flavor, assets, release_json).map(|asset| {
+    choose_release_asset(main_zip, flavor, assets, release_json).map(|asset| {
         GithubPackage::Release {
             tag: release.tag_name.trim().to_string(),
             asset: asset.clone(),
@@ -3952,9 +3965,8 @@ games = ["forever"]
         let assets = release.assets();
         assert_eq!(assets.len(), 2, "the off-site file is dropped");
 
-        let forever =
-            super::release_package("openmap", &release, &assets, GameFlavor::Forever, None)
-                .expect("a zip for Forever");
+        let forever = super::release_package(None, &release, &assets, GameFlavor::Forever, None)
+            .expect("a zip for Forever");
         assert_eq!(forever.release_tag(), Some("v0.8.10"));
         assert_eq!(forever.remote_version(), "v0.8.10");
         assert_eq!(forever.git_commit(), None);
@@ -3963,7 +3975,7 @@ games = ["forever"]
         };
         assert_eq!(asset.name, "OpenMap-v0.8.10-forever.zip");
 
-        let retail = super::release_package("openmap", &release, &assets, GameFlavor::Retail, None)
+        let retail = super::release_package(None, &release, &assets, GameFlavor::Retail, None)
             .expect("a zip for Retail");
         let super::GithubPackage::Release { asset, .. } = retail else {
             panic!("expected a release package");
@@ -3985,7 +3997,7 @@ games = ["forever"]
         )
         .expect("release parses");
         let package = super::release_package(
-            "polestar",
+            Some("polestar"),
             &release,
             &release.assets(),
             GameFlavor::Forever,
@@ -3995,6 +4007,16 @@ games = ["forever"]
             panic!("expected a release package");
         };
         assert_eq!(asset.name, "Polestar-0.5.1.zip");
+    }
+
+    #[test]
+    fn a_copy_installed_from_the_source_stays_on_it_when_a_release_has_several_zips() {
+        let repo = super::parse_github_repo_url("https://github.com/o/Foo").expect("link");
+        let mut addon = AddonRecord::new("Foo", "Foo", SourceKind::GitHub);
+        addon.release_tag = Some("v1.0".to_string());
+        assert_eq!(super::main_zip_name(&repo, &addon), Some("Foo"));
+        addon.git_commit = Some("0f4d2e4b6123456789".to_string());
+        assert_eq!(super::main_zip_name(&repo, &addon), None);
     }
 
     #[test]
@@ -4066,13 +4088,13 @@ games = ["forever"]
         let assets = release.assets();
         release.prerelease = true;
         assert_eq!(
-            super::release_package("openmap", &release, &assets, GameFlavor::Retail, None),
+            super::release_package(None, &release, &assets, GameFlavor::Retail, None),
             None
         );
         release.prerelease = false;
         release.draft = true;
         assert_eq!(
-            super::release_package("openmap", &release, &assets, GameFlavor::Retail, None),
+            super::release_package(None, &release, &assets, GameFlavor::Retail, None),
             None
         );
         release.draft = false;
@@ -4081,7 +4103,7 @@ games = ["forever"]
             download_url: "https://github.com/openmap-world/openmap/releases/download/v0.8.10/OpenMap-v0.8.10-classic.zip".to_string(),
         }];
         assert_eq!(
-            super::release_package("openmap", &release, &classic_only, GameFlavor::Retail, None),
+            super::release_package(None, &release, &classic_only, GameFlavor::Retail, None),
             None
         );
     }

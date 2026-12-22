@@ -3105,12 +3105,13 @@ impl SearchPaneState {
     }
 
     /// Whether the failure on screen is one trying again can't fix: a
-    /// repository that isn't the one the known addons list names.
+    /// repository that isn't the one the known addons list names, or one
+    /// without an addon to install.
     fn retry_refused(&self) -> bool {
         matches!(
             self.install_state,
             SearchInstallState::Error {
-                kind: SourceErrorKind::WrongRepository,
+                kind: SourceErrorKind::WrongRepository | SourceErrorKind::NoAddonFound,
                 ..
             }
         )
@@ -24085,6 +24086,26 @@ pick = "A Pick from TukUI."
             app.direct_install_in_progress = true;
             assert_eq!(run(&mut app, AppMessage::SearchInstallSelected), vec![]);
             assert!(app.search_pane.pending_direct_install().is_none());
+        }
+
+        #[test]
+        fn a_repository_without_an_addon_offers_no_try_again() {
+            let mut app = search_app("https://github.com/RaidOwner/KnownRaidTools");
+            run(&mut app, AppMessage::SearchSubmit);
+            run(&mut app, AppMessage::SearchConfirmDirectInstall);
+            run(
+                &mut app,
+                AppMessage::BackgroundTask(AppTaskEvent::DirectInstallFinished {
+                    request: pasted_link_request(),
+                    result: Err(crate::source_error::SourceError::new(
+                        SourceErrorKind::NoAddonFound,
+                        "no top-level addon folders",
+                    )),
+                }),
+            );
+            assert!(!key_line_has(&app, "enter", "try again"));
+            assert!(key_line_has(&app, "esc", "close"));
+            assert_eq!(app.messages_for_key(KeyEvent::from(KeyCode::Enter)), vec![]);
         }
 
         #[test]

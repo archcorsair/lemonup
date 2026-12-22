@@ -18,8 +18,8 @@
 //!    says another game are set aside. A zip without a game in its name is Retail's when a zip
 //!    beside it names another game than Retail, so a Classic game sets it aside then too.
 //!
-//! Where several zips are left, the one named after the repo is the addon and the others are
-//! extras: polestar ships `Polestar-0.5.1.zip` beside `Polestar_Recorder-0.5.1.zip`.
+//! Where names leave several zips, the one named after the repo is the addon if all the others
+//! are extra addons: polestar ships `Polestar-0.5.1.zip` beside `Polestar_Recorder-0.5.1.zip`.
 //!
 //! Otherwise, or with several zips and none of them for this game, the caller installs the
 //! source zipball as before.
@@ -79,10 +79,11 @@ pub fn release_json_asset(assets: &[ReleaseAsset]) -> Option<&ReleaseAsset> {
         .find(|asset| asset.name.eq_ignore_ascii_case(RELEASE_JSON_NAME))
 }
 
-/// The release zip of the repository `repo` to install for `flavor`, or `None` to install the
-/// source zipball.
+/// The release zip to install for `flavor`, or `None` to install the source zipball. `repo` is
+/// the repository's name, which tells its addon from extra ones; without it, several zips mean
+/// the source.
 pub fn choose_release_asset<'a>(
-    repo: &str,
+    repo: Option<&str>,
     flavor: GameFlavor,
     assets: &'a [ReleaseAsset],
     release_json: Option<&ReleaseJson>,
@@ -159,20 +160,22 @@ pub fn choose_release_asset<'a>(
     only_or_main_zip(repo, left)
 }
 
-/// The only zip in `zips`, or with several the only one named after `repo`.
+/// The only zip in `zips`, or with several the one named after `repo` when all the others are
+/// extra addons. Any doubt means none, and the caller installs the source as before.
 fn only_or_main_zip<'a>(
-    repo: &str,
+    repo: Option<&str>,
     zips: impl Iterator<Item = &'a ReleaseAsset>,
 ) -> Option<&'a ReleaseAsset> {
     let zips = zips.collect::<Vec<_>>();
     if let [only] = zips[..] {
         return Some(only);
     }
-    let mut named = zips
+    let repo = repo?;
+    let (main, others): (Vec<_>, Vec<_>) = zips
         .into_iter()
-        .filter(|asset| is_named_after_repo(&asset.name, repo));
-    match (named.next(), named.next()) {
-        (Some(main), None) => Some(main),
+        .partition(|asset| is_named_after_repo(&asset.name, repo));
+    match main[..] {
+        [main] if others.iter().all(|asset| is_extra_addon(&asset.name)) => Some(main),
         _ => None,
     }
 }
@@ -181,25 +184,64 @@ fn only_or_main_zip<'a>(
 /// and a game: `Polestar-0.5.1.zip` and `Polestar-forever.zip` for `polestar`, but not
 /// `Polestar_Recorder-0.5.1.zip` or `Polestar-0.5.1-Recorder.zip`.
 fn is_named_after_repo(name: &str, repo: &str) -> bool {
-    let Some(stem) = zip_stem(name) else {
-        return false;
+    let is_repo = |stem: &str| {
+        name_before_version(stem).is_some_and(|addon| addon.eq_ignore_ascii_case(repo))
     };
-    let stem = match name_flavor_suffix(name) {
-        Some(suffix) => &stem[..stem.len() - suffix.len() - 1],
-        None => stem,
-    };
-    let stem = stem.to_ascii_lowercase();
-    let Some(rest) = stem.strip_prefix(&repo.to_ascii_lowercase()) else {
-        return false;
-    };
-    let Some(version) = rest.strip_prefix(['-', '_']) else {
-        return rest.is_empty();
-    };
-    version.split(['-', '_']).all(|part| {
-        part.strip_prefix('v')
+    // The whole name first: the repo's own name can end in a game (`Foo-classic`).
+    zip_stem(name).is_some_and(is_repo) || stem_without_game(name).is_some_and(is_repo)
+}
+
+/// Whether a zip beside the repo's own is another addon (`Polestar_Recorder-0.5.1.zip`), not the
+/// same addon for another game (`Foo-Classic-1.0.zip`, `FooTBC-1.0.zip`) or another build of it
+/// (`Foo-1.0-debug.zip`): beside one of those, the repo's own zip may be for the wrong game.
+fn is_extra_addon(name: &str) -> bool {
+    stem_without_game(name)
+        .and_then(name_before_version)
+        .is_some_and(|addon| {
+            !addon
+                .to_ascii_lowercase()
+                .split(['-', '_', '.', ' '])
+                .any(|word| {
+                    KNOWN_FLAVOR_SUFFIXES
+                        .iter()
+                        .chain(&["sod"])
+                        .any(|game| word.ends_with(game))
+                })
+        })
+}
+
+/// The zip's name without `.zip` and the game it ends in.
+fn stem_without_game(name: &str) -> Option<&str> {
+    let stem = zip_stem(name)?;
+    let game = name_flavor_suffix(name).map_or(0, |suffix| suffix.len() + 1);
+    stem.get(..stem.len() - game)
+}
+
+/// What comes before the version in `stem`: `Foo_Config` in `Foo_Config-v1.0-RC1`, all of it
+/// without a version. `None` when anything but the version's own parts follows it.
+fn name_before_version(stem: &str) -> Option<&str> {
+    let is_version = |part: &str| {
+        part.strip_prefix(['v', 'V'])
             .unwrap_or(part)
             .starts_with(|first: char| first.is_ascii_digit())
-    })
+    };
+    let is_pre_release = |part: &str| {
+        let label = part.trim_end_matches(|last: char| last.is_ascii_digit() || last == '.');
+        ["alpha", "beta", "rc"]
+            .iter()
+            .any(|known| label.eq_ignore_ascii_case(known))
+    };
+    let separators = stem.match_indices(['-', '_']).map(|(at, _)| at);
+    let version_at = separators
+        .map(|at| (at, &stem[at + 1..]))
+        .find(|(_, rest)| is_version(rest));
+    let Some((at, version)) = version_at else {
+        return Some(stem);
+    };
+    version
+        .split(['-', '_'])
+        .all(|part| is_version(part) || is_pre_release(part))
+        .then(|| &stem[..at])
 }
 
 /// The best zip in `listed` matching `tier`, preferring a zip with its libraries (`nolib: false`).
@@ -367,7 +409,8 @@ mod tests {
         names: &[&str],
         release_json: Option<&ReleaseJson>,
     ) -> Option<String> {
-        chosen_in("another-name", flavor, names, release_json)
+        let assets = assets(names);
+        choose_release_asset(None, flavor, &assets, release_json).map(|asset| asset.name.clone())
     }
 
     fn chosen_in(
@@ -377,7 +420,8 @@ mod tests {
         release_json: Option<&ReleaseJson>,
     ) -> Option<String> {
         let assets = assets(names);
-        choose_release_asset(repo, flavor, &assets, release_json).map(|asset| asset.name.clone())
+        choose_release_asset(Some(repo), flavor, &assets, release_json)
+            .map(|asset| asset.name.clone())
     }
 
     #[test]
@@ -401,6 +445,8 @@ mod tests {
             "Foo_1.0.zip",
             "Foo-v1.0-2.zip",
             "Foo-2026-12-01.zip",
+            "Foo-1.0-RC1.zip",
+            "Foo-1.0-beta.2.zip",
         ] {
             assert_eq!(
                 chosen_in(
@@ -432,6 +478,53 @@ mod tests {
             Some("Foo-1.0-retail.zip")
         );
         assert_eq!(chosen_in("foo", GameFlavor::Mists, &names, None), None);
+    }
+
+    #[test]
+    fn a_repo_whose_own_name_ends_in_a_game_matches_its_zip() {
+        for main in ["Foo-classic.zip", "Foo-Classic-1.0.zip"] {
+            assert_eq!(
+                chosen_in(
+                    "Foo-classic",
+                    GameFlavor::ClassicEra,
+                    &[main, "Foo_Config-1.0.zip"],
+                    None
+                )
+                .as_deref(),
+                Some(main)
+            );
+        }
+    }
+
+    #[test]
+    fn a_zip_for_another_game_or_build_beside_the_main_zip_means_the_source() {
+        for other in [
+            "Foo-Classic-1.0.zip",
+            "Foo_Classic-v1.0.zip",
+            "FooClassic-1.0.zip",
+            "Foo-BCC-1.0.zip",
+            "Foo-1.0-classic-beta.zip",
+            "Foo-1.0-sod.zip",
+            "Foo-SoD-1.0.zip",
+            "Foo-1.0-debug.zip",
+        ] {
+            for flavor in GameFlavor::ALL {
+                assert_eq!(
+                    chosen_in("Foo", flavor, &["Foo-1.0.zip", other], None),
+                    None,
+                    "{other} for {flavor:?}"
+                );
+            }
+        }
+        assert_eq!(
+            chosen_in(
+                "Foo",
+                GameFlavor::Retail,
+                &["Foo-3.3.5a.zip", "Foo-retail-1.0.zip"],
+                None
+            ),
+            None
+        );
     }
 
     #[test]
