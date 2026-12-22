@@ -31,7 +31,7 @@
 
 use serde::Deserialize;
 
-use crate::GameFlavor;
+use crate::{AddonRecord, GameFlavor};
 
 /// The file name of the BigWigs packager's release metadata.
 pub const RELEASE_JSON_NAME: &str = "release.json";
@@ -78,6 +78,37 @@ pub fn release_json_asset(assets: &[ReleaseAsset]) -> Option<&ReleaseAsset> {
     assets
         .iter()
         .find(|asset| asset.name.eq_ignore_ascii_case(RELEASE_JSON_NAME))
+}
+
+/// The repository name to give [`choose_release_asset`]: `linked_name`, the name in the link, for
+/// a new install (`tracked` is `None`) and for an installed copy that came from a release.
+///
+/// A copy from the source gets none, so with several zips it stays on the source: the source may
+/// hold folders the main zip lacks, and the update would remove them.
+pub fn main_zip_name<'a>(linked_name: &'a str, tracked: Option<&AddonRecord>) -> Option<&'a str> {
+    tracked
+        .is_none_or(|addon| addon.installed_release_tag().is_some())
+        .then_some(linked_name)
+}
+
+/// The folders in `owned` that `package_folders` lacks and the release has a zip of their own for.
+pub fn folders_moved_to_own_zips(
+    owned: &[String],
+    package_folders: &[String],
+    assets: &[ReleaseAsset],
+) -> Vec<String> {
+    owned
+        .iter()
+        .filter(|folder| {
+            !package_folders
+                .iter()
+                .any(|package| package.to_lowercase() == folder.to_lowercase())
+                && assets
+                    .iter()
+                    .any(|asset| is_zip_named_after(&asset.name, folder))
+        })
+        .cloned()
+        .collect()
 }
 
 /// The release zip to install for `flavor`, or `None` to install the source zipball. `repo` is
@@ -199,7 +230,7 @@ fn only_the_repo_s_addons(zips: &[&ReleaseAsset], repo: &str) -> bool {
 /// Whether a zip's name is `addon` (a repo or an addon folder), ignoring case, with nothing after
 /// it but a version, a game and `-nolib`: `Polestar-0.5.1.zip` and `Polestar-forever.zip` for
 /// `polestar`, but not `Polestar_Recorder-0.5.1.zip` or `Polestar-0.5.1-Recorder.zip`.
-pub fn is_zip_named_after(name: &str, addon: &str) -> bool {
+fn is_zip_named_after(name: &str, addon: &str) -> bool {
     let is_addon = |stem: &str| {
         after_name(stem, addon).is_some_and(|rest| name_before_version(rest) == Some(""))
     };
@@ -224,7 +255,15 @@ fn is_extra_addon(name: &str, repo: &str) -> bool {
             && word.chars().all(char::is_alphabetic)
             && !KNOWN_FLAVOR_SUFFIXES
                 .iter()
-                .chain(&["anniversary", "bc", "crusade", "legion", "pandaria", "sod"])
+                .chain(&[
+                    "anniversary",
+                    "bc",
+                    "crusade",
+                    "legion",
+                    "lich",
+                    "pandaria",
+                    "sod",
+                ])
                 .any(|game| word.ends_with(game))
     })
 }
@@ -425,8 +464,11 @@ fn ends_with_token(stem: &str, token: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{ReleaseAsset, ReleaseJson, choose_release_asset, release_json_asset};
-    use crate::GameFlavor;
+    use super::{
+        ReleaseAsset, ReleaseJson, choose_release_asset, folders_moved_to_own_zips, main_zip_name,
+        release_json_asset,
+    };
+    use crate::{AddonRecord, GameFlavor, SourceKind};
 
     fn assets(names: &[&str]) -> Vec<ReleaseAsset> {
         names
@@ -553,6 +595,7 @@ mod tests {
             "Foo-Anniversary-1.0.zip",
             "Foo_Anniversary-1.0.zip",
             "Foo_Burning_Crusade-1.0.zip",
+            "Foo_Lich_King-1.0.zip",
             "Foo-Classic1.15-1.0.zip",
             "Foo-WotLK335-1.0.zip",
             "Foo.3.3.5.zip",
@@ -581,6 +624,29 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn only_new_installs_and_copies_from_a_release_get_the_repo_s_name() {
+        assert_eq!(main_zip_name("Foo", None), Some("Foo"));
+        let mut addon = AddonRecord::new("Foo", "Foo", SourceKind::GitHub);
+        // Neither a tag nor a commit: an old copy from the source.
+        assert_eq!(main_zip_name("Foo", Some(&addon)), None);
+        addon.release_tag = Some("v1.0".to_string());
+        assert_eq!(main_zip_name("Foo", Some(&addon)), Some("Foo"));
+        addon.git_commit = Some("0f4d2e4b6123456789".to_string());
+        assert_eq!(main_zip_name("Foo", Some(&addon)), None);
+    }
+
+    #[test]
+    fn a_folder_moved_to_its_own_zip_is_one_the_package_lacks() {
+        let owned = ["Foo", "Foo_Config", "Foo_Media", "Foo_Old"].map(str::to_string);
+        let package = ["Foo", "foo_media"].map(str::to_string);
+        let assets = assets(&["Foo-2.0.zip", "Foo_Config-2.0.zip", "Foo_Media-2.0.zip"]);
+        assert_eq!(
+            folders_moved_to_own_zips(&owned, &package, &assets),
+            ["Foo_Config"]
+        );
     }
 
     #[test]

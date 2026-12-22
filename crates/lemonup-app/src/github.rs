@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 use crate::install_run::{Applied, InstalledPackage, PreparedInstall};
 use crate::source_error::{SourceError, SourceErrorKind};
 use lemonup_core::github_release::{
-    ReleaseAsset, ReleaseJson, choose_release_asset, is_zip_named_after, release_json_asset,
+    ReleaseAsset, ReleaseJson, choose_release_asset, folders_moved_to_own_zips, main_zip_name,
+    release_json_asset,
 };
 use lemonup_core::known_addons::{KnownAddon, KnownSource, find_known_github_repo, known_addons};
 use lemonup_core::{
@@ -107,7 +108,12 @@ struct GithubResolvedRepo {
 enum GithubPackage {
     /// A zip of the repo's latest release, made for the game (see
     /// `lemonup_core::github_release`).
-    Release { tag: String, asset: ReleaseAsset },
+    Release {
+        tag: String,
+        asset: ReleaseAsset,
+        /// Every file of the release.
+        assets: Vec<ReleaseAsset>,
+    },
     /// The source zipball of the default branch's head commit, when no release zip fits.
     Source { head_sha: String },
 }
@@ -133,6 +139,16 @@ impl GithubPackage {
             Self::Release { tag, .. } => Some(tag),
             Self::Source { .. } => None,
         }
+    }
+
+    /// The folders of `owned` that an update to this package, which holds `package_folders`, must
+    /// leave in place: they moved to a zip of their own, so they are separate addons now. Other
+    /// folders the package lacks are gone from the addon and are removed.
+    fn moved_to_own_zips(&self, owned: &[String], package_folders: &[String]) -> Vec<String> {
+        let Self::Release { assets, .. } = self else {
+            return Vec::new();
+        };
+        folders_moved_to_own_zips(owned, package_folders, assets)
     }
 
     /// Whether `tracked` already has this package: the same release, or (for a source
@@ -697,29 +713,6 @@ pub(crate) fn ensure_github_success(response: Response) -> Result<Response, Sour
     })
 }
 
-/// The repository name that picks its addon's zip among several in `assets`: `linked_name`, the
-/// name in the link, for a new install. `tracked` is the installed copy a check or an update is
-/// for. Its update removes the folders the new package lacks, so there is no name, and several
-/// zips mean the source, when:
-///
-/// - it didn't come from a release: the source may hold folders the main zip lacks;
-/// - one of its folders now has a zip of its own.
-fn main_zip_name<'a>(
-    linked_name: &'a str,
-    tracked: Option<&AddonRecord>,
-    assets: &[ReleaseAsset],
-) -> Option<&'a str> {
-    let would_lose_folders = tracked.is_some_and(|addon| {
-        addon.installed_release_tag().is_none()
-            || addon.owned_folders.iter().any(|owned| {
-                assets
-                    .iter()
-                    .any(|asset| is_zip_named_after(&asset.name, &owned.name))
-            })
-    });
-    (!would_lose_folders).then_some(linked_name)
-}
-
 /// The repo and the package to install for `flavor`: a release zip when one fits, otherwise
 /// the source zipball of the head commit. `tracked` is the copy to update, if there is one.
 async fn fetch_github_repo(
@@ -829,7 +822,7 @@ async fn fetch_github_release_package(
         None => None,
     };
     Ok(release_package(
-        main_zip_name(linked_name, tracked, &assets),
+        main_zip_name(linked_name, tracked),
         &release,
         &assets,
         flavor,
@@ -862,6 +855,7 @@ fn release_package(
         GithubPackage::Release {
             tag: release.tag_name.trim().to_string(),
             asset: asset.clone(),
+            assets: assets.to_vec(),
         }
     })
 }
@@ -1123,7 +1117,11 @@ fn update_downloaded_github_addon(
             &extracted.folders,
             agree,
         )?;
-        let managed_folders = plan.replaced;
+        let moved = resolved
+            .package
+            .moved_to_own_zips(&plan.replaced, &extracted.folders);
+        let mut managed_folders = plan.replaced;
+        managed_folders.retain(|folder| !moved.contains(folder));
         // A package that would replace "Not linked" folders nobody agreed to changes nothing.
         let held = !plan.not_linked.is_empty();
 
@@ -3940,15 +3938,17 @@ games = ["forever"]
     }
 
     fn released_repo(owner: &str, repo: &str, tag: &str, asset: &str) -> super::GithubResolvedRepo {
+        let asset = lemonup_core::github_release::ReleaseAsset {
+            name: asset.to_string(),
+            download_url: format!(
+                "https://github.com/{owner}/{repo}/releases/download/{tag}/{asset}"
+            ),
+        };
         super::GithubResolvedRepo {
             package: super::GithubPackage::Release {
                 tag: tag.to_string(),
-                asset: lemonup_core::github_release::ReleaseAsset {
-                    name: asset.to_string(),
-                    download_url: format!(
-                        "https://github.com/{owner}/{repo}/releases/download/{tag}/{asset}"
-                    ),
-                },
+                assets: vec![asset.clone()],
+                asset,
             },
             ..resolved_repo(owner, repo)
         }
@@ -4025,32 +4025,53 @@ games = ["forever"]
     }
 
     #[test]
-    fn an_update_never_moves_to_a_main_zip_that_would_drop_the_copy_s_folders() {
-        let assets = ["Foo-2.0.zip", "Foo_Config-2.0.zip"].map(|name| {
-            lemonup_core::github_release::ReleaseAsset {
-                name: name.to_string(),
-                download_url: format!("https://github.com/o/Foo/releases/download/v2.0/{name}"),
-            }
+    fn an_update_leaves_a_folder_in_place_that_moved_to_a_zip_of_its_own() {
+        let temp = tempdir().expect("tempdir");
+        let addon_dir = forever_addon_dir(temp.path());
+        let mut database = StateDatabase::open(temp.path().join("state.sqlite")).expect("open db");
+        let toc = |name: &str| format!("## Title: {name}\n");
+        let (foo, config, old) = (toc("Foo"), toc("Foo_Config"), toc("Foo_Old"));
+        install_downloaded_github_addon(
+            &mut database,
+            &addon_dir,
+            &released_repo("o", "Foo", "v1.0", "Foo-1.0.zip"),
+            &build_zip(&[
+                ("Foo/Foo.toc", &foo),
+                ("Foo_Config/Foo_Config.toc", &config),
+                ("Foo_Old/Foo_Old.toc", &old),
+            ]),
+            false,
+            &[],
+        )
+        .expect("install");
+        let tracked = database.list_addons().expect("list").remove(0);
+        assert_eq!(tracked.owned_folders.len(), 2);
+
+        // Foo_Config has a zip of its own now, and Foo_Old is gone.
+        let mut release = released_repo("o", "Foo", "v2.0", "Foo-2.0.zip");
+        let super::GithubPackage::Release { assets, .. } = &mut release.package else {
+            panic!("expected a release package");
+        };
+        assets.push(lemonup_core::github_release::ReleaseAsset {
+            name: "Foo_Config-2.0.zip".to_string(),
+            download_url: String::new(),
         });
-        let name = |addon: Option<&AddonRecord>| super::main_zip_name("Foo", addon, &assets);
-        assert_eq!(name(None), Some("Foo"), "a new install");
-
-        let mut addon = AddonRecord::new("Foo", "Foo", SourceKind::GitHub);
-        assert_eq!(name(Some(&addon)), None, "an old copy from the source");
-        addon.release_tag = Some("v1.0".to_string());
-        assert_eq!(name(Some(&addon)), Some("Foo"), "a copy from a release");
-        addon.set_managed_owned_folders(vec![super::OwnedFolder {
-            name: "Foo_Libs".to_string(),
-        }]);
-        assert_eq!(name(Some(&addon)), Some("Foo"), "a folder without a zip");
-        addon.set_managed_owned_folders(vec![super::OwnedFolder {
-            name: "Foo_Config".to_string(),
-        }]);
-        assert_eq!(name(Some(&addon)), None, "a folder with a zip of its own");
-
-        addon.set_managed_owned_folders(Vec::new());
-        addon.git_commit = Some("0f4d2e4b6123456789".to_string());
-        assert_eq!(name(Some(&addon)), None, "a copy from the source");
+        update_downloaded_github_addon(
+            &mut database,
+            &addon_dir,
+            &tracked,
+            &release,
+            &build_zip(&[("Foo/Foo.toc", &foo), ("Foo/new.lua", "-- v2")]),
+            crate::update_targets::ReplaceNotLinked::NONE,
+            false,
+        )
+        .expect("update");
+        assert!(addon_dir.join("Foo").join("new.lua").exists());
+        assert!(addon_dir.join("Foo_Config").join("Foo_Config.toc").exists());
+        assert!(!addon_dir.join("Foo_Old").exists());
+        let updated = database.list_addons().expect("list").remove(0);
+        assert_eq!(updated.release_tag.as_deref(), Some("v2.0"));
+        assert!(updated.owned_folders.is_empty());
     }
 
     #[test]
