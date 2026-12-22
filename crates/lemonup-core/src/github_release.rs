@@ -18,6 +18,9 @@
 //!    says another game are set aside. A zip without a game in its name is Retail's when a zip
 //!    beside it names another game than Retail, so a Classic game sets it aside then too.
 //!
+//! Where several zips are left, the one named after the repo is the addon and the others are
+//! extras: polestar ships `Polestar-0.5.1.zip` beside `Polestar_Recorder-0.5.1.zip`.
+//!
 //! Otherwise, or with several zips and none of them for this game, the caller installs the
 //! source zipball as before.
 //!
@@ -76,8 +79,10 @@ pub fn release_json_asset(assets: &[ReleaseAsset]) -> Option<&ReleaseAsset> {
         .find(|asset| asset.name.eq_ignore_ascii_case(RELEASE_JSON_NAME))
 }
 
-/// The release zip to install for `flavor`, or `None` to install the source zipball.
+/// The release zip of the repository `repo` to install for `flavor`, or `None` to install the
+/// source zipball.
 pub fn choose_release_asset<'a>(
+    repo: &str,
     flavor: GameFlavor,
     assets: &'a [ReleaseAsset],
     release_json: Option<&ReleaseJson>,
@@ -118,7 +123,7 @@ pub fn choose_release_asset<'a>(
         // Check unlisted zips by filename suffix before falling back to a lower tier (such as
         // mainline for Forever): some packager setups attach a `-forever.zip` without listing
         // it in `release.json`. Zips listed in `release.json` keep their metadata flavor.
-        let mut matching = packaged.iter().copied().filter(|asset| {
+        let matching = packaged.iter().copied().filter(|asset| {
             !listed
                 .iter()
                 .any(|(_, described)| described.name == asset.name)
@@ -126,8 +131,8 @@ pub fn choose_release_asset<'a>(
                     .names
                     .contains(&name_flavor_suffix(&asset.name).unwrap_or(""))
         });
-        if let (Some(only), None) = (matching.next(), matching.next()) {
-            return Some(only);
+        if let Some(asset) = only_or_main_zip(repo, matching) {
+            return Some(asset);
         }
     }
 
@@ -144,17 +149,57 @@ pub fn choose_release_asset<'a>(
     let a_zip_names_another_game = zips.iter().any(|asset| {
         named_game(&asset.name).is_some_and(|suffix| !MAINLINE.names.contains(&suffix))
     });
-    let mut left = packaged
+    let left = packaged
         .iter()
         .copied()
         .filter(|asset| match name_flavor_suffix(&asset.name) {
             Some(suffix) => family_names(flavor).any(|name| name == suffix),
             None => loads_mainline || !a_zip_names_another_game,
         });
-    match (left.next(), left.next()) {
-        (Some(only), None) => Some(only),
+    only_or_main_zip(repo, left)
+}
+
+/// The only zip in `zips`, or with several the only one named after `repo`.
+fn only_or_main_zip<'a>(
+    repo: &str,
+    zips: impl Iterator<Item = &'a ReleaseAsset>,
+) -> Option<&'a ReleaseAsset> {
+    let zips = zips.collect::<Vec<_>>();
+    if let [only] = zips[..] {
+        return Some(only);
+    }
+    let mut named = zips
+        .into_iter()
+        .filter(|asset| is_named_after_repo(&asset.name, repo));
+    match (named.next(), named.next()) {
+        (Some(main), None) => Some(main),
         _ => None,
     }
+}
+
+/// Whether a zip's name is the repo's name, ignoring case, with nothing after it but a version
+/// and a game: `Polestar-0.5.1.zip` and `Polestar-forever.zip` for `polestar`, but not
+/// `Polestar_Recorder-0.5.1.zip` or `Polestar-0.5.1-Recorder.zip`.
+fn is_named_after_repo(name: &str, repo: &str) -> bool {
+    let Some(stem) = zip_stem(name) else {
+        return false;
+    };
+    let stem = match name_flavor_suffix(name) {
+        Some(suffix) => &stem[..stem.len() - suffix.len() - 1],
+        None => stem,
+    };
+    let stem = stem.to_ascii_lowercase();
+    let Some(rest) = stem.strip_prefix(&repo.to_ascii_lowercase()) else {
+        return false;
+    };
+    let Some(version) = rest.strip_prefix(['-', '_']) else {
+        return rest.is_empty();
+    };
+    version.split(['-', '_']).all(|part| {
+        part.strip_prefix('v')
+            .unwrap_or(part)
+            .starts_with(|first: char| first.is_ascii_digit())
+    })
 }
 
 /// The best zip in `listed` matching `tier`, preferring a zip with its libraries (`nolib: false`).
@@ -322,8 +367,88 @@ mod tests {
         names: &[&str],
         release_json: Option<&ReleaseJson>,
     ) -> Option<String> {
+        chosen_in("another-name", flavor, names, release_json)
+    }
+
+    fn chosen_in(
+        repo: &str,
+        flavor: GameFlavor,
+        names: &[&str],
+        release_json: Option<&ReleaseJson>,
+    ) -> Option<String> {
         let assets = assets(names);
-        choose_release_asset(flavor, &assets, release_json).map(|asset| asset.name.clone())
+        choose_release_asset(repo, flavor, &assets, release_json).map(|asset| asset.name.clone())
+    }
+
+    #[test]
+    fn with_several_zips_left_the_one_named_after_the_repo_is_the_addon() {
+        // Polestar's release files.
+        let names = [
+            "Polestar-0.5.1.zip",
+            "Polestar_Recorder-0.5.1.zip",
+            "SHA256SUMS",
+        ];
+        for flavor in GameFlavor::ALL {
+            assert_eq!(
+                chosen_in("polestar", flavor, &names, None).as_deref(),
+                Some("Polestar-0.5.1.zip"),
+                "{flavor:?}"
+            );
+        }
+        for main in [
+            "Foo.zip",
+            "foo-v1.0.zip",
+            "Foo_1.0.zip",
+            "Foo-v1.0-2.zip",
+            "Foo-2026-12-01.zip",
+        ] {
+            assert_eq!(
+                chosen_in(
+                    "Foo",
+                    GameFlavor::Retail,
+                    &["Foo_Config-1.0.zip", main],
+                    None
+                )
+                .as_deref(),
+                Some(main)
+            );
+        }
+    }
+
+    #[test]
+    fn the_game_s_zip_named_after_the_repo_wins_over_its_extras_and_other_games() {
+        let names = [
+            "Foo-1.0-forever.zip",
+            "Foo_Config-1.0-forever.zip",
+            "Foo-1.0-retail.zip",
+            "Foo_Config-1.0-retail.zip",
+        ];
+        assert_eq!(
+            chosen_in("foo", GameFlavor::Forever, &names, None).as_deref(),
+            Some("Foo-1.0-forever.zip")
+        );
+        assert_eq!(
+            chosen_in("foo", GameFlavor::Retail, &names, None).as_deref(),
+            Some("Foo-1.0-retail.zip")
+        );
+        assert_eq!(chosen_in("foo", GameFlavor::Mists, &names, None), None);
+    }
+
+    #[test]
+    fn several_zips_without_one_clear_main_zip_mean_the_source() {
+        for names in [
+            // None is named after the repo.
+            ["Foo_Core-1.0.zip", "Foo_Config-1.0.zip"],
+            ["Foobar-1.0.zip", "Foo-1.0-Config.zip"],
+            // Both are.
+            ["Foo-1.0.zip", "Foo-1.1.zip"],
+        ] {
+            assert_eq!(
+                chosen_in("Foo", GameFlavor::Retail, &names, None),
+                None,
+                "{names:?}"
+            );
+        }
     }
 
     /// `release.json` of BigWigs v427.9, as published.

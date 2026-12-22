@@ -2177,6 +2177,7 @@ fn the_key_value_lines_keep_other_for_kinds_a_lookup_never_ends_in() {
     use crate::source_error::SourceErrorKind;
     for kind in [
         SourceErrorKind::WrongRepository,
+        SourceErrorKind::NoAddonFound,
         SourceErrorKind::FoldersInTheWay,
         SourceErrorKind::FoldersOfLinkedAddon,
         SourceErrorKind::Other,

@@ -12678,6 +12678,11 @@ mod tests {
             source_error_advice(SourceErrorKind::WrongRepository, "GitHub", None),
             "The repository may have a new owner. LemonUp won't install it until its list is updated."
         );
+        assert_eq!(
+            source_error_advice(SourceErrorKind::NoAddonFound, "GitHub", None),
+            "LemonUp found no addon it can install in that GitHub repository. Check the addon's \
+             page for another way to install it."
+        );
 
         let mut app = app_for_tests(ShellMode::Dashboard);
         app.apply(AppAction::SetDetailMode(DetailMode::Search));

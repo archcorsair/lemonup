@@ -691,6 +691,7 @@ pub(crate) fn error_kind_key(kind: SourceErrorKind) -> &'static str {
         SourceErrorKind::NotFound => "not_found",
         SourceErrorKind::SlowDown => "slow_down",
         SourceErrorKind::WrongRepository => "wrong_repository",
+        SourceErrorKind::NoAddonFound => "no_addon_found",
         SourceErrorKind::FoldersInTheWay => "folders_in_the_way",
         SourceErrorKind::FoldersOfLinkedAddon => "folders_of_linked_addon",
         SourceErrorKind::Other => "other",

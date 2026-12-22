@@ -542,6 +542,7 @@ pub(crate) fn target_plain_line(target: &FindTarget) -> String {
 fn problem_name(kind: SourceErrorKind) -> &'static str {
     match kind {
         SourceErrorKind::WrongRepository
+        | SourceErrorKind::NoAddonFound
         | SourceErrorKind::FoldersInTheWay
         | SourceErrorKind::FoldersOfLinkedAddon => "other",
         kind => crate::output::error_kind_key(kind),
