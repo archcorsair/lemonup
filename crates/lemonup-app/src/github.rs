@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use crate::install_run::{Applied, InstalledPackage, PreparedInstall};
 use crate::source_error::{SourceError, SourceErrorKind};
 use lemonup_core::github_release::{
-    ReleaseAsset, ReleaseJson, choose_release_asset, folders_moved_to_own_zips, main_zip_name,
+    ReleaseAsset, ReleaseJson, choose_release_asset, folders_maybe_in_other_zips, main_zip_name,
     release_json_asset,
 };
 use lemonup_core::known_addons::{KnownAddon, KnownSource, find_known_github_repo, known_addons};
@@ -107,10 +107,15 @@ struct GithubResolvedRepo {
 
 impl GithubResolvedRepo {
     /// The folders of `owned` that an update to the package, which holds `package_folders`, must
-    /// leave in place: they moved to a zip of their own, so they are separate addons now. Other
+    /// leave in place: they may have moved to another zip of the release. Without such a zip, the
     /// folders the package lacks are gone from the addon and are removed.
-    fn moved_to_own_zips(&self, owned: &[String], package_folders: &[String]) -> Vec<String> {
-        folders_moved_to_own_zips(owned, package_folders, &self.release_assets)
+    fn maybe_in_other_zips(&self, owned: &[String], package_folders: &[String]) -> Vec<String> {
+        folders_maybe_in_other_zips(
+            &self.metadata.repo,
+            owned,
+            package_folders,
+            &self.release_assets,
+        )
     }
 }
 
@@ -822,7 +827,7 @@ async fn fetch_github_release_package(
         None => None,
     };
     let package = release_package(
-        main_zip_name(linked_name, tracked, &assets),
+        main_zip_name(linked_name, tracked),
         &release,
         &assets,
         flavor,
@@ -1117,9 +1122,9 @@ fn update_downloaded_github_addon(
             &extracted.folders,
             agree,
         )?;
-        let moved = resolved.moved_to_own_zips(&plan.replaced, &extracted.folders);
+        let left_in_place = resolved.maybe_in_other_zips(&plan.replaced, &extracted.folders);
         let mut managed_folders = plan.replaced;
-        managed_folders.retain(|folder| !moved.contains(folder));
+        managed_folders.retain(|folder| !left_in_place.contains(folder));
         // A package that would replace "Not linked" folders nobody agreed to changes nothing.
         let held = !plan.not_linked.is_empty();
 
@@ -4029,12 +4034,13 @@ games = ["forever"]
     }
 
     /// Installs Foo, Foo_Config and Foo_Old from `first`, then updates to `second`, which holds
-    /// only Foo and whose release has a zip of its own for Foo_Config. Returns the updated copy.
-    fn update_after_foo_config_moved_out(
+    /// only Foo and whose release has `zips`. Returns the updated copy and the folders in AddOns.
+    fn update_to_a_package_with_only_foo(
         first: super::GithubPackage,
         second: super::GithubPackage,
+        zips: &[&str],
         wrapper: &str,
-    ) -> AddonRecord {
+    ) -> (AddonRecord, Vec<String>) {
         let temp = tempdir().expect("tempdir");
         let addon_dir = forever_addon_dir(temp.path());
         let mut database = StateDatabase::open(temp.path().join("state.sqlite")).expect("open db");
@@ -4077,7 +4083,7 @@ games = ["forever"]
             &tracked,
             &super::GithubResolvedRepo {
                 package: second,
-                release_assets: ["Foo-2.0.zip", "Foo_Config-2.0.zip"].map(asset).to_vec(),
+                release_assets: zips.iter().copied().map(asset).collect(),
                 ..resolved_repo("o", "Foo")
             },
             &zip(&[("Foo/Foo.toc", &foo), ("Foo/new.lua", "-- v2")]),
@@ -4086,11 +4092,20 @@ games = ["forever"]
         )
         .expect("update");
         assert!(addon_dir.join("Foo").join("new.lua").exists());
-        assert!(addon_dir.join("Foo_Config").join("Foo_Config.toc").exists());
-        assert!(!addon_dir.join("Foo_Old").exists());
         let updated = database.list_addons().expect("list").remove(0);
         assert!(updated.owned_folders.is_empty());
-        updated
+        let mut folders = std::fs::read_dir(&addon_dir)
+            .expect("read")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .into_string()
+                    .expect("name")
+            })
+            .collect::<Vec<_>>();
+        folders.sort();
+        (updated, folders)
     }
 
     fn asset(name: &str) -> lemonup_core::github_release::ReleaseAsset {
@@ -4101,28 +4116,43 @@ games = ["forever"]
     }
 
     #[test]
-    fn an_update_leaves_a_folder_in_place_that_moved_to_a_zip_of_its_own() {
+    fn an_update_leaves_folders_in_place_that_may_be_in_another_zip_now() {
         let release = |tag: &str, zip: &str| released_repo("o", "Foo", tag, zip).package;
-        let updated = update_after_foo_config_moved_out(
-            release("v1.0", "Foo-1.0.zip"),
-            release("v2.0", "Foo-2.0.zip"),
-            "",
-        );
-        assert_eq!(updated.release_tag.as_deref(), Some("v2.0"));
-    }
-
-    #[test]
-    fn a_source_update_leaves_a_folder_in_place_that_moved_to_a_zip_of_its_own() {
         let source = |head_sha: &str| super::GithubPackage::Source {
             head_sha: head_sha.to_string(),
         };
-        let updated = update_after_foo_config_moved_out(
-            source("aaaaaaa1111111"),
-            source("bbbbbbb2222222"),
-            "o-Foo-1/",
+        for extra in ["Foo_Config-2.0.zip", "Foo_Modules-2.0.zip"] {
+            let zips = ["Foo-2.0.zip", extra];
+            let (updated, folders) = update_to_a_package_with_only_foo(
+                release("v1.0", "Foo-1.0.zip"),
+                release("v2.0", "Foo-2.0.zip"),
+                &zips,
+                "",
+            );
+            assert_eq!(updated.release_tag.as_deref(), Some("v2.0"));
+            assert_eq!(folders, ["Foo", "Foo_Config", "Foo_Old"], "{extra}");
+
+            let (updated, folders) = update_to_a_package_with_only_foo(
+                source("aaaaaaa1111111"),
+                source("bbbbbbb2222222"),
+                &zips,
+                "o-Foo-1/",
+            );
+            assert_eq!(updated.git_commit.as_deref(), Some("bbbbbbb2222222"));
+            assert_eq!(folders, ["Foo", "Foo_Config", "Foo_Old"], "{extra}");
+        }
+    }
+
+    #[test]
+    fn an_update_removes_the_folders_no_zip_of_the_release_can_hold() {
+        let release = |tag: &str, zip: &str| released_repo("o", "Foo", tag, zip).package;
+        let (_, folders) = update_to_a_package_with_only_foo(
+            release("v1.0", "Foo-1.0.zip"),
+            release("v2.0", "Foo-2.0.zip"),
+            &["Foo-2.0.zip", "Foo-2.0-nolib.zip"],
+            "",
         );
-        assert_eq!(updated.release_tag, None);
-        assert_eq!(updated.git_commit.as_deref(), Some("bbbbbbb2222222"));
+        assert_eq!(folders, ["Foo"]);
     }
 
     #[test]
