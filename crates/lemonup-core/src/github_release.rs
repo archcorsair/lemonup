@@ -272,10 +272,10 @@ fn only_the_repo_s_addons(zips: &[&ReleaseAsset], repo: &str) -> bool {
 }
 
 /// Whether a zip's version says which game it is for, or may: `1.0+classic`, a client that private
-/// servers run (`335`, `3.3.5a`), or an interface number (`1.0-11508`). When every zip of the
-/// release has the version (`is_the_release_s`), other numbers in it are the addon's own.
-/// Otherwise only a plain version (`1.0`, `v1.0-RC1`) is: `3.3.5` and the last part of
-/// `1.0-1.15.8` can be a game's.
+/// servers run (`335`, `3.3.5a`), an interface number (`1.0-11508`), or a second version
+/// (`2.4.3-1.0`, `1.0-1.15.8`). When every zip of the release has the version
+/// (`is_the_release_s`), other numbers in it are the addon's own (`3.3.5`, `1.0-2`). Otherwise only
+/// a plain version is (`1.0`, `v1.0-RC1`).
 fn version_may_say_a_game(version: &str, is_the_release_s: bool) -> bool {
     const CLIENTS: &[&str] = &["1.12", "1.12.1", "2.4.3", "3.3.5", "4.3.4", "5.4.8"];
     const CLIENT_LABELS: &[&str] = &[
@@ -290,14 +290,23 @@ fn version_may_say_a_game(version: &str, is_the_release_s: bool) -> bool {
         || version
             .split(['-', '_', '+'])
             .any(|part| CLIENT_LABELS.contains(&part) || is_interface(part));
-    if says_a_game || is_the_release_s {
-        return says_a_game;
+    if says_a_game {
+        return true;
     }
-    let mut numbers = version
+    let numbers = version
         .split(['-', '_', '+'])
-        .filter(|part| !is_pre_release(part));
-    let number = numbers.next().unwrap_or("");
-    numbers.next().is_some() || (number.len() > 2 && is_whole(number)) || CLIENTS.contains(&number)
+        .filter(|part| !is_pre_release(part))
+        .collect::<Vec<_>>();
+    let is_client = |part: &&str| CLIENTS.contains(part);
+    match numbers[..] {
+        [_] if is_the_release_s => false,
+        [number] => (number.len() > 2 && is_whole(number)) || is_client(&number),
+        _ if is_the_release_s => {
+            numbers.iter().any(is_client)
+                || numbers.iter().filter(|part| part.contains('.')).count() > 1
+        }
+        _ => true,
+    }
 }
 
 /// Whether a zip's name is `addon` (a repo or an addon folder), ignoring case, with nothing after
@@ -767,6 +776,10 @@ mod tests {
             ["Foo-2.0-11508.zip", "Foo_Config-2.0-11508.zip"],
             ["Foo-2.0_120105.zip", "Foo_Config-2.0_120105.zip"],
             ["Foo-2.4.3-1.0.zip", "Foo_Config-1.0.zip"],
+            ["Foo-2.4.3-1.0.zip", "Foo_Config-2.4.3-1.0.zip"],
+            ["Foo-1.0-2.4.3.zip", "Foo_Config-1.0-2.4.3.zip"],
+            ["Foo-3-2.4.3.zip", "Foo_Config-3-2.4.3.zip"],
+            ["Foo-2.0+1.15.8.zip", "Foo_Config-2.0+1.15.8.zip"],
             ["Foo-1.0+classic.zip", "Foo_Config-1.0.zip"],
             ["Foo-1.0classic.zip", "Foo_Config-1.0classic.zip"],
             ["Foo-1.0+sod.zip", "Foo_Config-1.0.zip"],
@@ -785,6 +798,7 @@ mod tests {
             ["Foo-v3.3.5.zip", "Foo_Config-1.0.zip"],
             ["Foo-1.0.zip", "Foo_Camera-1.0.zip"],
             ["Foo-1.0+2.zip", "Foo_Config-1.0+2.zip"],
+            ["Foo-1.0-beta.2.zip", "Foo_Config-1.0-beta.2.zip"],
             ["Foo-12.zip", "Foo_Config-3.zip"],
             ["Foo-1.2-beta.zip", "Foo_Config-1.0.zip"],
         ] {
