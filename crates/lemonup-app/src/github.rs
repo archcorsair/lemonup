@@ -101,8 +101,11 @@ struct GithubRepoMetadata {
 struct GithubResolvedRepo {
     metadata: GithubRepoMetadata,
     package: GithubPackage,
-    /// Every file of the latest release, also when the package is the source.
-    release_assets: Vec<ReleaseAsset>,
+    /// The repository's name in the link, which the package was picked with. GitHub's own name
+    /// for it (`metadata.repo`) differs after a rename.
+    linked_name: String,
+    /// The files of the latest release beside the package: all of them when it is the source.
+    other_assets: Vec<ReleaseAsset>,
 }
 
 impl GithubResolvedRepo {
@@ -111,10 +114,10 @@ impl GithubResolvedRepo {
     /// folders the package lacks are gone from the addon and are removed.
     fn maybe_in_other_zips(&self, owned: &[String], package_folders: &[String]) -> Vec<String> {
         folders_maybe_in_other_zips(
-            &self.metadata.repo,
+            &self.linked_name,
             owned,
             package_folders,
-            &self.release_assets,
+            &self.other_assets,
         )
     }
 }
@@ -734,7 +737,7 @@ async fn fetch_github_repo(
         owner: metadata.owner.clone(),
         repo: metadata.repo.clone(),
     };
-    let (package, release_assets) =
+    let (package, other_assets) =
         fetch_github_release_package(client, &release_repo, &repo.repo, tracked, flavor).await?;
     let package = match package {
         Some(package) => package,
@@ -745,7 +748,8 @@ async fn fetch_github_repo(
     Ok(GithubResolvedRepo {
         metadata,
         package,
-        release_assets,
+        linked_name: repo.repo.clone(),
+        other_assets,
     })
 }
 
@@ -789,8 +793,8 @@ fn check_known_repository(
 }
 
 /// The latest release's zip for `flavor`, or `None` when the repo has no release (drafts and
-/// prereleases are never the latest) or none of its zips fits the game, and every file of that
-/// release.
+/// prereleases are never the latest) or none of its zips fits the game, and the
+/// release's other files.
 ///
 /// `linked_name` and `tracked` settle which of several zips it is (see [`main_zip_name`]).
 async fn fetch_github_release_package(
@@ -827,13 +831,25 @@ async fn fetch_github_release_package(
         None => None,
     };
     let package = release_package(
-        main_zip_name(linked_name, tracked),
+        main_zip_name(linked_name, tracked, &assets),
         &release,
         &assets,
         flavor,
         release_json.as_ref(),
     );
-    Ok((package, assets))
+    let other_assets = assets_beside(package.as_ref(), assets);
+    Ok((package, other_assets))
+}
+
+/// `assets` without the zip `package` installs.
+fn assets_beside(
+    package: Option<&GithubPackage>,
+    mut assets: Vec<ReleaseAsset>,
+) -> Vec<ReleaseAsset> {
+    if let Some(GithubPackage::Release { asset, .. }) = package {
+        assets.retain(|other| other.name != asset.name);
+    }
+    assets
 }
 
 /// The release's `release.json` from its download. A failed download fails the check or update,
@@ -2539,7 +2555,8 @@ games = ["forever"]
             package: super::GithubPackage::Source {
                 head_sha: "abcdef0123456789".to_string(),
             },
-            release_assets: Vec::new(),
+            linked_name: "Foo".to_string(),
+            other_assets: Vec::new(),
         };
         let scanned = ScannedAddon {
             name: "AdiBags".to_string(),
@@ -2586,7 +2603,8 @@ games = ["forever"]
             package: super::GithubPackage::Source {
                 head_sha: "364f625cf8c4f2f1c0785ab12da2121e880ec560".to_string(),
             },
-            release_assets: Vec::new(),
+            linked_name: "Foo".to_string(),
+            other_assets: Vec::new(),
         };
         let scanned = ScannedAddon {
             name: "WeakAuras".to_string(),
@@ -2680,7 +2698,8 @@ games = ["forever"]
             package: super::GithubPackage::Source {
                 head_sha: "abcdef0123456789".to_string(),
             },
-            release_assets: Vec::new(),
+            linked_name: "Foo".to_string(),
+            other_assets: Vec::new(),
         };
         let toc = "## Title: AdiBags\n## Version: 1.1.0\n## Interface: 110205\n";
         let bytes = build_zip(&[
@@ -2768,7 +2787,8 @@ games = ["forever"]
             package: super::GithubPackage::Source {
                 head_sha: "abcdef0123456789".to_string(),
             },
-            release_assets: Vec::new(),
+            linked_name: "Foo".to_string(),
+            other_assets: Vec::new(),
         };
         let toc = "## Title: AdiBags\n## Version: 1.1.0\n## Interface: 110205\n";
         let bytes = build_zip(&[
@@ -2881,7 +2901,8 @@ games = ["forever"]
             package: super::GithubPackage::Source {
                 head_sha: "abcdef0123456789".to_string(),
             },
-            release_assets: Vec::new(),
+            linked_name: "Foo".to_string(),
+            other_assets: Vec::new(),
         };
         let bytes = build_zip(&[(
             "wrapper/AdiBags/AdiBags.toc",
@@ -2920,7 +2941,8 @@ games = ["forever"]
             package: super::GithubPackage::Source {
                 head_sha: "10808e8123456789".to_string(),
             },
-            release_assets: Vec::new(),
+            linked_name: repo.to_string(),
+            other_assets: Vec::new(),
         }
     }
 
@@ -3958,7 +3980,7 @@ games = ["forever"]
                 tag: tag.to_string(),
                 asset: asset.clone(),
             },
-            release_assets: vec![asset],
+            other_assets: Vec::new(),
             ..resolved_repo(owner, repo)
         }
     }
@@ -4083,7 +4105,7 @@ games = ["forever"]
             &tracked,
             &super::GithubResolvedRepo {
                 package: second,
-                release_assets: zips.iter().copied().map(asset).collect(),
+                other_assets: zips.iter().copied().map(asset).collect(),
                 ..resolved_repo("o", "Foo")
             },
             &zip(&[("Foo/Foo.toc", &foo), ("Foo/new.lua", "-- v2")]),
@@ -4122,7 +4144,7 @@ games = ["forever"]
             head_sha: head_sha.to_string(),
         };
         for extra in ["Foo_Config-2.0.zip", "Foo_Modules-2.0.zip"] {
-            let zips = ["Foo-2.0.zip", extra];
+            let zips = [extra];
             let (updated, folders) = update_to_a_package_with_only_foo(
                 release("v1.0", "Foo-1.0.zip"),
                 release("v2.0", "Foo-2.0.zip"),
@@ -4144,12 +4166,39 @@ games = ["forever"]
     }
 
     #[test]
+    fn a_renamed_repo_s_other_zips_are_known_by_the_name_in_the_link() {
+        let mut resolved = resolved_repo("o", "FooNext");
+        resolved.linked_name = "Foo".to_string();
+        resolved.other_assets = vec![asset("Foo_Modules-2.0.zip")];
+        assert_eq!(
+            resolved.maybe_in_other_zips(
+                &["FooCore".to_string(), "FooCore_Options".to_string()],
+                &["FooCore".to_string()],
+            ),
+            ["FooCore_Options"]
+        );
+    }
+
+    #[test]
+    fn the_installed_zip_is_not_one_of_the_release_s_other_zips() {
+        let zips = ["Foo_Pack-2.0.zip", "Foo_Config-2.0.zip"]
+            .map(asset)
+            .to_vec();
+        let package = released_repo("o", "Foo", "v2.0", "Foo_Pack-2.0.zip").package;
+        assert_eq!(
+            super::assets_beside(Some(&package), zips.clone()),
+            [asset("Foo_Config-2.0.zip")]
+        );
+        assert_eq!(super::assets_beside(None, zips.clone()), zips);
+    }
+
+    #[test]
     fn an_update_removes_the_folders_no_zip_of_the_release_can_hold() {
         let release = |tag: &str, zip: &str| released_repo("o", "Foo", tag, zip).package;
         let (_, folders) = update_to_a_package_with_only_foo(
             release("v1.0", "Foo-1.0.zip"),
             release("v2.0", "Foo-2.0.zip"),
-            &["Foo-2.0.zip", "Foo-2.0-nolib.zip"],
+            &["Foo-2.0-nolib.zip"],
             "",
         );
         assert_eq!(folders, ["Foo"]);
