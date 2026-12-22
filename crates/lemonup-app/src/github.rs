@@ -114,7 +114,7 @@ impl GithubResolvedRepo {
     /// folders the package lacks are gone from the addon and are removed.
     fn maybe_in_other_zips(&self, owned: &[String], package_folders: &[String]) -> Vec<String> {
         folders_maybe_in_other_zips(
-            &self.linked_name,
+            &[&self.linked_name, &self.metadata.repo],
             owned,
             package_folders,
             &self.other_assets,
@@ -4166,17 +4166,20 @@ games = ["forever"]
     }
 
     #[test]
-    fn a_renamed_repo_s_other_zips_are_known_by_the_name_in_the_link() {
+    fn a_renamed_repo_s_other_zips_are_known_by_its_old_and_new_name() {
         let mut resolved = resolved_repo("o", "FooNext");
         resolved.linked_name = "Foo".to_string();
-        resolved.other_assets = vec![asset("Foo_Modules-2.0.zip")];
-        assert_eq!(
-            resolved.maybe_in_other_zips(
-                &["FooCore".to_string(), "FooCore_Options".to_string()],
-                &["FooCore".to_string()],
-            ),
-            ["FooCore_Options"]
-        );
+        for zip in ["Foo_Modules-2.0.zip", "FooNext_Modules-2.0.zip"] {
+            resolved.other_assets = vec![asset(zip)];
+            assert_eq!(
+                resolved.maybe_in_other_zips(
+                    &["FooCore".to_string(), "FooCore_Options".to_string()],
+                    &["FooCore".to_string()],
+                ),
+                ["FooCore_Options"],
+                "{zip}"
+            );
+        }
     }
 
     #[test]

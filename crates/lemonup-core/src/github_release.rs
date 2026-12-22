@@ -112,16 +112,17 @@ pub fn main_zip_name<'a>(
 
 /// The folders in `owned` that `package_folders` lacks and that may be in `other_assets`, the
 /// release's files beside the package: in a zip named after the folder, or in any extra addon of
-/// `repo` or of an owned folder, because a zip's name doesn't tell every folder it holds
-/// (`Foo_Modules-2.0.zip`). `repo` is the name the package was picked with.
+/// a repo or of an owned folder, because a zip's name doesn't tell every folder it holds
+/// (`Foo_Modules-2.0.zip`). `repos` are the repository's names: in the link and on GitHub, which
+/// differ after a rename.
 pub fn folders_maybe_in_other_zips(
-    repo: &str,
+    repos: &[&str],
     owned: &[String],
     package_folders: &[String],
     other_assets: &[ReleaseAsset],
 ) -> Vec<String> {
     let has_extra_addons = other_assets.iter().any(|asset| {
-        is_extra_addon(&asset.name, repo)
+        repos.iter().any(|repo| is_extra_addon(&asset.name, repo))
             || owned
                 .iter()
                 .any(|folder| is_extra_addon(&asset.name, folder))
@@ -270,23 +271,25 @@ fn only_the_repo_s_addons(zips: &[&ReleaseAsset], repo: &str) -> bool {
     })
 }
 
-/// Whether a zip's version says which game it is for, or may: `1.0+classic`, or a client that
-/// private servers run (`335`, `3.3.5a`). When every zip of the release has the version
-/// (`is_the_release_s`), other numbers in it are the addon's own. Otherwise only a plain version
-/// (`1.0`, `v1.0-RC1`) is: `3.3.5`, `30300` and the last part of `1.0-1.15.8` can be a game's.
+/// Whether a zip's version says which game it is for, or may: `1.0+classic`, a client that private
+/// servers run (`335`, `3.3.5a`), or an interface number (`1.0-11508`). When every zip of the
+/// release has the version (`is_the_release_s`), other numbers in it are the addon's own.
+/// Otherwise only a plain version (`1.0`, `v1.0-RC1`) is: `3.3.5` and the last part of
+/// `1.0-1.15.8` can be a game's.
 fn version_may_say_a_game(version: &str, is_the_release_s: bool) -> bool {
     const CLIENTS: &[&str] = &["1.12", "1.12.1", "2.4.3", "3.3.5", "4.3.4", "5.4.8"];
     const CLIENT_LABELS: &[&str] = &[
-        "1121", "243", "335", "335a", "3.3.5a", "434", "548", "v335a", "v3.3.5a", "11200", "20400",
-        "30300", "40300", "50400",
+        "1121", "243", "335", "335a", "3.3.5a", "434", "548", "v335a", "v3.3.5a",
     ];
+    let is_whole = |part: &str| part.chars().all(|digit| digit.is_ascii_digit());
+    let is_interface = |part: &str| matches!(part.len(), 5 | 6) && is_whole(part);
     let version = version.to_ascii_lowercase();
     let says_a_game = version
         .split(|part: char| !part.is_alphabetic())
         .any(ends_in_a_game)
         || version
             .split(['-', '_', '+'])
-            .any(|part| CLIENT_LABELS.contains(&part));
+            .any(|part| CLIENT_LABELS.contains(&part) || is_interface(part));
     if says_a_game || is_the_release_s {
         return says_a_game;
     }
@@ -294,8 +297,7 @@ fn version_may_say_a_game(version: &str, is_the_release_s: bool) -> bool {
         .split(['-', '_', '+'])
         .filter(|part| !is_pre_release(part));
     let number = numbers.next().unwrap_or("");
-    let is_long_and_whole = number.len() > 2 && number.chars().all(|digit| digit.is_ascii_digit());
-    numbers.next().is_some() || is_long_and_whole || CLIENTS.contains(&number)
+    numbers.next().is_some() || (number.len() > 2 && is_whole(number)) || CLIENTS.contains(&number)
 }
 
 /// Whether a zip's name is `addon` (a repo or an addon folder), ignoring case, with nothing after
@@ -762,6 +764,8 @@ mod tests {
             ["Foo-1.0-1121.zip", "Foo_Config-1.0-1121.zip"],
             ["Foo-1.0-1.15.8.zip", "Foo_Config-1.0.zip"],
             ["Foo-11508.zip", "Foo_Config-1.0.zip"],
+            ["Foo-2.0-11508.zip", "Foo_Config-2.0-11508.zip"],
+            ["Foo-2.0_120105.zip", "Foo_Config-2.0_120105.zip"],
             ["Foo-2.4.3-1.0.zip", "Foo_Config-1.0.zip"],
             ["Foo-1.0+classic.zip", "Foo_Config-1.0.zip"],
             ["Foo-1.0classic.zip", "Foo_Config-1.0classic.zip"],
@@ -796,7 +800,7 @@ mod tests {
         let owned = ["Foo", "Foo_Config", "Foo_Media", "Foo_Old"].map(str::to_string);
         let package = ["Foo", "foo_media"].map(str::to_string);
         let missing = |repo: &str, names: &[&str]| {
-            folders_maybe_in_other_zips(repo, &owned, &package, &assets(names))
+            folders_maybe_in_other_zips(&[repo], &owned, &package, &assets(names))
         };
         for names in [
             ["Foo-2.0.zip", "Foo_Config-2.0.zip"],
@@ -813,7 +817,12 @@ mod tests {
         // Named after the folder, though not an extra addon by its name.
         let owned = ["Foo", "FooClassic", "FooOld"].map(str::to_string);
         assert_eq!(
-            folders_maybe_in_other_zips("Foo", &owned, &package, &assets(&["FooClassic-2.0.zip"])),
+            folders_maybe_in_other_zips(
+                &["Foo"],
+                &owned,
+                &package,
+                &assets(&["FooClassic-2.0.zip"])
+            ),
             ["FooClassic"]
         );
     }
