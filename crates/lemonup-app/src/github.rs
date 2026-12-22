@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use crate::install_run::{Applied, InstalledPackage, PreparedInstall};
 use crate::source_error::{SourceError, SourceErrorKind};
 use lemonup_core::github_release::{
-    ReleaseAsset, ReleaseJson, choose_release_asset, release_json_asset,
+    ReleaseAsset, ReleaseJson, choose_release_asset, is_zip_named_after, release_json_asset,
 };
 use lemonup_core::known_addons::{KnownAddon, KnownSource, find_known_github_repo, known_addons};
 use lemonup_core::{
@@ -254,7 +254,7 @@ pub(crate) async fn install_github_addon_checked(
     let repo = parse_github_repo_url(target)?;
     let client = build_github_client()?;
     let flavor = GameFlavor::for_addons_dir(addon_dir);
-    let resolved = fetch_github_repo(&client, &repo, Some(&repo.repo), flavor).await?;
+    let resolved = fetch_github_repo(&client, &repo, None, flavor).await?;
     let bytes = download_github_package_bytes(&client, &resolved).await?;
     install_downloaded_github_addon(
         state_database,
@@ -278,7 +278,7 @@ pub(crate) async fn prepare_github_install(
     flavor: GameFlavor,
 ) -> Result<PreparedInstall, SourceError> {
     let repo = parse_github_repo_url(&target)?;
-    let resolved = fetch_github_repo(&client, &repo, Some(&repo.repo), flavor).await?;
+    let resolved = fetch_github_repo(&client, &repo, None, flavor).await?;
     let bytes = download_github_package_bytes(&client, &resolved).await?;
     Ok(PreparedInstall::new(bytes, github_package_apply(resolved)))
 }
@@ -333,7 +333,7 @@ pub(crate) async fn fetch_github_remote_version(
         None
     };
     if let Some(package) =
-        fetch_github_release_package(client, &repo, main_zip_name(&repo, addon), flavor).await?
+        fetch_github_release_package(client, &repo, &repo.repo, Some(addon), flavor).await?
     {
         return Ok(GithubRemoteVersion {
             source_url: Some(canonical_github_url(&repo.owner, &repo.repo)),
@@ -366,8 +366,7 @@ pub(crate) async fn prepare_github_update(
     }
 
     let repo = resolve_tracked_github_repo(&tracked)?;
-    let main_zip = main_zip_name(&repo, &tracked);
-    let resolved = fetch_github_repo(&client, &repo, main_zip, flavor).await?;
+    let resolved = fetch_github_repo(&client, &repo, Some(&tracked), flavor).await?;
     let remote_version = Some(resolved.package.remote_version().to_string());
 
     if !force && resolved.package.is_installed(&tracked) {
@@ -698,22 +697,35 @@ pub(crate) fn ensure_github_success(response: Response) -> Result<Response, Sour
     })
 }
 
-/// The repository name that picks its addon's zip among several, for the check and the update of
-/// `addon`: the name in its link, which both read.
+/// The repository name that picks its addon's zip among several in `assets`: `linked_name`, the
+/// name in the link, for a new install. `tracked` is the installed copy a check or an update is
+/// for. Its update removes the folders the new package lacks, so there is no name, and several
+/// zips mean the source, when:
 ///
-/// `None` unless the copy came from a release: one installed from the source stays on it then.
-/// The source may hold folders that the release has in zips of their own, and moving to one zip
-/// would remove them.
-fn main_zip_name<'a>(repo: &'a GithubRepoRef, addon: &AddonRecord) -> Option<&'a str> {
-    addon.installed_release_tag().map(|_| repo.repo.as_str())
+/// - it didn't come from a release: the source may hold folders the main zip lacks;
+/// - one of its folders now has a zip of its own.
+fn main_zip_name<'a>(
+    linked_name: &'a str,
+    tracked: Option<&AddonRecord>,
+    assets: &[ReleaseAsset],
+) -> Option<&'a str> {
+    let would_lose_folders = tracked.is_some_and(|addon| {
+        addon.installed_release_tag().is_none()
+            || addon.owned_folders.iter().any(|owned| {
+                assets
+                    .iter()
+                    .any(|asset| is_zip_named_after(&asset.name, &owned.name))
+            })
+    });
+    (!would_lose_folders).then_some(linked_name)
 }
 
 /// The repo and the package to install for `flavor`: a release zip when one fits, otherwise
-/// the source zipball of the head commit.
+/// the source zipball of the head commit. `tracked` is the copy to update, if there is one.
 async fn fetch_github_repo(
     client: &Client,
     repo: &GithubRepoRef,
-    main_zip: Option<&str>,
+    tracked: Option<&AddonRecord>,
     flavor: GameFlavor,
 ) -> Result<GithubResolvedRepo, SourceError> {
     let metadata = fetch_github_repo_metadata(client, repo).await?;
@@ -729,7 +741,9 @@ async fn fetch_github_repo(
         repo: metadata.repo.clone(),
     };
     let package =
-        match fetch_github_release_package(client, &release_repo, main_zip, flavor).await? {
+        match fetch_github_release_package(client, &release_repo, &repo.repo, tracked, flavor)
+            .await?
+        {
             Some(package) => package,
             None => GithubPackage::Source {
                 head_sha: fetch_github_head_commit(client, &metadata).await?,
@@ -780,11 +794,12 @@ fn check_known_repository(
 /// The latest release's zip for `flavor`, or `None` when the repo has no release (drafts and
 /// prereleases are never the latest) or none of its zips fits the game.
 ///
-/// `main_zip` is the repository name that picks among several zips (see [`main_zip_name`]).
+/// `linked_name` and `tracked` settle which of several zips it is (see [`main_zip_name`]).
 async fn fetch_github_release_package(
     client: &Client,
     repo: &GithubRepoRef,
-    main_zip: Option<&str>,
+    linked_name: &str,
+    tracked: Option<&AddonRecord>,
     flavor: GameFlavor,
 ) -> Result<Option<GithubPackage>, SourceError> {
     crate::source_pause::guard(SourceKind::GitHub)?;
@@ -814,7 +829,7 @@ async fn fetch_github_release_package(
         None => None,
     };
     Ok(release_package(
-        main_zip,
+        main_zip_name(linked_name, tracked, &assets),
         &release,
         &assets,
         flavor,
@@ -4010,15 +4025,32 @@ games = ["forever"]
     }
 
     #[test]
-    fn a_copy_installed_from_the_source_stays_on_it_when_a_release_has_several_zips() {
-        let repo = super::parse_github_repo_url("https://github.com/o/Foo").expect("link");
+    fn an_update_never_moves_to_a_main_zip_that_would_drop_the_copy_s_folders() {
+        let assets = ["Foo-2.0.zip", "Foo_Config-2.0.zip"].map(|name| {
+            lemonup_core::github_release::ReleaseAsset {
+                name: name.to_string(),
+                download_url: format!("https://github.com/o/Foo/releases/download/v2.0/{name}"),
+            }
+        });
+        let name = |addon: Option<&AddonRecord>| super::main_zip_name("Foo", addon, &assets);
+        assert_eq!(name(None), Some("Foo"), "a new install");
+
         let mut addon = AddonRecord::new("Foo", "Foo", SourceKind::GitHub);
-        // Neither a tag nor a commit: an old source install.
-        assert_eq!(super::main_zip_name(&repo, &addon), None);
+        assert_eq!(name(Some(&addon)), None, "an old copy from the source");
         addon.release_tag = Some("v1.0".to_string());
-        assert_eq!(super::main_zip_name(&repo, &addon), Some("Foo"));
+        assert_eq!(name(Some(&addon)), Some("Foo"), "a copy from a release");
+        addon.set_managed_owned_folders(vec![super::OwnedFolder {
+            name: "Foo_Libs".to_string(),
+        }]);
+        assert_eq!(name(Some(&addon)), Some("Foo"), "a folder without a zip");
+        addon.set_managed_owned_folders(vec![super::OwnedFolder {
+            name: "Foo_Config".to_string(),
+        }]);
+        assert_eq!(name(Some(&addon)), None, "a folder with a zip of its own");
+
+        addon.set_managed_owned_folders(Vec::new());
         addon.git_commit = Some("0f4d2e4b6123456789".to_string());
-        assert_eq!(super::main_zip_name(&repo, &addon), None);
+        assert_eq!(name(Some(&addon)), None, "a copy from the source");
     }
 
     #[test]

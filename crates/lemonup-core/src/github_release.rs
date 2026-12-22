@@ -19,7 +19,8 @@
 //!    beside it names another game than Retail, so a Classic game sets it aside then too.
 //!
 //! Where names leave several zips, the one named after the repo is the addon if the release has
-//! only extra addons beside it: polestar ships `Polestar-0.5.1.zip` beside `Polestar_Recorder-0.5.1.zip`.
+//! only extra addons beside it: polestar ships `Polestar-0.5.1.zip` beside
+//! `Polestar_Recorder-0.5.1.zip`.
 //!
 //! Otherwise, or with several zips and none of them for this game, the caller installs the
 //! source zipball as before.
@@ -180,7 +181,7 @@ fn only_or_main_zip<'a>(repo: Option<&str>, zips: &[&'a ReleaseAsset]) -> Option
     let mut named = zips
         .iter()
         .copied()
-        .filter(|asset| is_named_after_repo(&asset.name, repo));
+        .filter(|asset| is_zip_named_after(&asset.name, repo));
     match (named.next(), named.next()) {
         (Some(main), None) => Some(main),
         _ => None,
@@ -192,26 +193,26 @@ fn only_or_main_zip<'a>(repo: Option<&str>, zips: &[&'a ReleaseAsset]) -> Option
 /// another game or another build, so then the repo's name must not pick a zip.
 fn only_the_repo_s_addons(zips: &[&ReleaseAsset], repo: &str) -> bool {
     zips.iter()
-        .all(|asset| is_named_after_repo(&asset.name, repo) || is_extra_addon(&asset.name, repo))
+        .all(|asset| is_zip_named_after(&asset.name, repo) || is_extra_addon(&asset.name, repo))
 }
 
-/// Whether a zip's name is the repo's name, ignoring case, with nothing after it but a version,
-/// a game and `-nolib`: `Polestar-0.5.1.zip` and `Polestar-forever.zip` for `polestar`, but not
-/// `Polestar_Recorder-0.5.1.zip` or `Polestar-0.5.1-Recorder.zip`.
-fn is_named_after_repo(name: &str, repo: &str) -> bool {
-    let is_repo = |stem: &str| {
-        after_repo_name(stem, repo).is_some_and(|rest| name_before_version(rest) == Some(""))
+/// Whether a zip's name is `addon` (a repo or an addon folder), ignoring case, with nothing after
+/// it but a version, a game and `-nolib`: `Polestar-0.5.1.zip` and `Polestar-forever.zip` for
+/// `polestar`, but not `Polestar_Recorder-0.5.1.zip` or `Polestar-0.5.1-Recorder.zip`.
+pub fn is_zip_named_after(name: &str, addon: &str) -> bool {
+    let is_addon = |stem: &str| {
+        after_name(stem, addon).is_some_and(|rest| name_before_version(rest) == Some(""))
     };
-    // The whole name first: the repo's own name can end in a game (`Foo-classic`).
-    zip_stem(name).is_some_and(is_repo) || stem_without_labels(name).is_some_and(is_repo)
+    // The whole name first: the addon's own name can end in a game (`Foo-classic`).
+    zip_stem(name).is_some_and(is_addon) || stem_without_labels(name).is_some_and(is_addon)
 }
 
 /// Whether a zip is an extra addon of the repo, named the way addon folders are: the repo's
-/// name, `_` and a word (`Polestar_Recorder-0.5.1.zip`). A word with a digit or a game in it
+/// name, `_` and a word (`Polestar_Recorder-0.5.1.zip`). A word with a digit or ending in a game
 /// (`Foo_Classic-1.0.zip`, `Foo_335.zip`) may be the repo's own addon for another game.
 fn is_extra_addon(name: &str, repo: &str) -> bool {
     let Some(extra) = stem_without_labels(name)
-        .and_then(|stem| after_repo_name(stem, repo))
+        .and_then(|stem| after_name(stem, repo))
         .and_then(|rest| rest.strip_prefix('_'))
         .and_then(name_before_version)
     else {
@@ -223,26 +224,29 @@ fn is_extra_addon(name: &str, repo: &str) -> bool {
             && word.chars().all(char::is_alphabetic)
             && !KNOWN_FLAVOR_SUFFIXES
                 .iter()
-                .chain(&["anniversary", "bc", "pandaria", "sod"])
+                .chain(&["anniversary", "bc", "crusade", "legion", "pandaria", "sod"])
                 .any(|game| word.ends_with(game))
     })
 }
 
-/// What follows the repo's name at the start of `stem`, ignoring case.
-fn after_repo_name<'a>(stem: &'a str, repo: &str) -> Option<&'a str> {
-    let (start, rest) = stem.split_at_checked(repo.len())?;
-    start.eq_ignore_ascii_case(repo).then_some(rest)
+/// What follows `name` at the start of `stem`, ignoring case.
+fn after_name<'a>(stem: &'a str, name: &str) -> Option<&'a str> {
+    let (start, rest) = stem.split_at_checked(name.len())?;
+    start.eq_ignore_ascii_case(name).then_some(rest)
 }
 
-/// The zip's name without `.zip`, the game it ends in and `-nolib`.
+/// The zip's name without `.zip`, the one game it ends in and `-nolib`. A second game stays: with
+/// `Foo-1.0-wrath-classic.zip` it is unclear which game the zip is for.
 fn stem_without_labels(name: &str) -> Option<&str> {
+    let without = |stem: &'_ str, labels: &[&str]| {
+        labels
+            .iter()
+            .find(|label| ends_with_token(stem, label))
+            .map_or(stem.len(), |label| stem.len() - label.len() - 1)
+    };
     let mut stem = zip_stem(name)?;
-    while let Some(label) = KNOWN_FLAVOR_SUFFIXES
-        .iter()
-        .chain(&["nolib"])
-        .find(|label| ends_with_token(stem, label))
-    {
-        stem = &stem[..stem.len() - label.len() - 1];
+    for labels in [&["nolib"][..], KNOWN_FLAVOR_SUFFIXES, &["nolib"]] {
+        stem = &stem[..without(stem, labels)];
     }
     Some(stem)
 }
@@ -548,6 +552,7 @@ mod tests {
             "Foo-1.0-debug.zip",
             "Foo-Anniversary-1.0.zip",
             "Foo_Anniversary-1.0.zip",
+            "Foo_Burning_Crusade-1.0.zip",
             "Foo-Classic1.15-1.0.zip",
             "Foo-WotLK335-1.0.zip",
             "Foo.3.3.5.zip",
@@ -576,6 +581,28 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_zip_ending_in_two_games_means_the_source() {
+        let names = [
+            "Foo-1.0-wrath-classic.zip",
+            "Foo_Config-1.0-wrath-classic.zip",
+        ];
+        assert_eq!(chosen_in("Foo", GameFlavor::ClassicEra, &names, None), None);
+    }
+
+    #[test]
+    fn forever_s_zip_named_after_the_repo_wins_over_the_only_retail_zip() {
+        let names = [
+            "Foo-1.0-forever.zip",
+            "Foo_Config-1.0-forever.zip",
+            "Foo-1.0-retail.zip",
+        ];
+        assert_eq!(
+            chosen_in("Foo", GameFlavor::Forever, &names, None).as_deref(),
+            Some("Foo-1.0-forever.zip")
+        );
     }
 
     #[test]
