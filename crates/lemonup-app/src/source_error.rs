@@ -29,6 +29,9 @@ pub(crate) enum SourceErrorKind {
     /// vetted (GitHub reports another repository id or another owner): it may
     /// have changed owners, so LemonUp won't install, update or check it.
     WrongRepository,
+    /// What LemonUp downloaded from the GitHub repository has no addon folder where it looks for
+    /// one. Trying again gives the same.
+    NoAddonFound,
     /// Anything else.
     Other,
 }

@@ -604,6 +604,13 @@ mod tests {
                  is updated."
             )
         );
+        assert_eq!(
+            reason(SourceErrorKind::NoAddonFound, SourceKind::GitHub),
+            said(
+                "LemonUp found no addon it can install in that GitHub repository. Check the \
+                 addon's page for another way to install it."
+            )
+        );
         // An addon that isn't there is named as the command was given it: a name, or a link.
         assert_eq!(
             reason(SourceErrorKind::NotFound, SourceKind::Tukui),

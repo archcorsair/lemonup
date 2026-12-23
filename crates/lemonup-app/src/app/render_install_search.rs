@@ -174,6 +174,10 @@ pub(crate) fn source_error_advice(
         SourceErrorKind::WrongRepository => "The repository may have a new owner. LemonUp won't \
                                              install it until its list is updated."
             .to_string(),
+        SourceErrorKind::NoAddonFound => format!(
+            "LemonUp found no addon it can install in that {provider} repository. Check the \
+             addon's page for another way to install it."
+        ),
         SourceErrorKind::Other => "Something went wrong on the way. Try again; if it keeps \
                                    happening, the technical detail helps with a bug report."
             .to_string(),

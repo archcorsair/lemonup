@@ -832,6 +832,7 @@ pub(super) fn check_failed_sentence(
         )],
         Some(
             SourceErrorKind::Other
+            | SourceErrorKind::NoAddonFound
             | SourceErrorKind::FoldersInTheWay
             | SourceErrorKind::FoldersOfLinkedAddon,
         )

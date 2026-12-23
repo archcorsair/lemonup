@@ -306,6 +306,7 @@ fn failure_note(row: &CheckRow, github_token: Option<GithubTokenSource>) -> Opti
                                              update it until its list is updated."
             .to_string(),
         SourceErrorKind::Other
+        | SourceErrorKind::NoAddonFound
         | SourceErrorKind::FoldersInTheWay
         | SourceErrorKind::FoldersOfLinkedAddon => {
             format!("LemonUp couldn't check {name} for a newer version.")
@@ -315,6 +316,7 @@ fn failure_note(row: &CheckRow, github_token: Option<GithubTokenSource>) -> Opti
     let detailed = matches!(
         kind,
         SourceErrorKind::Other
+            | SourceErrorKind::NoAddonFound
             | SourceErrorKind::FoldersInTheWay
             | SourceErrorKind::FoldersOfLinkedAddon
             | SourceErrorKind::WrongRepository
