@@ -1,6 +1,6 @@
 pkgbase = lemonup
 	pkgdesc = Terminal addon manager for World of Warcraft
-	pkgver = 2.11.1
+	pkgver = 2.11.2
 	pkgrel = 1
 	url = https://github.com/archcorsair/lemonup
 	arch = x86_64
@@ -11,7 +11,7 @@ pkgbase = lemonup
 	depends = gcc-libs
 	conflicts = lemonup-bin
 	options = !lto
-	source = lemonup-2.11.1.tar.gz::https://github.com/archcorsair/lemonup/archive/refs/tags/v2.11.1.tar.gz
-	sha256sums = 60b1c4eb9898401a4890c8356d6ee064990d3134960e89bfc05853bc2da3a626
+	source = lemonup-2.11.2.tar.gz::https://github.com/archcorsair/lemonup/archive/refs/tags/v2.11.2.tar.gz
+	sha256sums = a9eeb53dd817afa74b0c83dfc64f6b221496adf4e77453ee55a1d4d4c5e756c1
 
 pkgname = lemonup

@@ -1,5 +1,5 @@
 pkgname=lemonup-bin
-pkgver=2.11.1
+pkgver=2.11.2
 pkgrel=1
 pkgdesc='Terminal addon manager for World of Warcraft'
 arch=('x86_64')
@@ -11,7 +11,7 @@ conflicts=('lemonup')
 options=('!debug')
 source=("lemonup-${pkgver}::https://github.com/archcorsair/lemonup/releases/download/v${pkgver}/lemonup-linux-x64"
         "LICENSE-${pkgver}::https://raw.githubusercontent.com/archcorsair/lemonup/v${pkgver}/license")
-sha256sums=('cf8d20944169abb0247e4d515f7c481d05b01ad72bdfd0730e09131958a6bdec'
+sha256sums=('00a4ffd14b8eab251c43043702664f8cd5c240107bd487c3347d697d0b6acfc0'
             '59fc3a839c3c670e017ee18c7adf72c1a8d8af55a5176e2614e4ce02b3de5afa')
 
 package() {
