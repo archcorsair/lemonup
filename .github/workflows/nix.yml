@@ -51,7 +51,7 @@ jobs:
       # release that has it, checked against the installer's SHA-256. Empty
       # inputs keep the action's default installer and its built-in hash.
       - name: Install Nix
-        uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+        uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
         with:
           install_url: ${{ matrix.system == 'x86_64-darwin' && 'https://releases.nixos.org/nix/nix-2.35.6/install' || '' }}
           install_sha256: ${{ matrix.system == 'x86_64-darwin' && '6f7bf206efb54cd4941fb274930dbc74fdfc16fcb06757ef261c8d7d69cfd60e' || '' }}
@@ -64,7 +64,7 @@ jobs:
       # 26.05 input instead. An empty installCommand keeps the default.
       - name: Set up Cachix
         if: env.CACHIX_AUTH_TOKEN != ''
-        uses: cachix/cachix-action@38b082610b782e7e93e209c35fd730d399dee866 # v17
+        uses: cachix/cachix-action@982fc1dcbd6f7b2fc2fffb14df5755bd482f4a1d # v18.0.0
         with:
           name: lemonup
           authToken: ${{ env.CACHIX_AUTH_TOKEN }}
