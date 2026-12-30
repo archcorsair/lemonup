@@ -24879,14 +24879,14 @@ pick = "A Pick from TukUI."
                 AppMessage::BackgroundTask(AppTaskEvent::BackupFinished(Ok(BackupRunOutcome {
                     backup: made.clone(),
                     pruned_files: Vec::new(),
-                    prune_error: Some("/data/old.zip: permission denied".to_string()),
+                    prune_error: Some("WTF-1.zip: permission denied".to_string()),
                     backups: vec![made.clone()],
                 }))),
             );
             assert_eq!(
                 app.active_detail_status_message(DetailMode::Backup),
                 Some(
-                    "Settings backed up. Couldn't remove an older backup: /data/old.zip: \
+                    "Settings backed up. Couldn't remove an older backup: WTF-1.zip: \
                      permission denied"
                         .to_string()
                 )

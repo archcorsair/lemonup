@@ -171,7 +171,7 @@ pub fn create_wtf_backup(
         &backup.file_name,
         |path| fs::remove_file(path),
     );
-    let backups = list_backups(backup_dir)?;
+    let backups = list_backups(backup_dir).unwrap_or_else(|_| vec![backup.clone()]);
 
     Ok(BackupRunOutcome {
         backup,
@@ -410,9 +410,10 @@ fn render_backup_label(file_name: &str) -> String {
         .unwrap_or_else(|_| file_name.to_string())
 }
 
-/// Removes the oldest backups so `retention` are left, `made` among them whatever its time says:
-/// a clock that was ahead can leave older backups dated after it. Returns the files removed, and
-/// why the first one that couldn't be removed is still there.
+/// Removes all but the newest `retention` backups. `made`, the one this run made, stays even
+/// when older ones are dated after it because the clock was ahead. It stays on top of the
+/// others, so runs that overlap agree on which backups are the newest. Returns the files
+/// removed, and why the first one that couldn't be removed is still there.
 fn prune_backups(
     root: &Path,
     retention: usize,
@@ -427,15 +428,15 @@ fn prune_backups(
     let mut failure = None;
     for entry in backups
         .iter()
+        .skip(retention)
         .filter(|entry| entry.file_name != made)
-        .skip(retention.saturating_sub(1))
     {
         match remove(&entry.path) {
             Ok(()) => deleted.push(entry.file_name.clone()),
             // Another run removed it first.
             Err(error) if error.kind() == ErrorKind::NotFound => {}
             Err(error) => {
-                failure.get_or_insert_with(|| format!("{}: {error}", entry.path.display()));
+                failure.get_or_insert_with(|| format!("{}: {error}", entry.file_name));
             }
         }
     }
@@ -700,8 +701,25 @@ mod tests {
 
         let outcome = create_wtf_backup(&addon_dir, &backup_dir, 2).expect("backup");
         assert!(outcome.backup.path.exists());
-        assert_eq!(outcome.pruned_files, ["WTF-29990101T000000000Z.zip"]);
-        assert_eq!(outcome.backups.len(), 2);
+        assert!(outcome.pruned_files.is_empty());
+        assert_eq!(outcome.backups.len(), 3);
+    }
+
+    #[test]
+    fn overlapping_runs_never_remove_each_others_newest_backup() {
+        let temp = tempdir().expect("tempdir");
+        let [first, second] = ["WTF-20200101T000000000Z.zip", "WTF-20200102T000000000Z.zip"];
+        for name in [first, second] {
+            fs::write(temp.path().join(name), "backup").expect("backup");
+        }
+        // Both runs made their backup before either removes older ones.
+        let removed = |made: &str| {
+            let (removed, error) = prune_backups(temp.path(), 1, made, |_| Ok(()));
+            assert_eq!(error, None);
+            removed
+        };
+        assert!(removed(first).is_empty());
+        assert_eq!(removed(second), [first]);
     }
 
     #[test]
@@ -729,8 +747,7 @@ mod tests {
         });
         // The rest still go, and the one that is left is named.
         assert_eq!(removed, [old]);
-        let stuck = temp.path().join(stuck).display().to_string();
-        assert!(error.expect("says what is left").starts_with(&stuck));
+        assert!(error.expect("says what is left").starts_with(stuck));
         assert!(temp.path().join(made).exists());
     }
 

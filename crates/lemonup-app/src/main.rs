@@ -1527,7 +1527,8 @@ async fn run_import_addons<O: std::io::Write, E: std::io::Write>(
 }
 
 /// The AddOns folder `backup` and `restore-backup` work on, and the profile's settings. Refused
-/// unless the folder is valid and the one the profile is bound to.
+/// unless it is the folder the profile is bound to, and valid but for a game version LemonUp
+/// doesn't know yet.
 fn game_settings_target(
     paths: &AppPaths,
     runtime: &AppRuntime,
@@ -1565,7 +1566,9 @@ fn game_settings_target(
 
     let database = StateDatabase::open(&paths.state_db_file)?;
     if let Some(refusal) = refusal
-        && database.bound_addon_dir()?.is_none()
+        && !database.bound_addon_dir()?.is_some_and(|bound| {
+            lemonup_core::paths::same_addons_folder(&bound, &effective_addon_dir)
+        })
     {
         return Err(Box::new(refusal));
     }
