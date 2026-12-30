@@ -86,7 +86,8 @@ mod tests {
 
     #[test]
     fn every_argument_has_a_description_to_show() {
-        for command in Cli::command().get_subcommands() {
+        let lemonup = Cli::command();
+        for command in lemonup.get_subcommands().chain([&lemonup]) {
             for argument in command.get_arguments() {
                 assert!(
                     argument.get_help().is_some(),

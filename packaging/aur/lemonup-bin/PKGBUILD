@@ -18,7 +18,10 @@ sha256sums=('00a4ffd14b8eab251c43043702664f8cd5c240107bd487c3347d697d0b6acfc0'
 _completions() {
   local shell path
   # 2.11.2 has no such command, and is what this builds until the next release.
-  "$1" completions bash > /dev/null 2>&1 || return 0
+  if ! "$1" completions bash > /dev/null 2>&1; then
+    echo "LemonUp ${pkgver} prints no completions, so none are installed" >&2
+    return 0
+  fi
   while read -r shell path; do
     install -d "${pkgdir}/usr/share/${path%/*}"
     "$1" completions "$shell" > "${pkgdir}/usr/share/${path}"

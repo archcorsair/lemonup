@@ -36,7 +36,7 @@ pub struct Cli {
     /// use the default profile
     #[arg(long, value_name = "PROFILE")]
     pub profile: Option<String>,
-    /// AddOns folder for this run; must be the folder the profile is bound to
+    /// AddOns folder for this run. A profile stays with the first one it uses
     #[arg(long, value_hint = ValueHint::DirPath)]
     pub addon_dir: Option<PathBuf>,
     /// Print one JSON object instead of the readable report
@@ -382,6 +382,15 @@ mod tests {
             assert!(cli.json, "{args:?}");
             assert_eq!(json_refusal(cli.command.as_ref()), None, "{args:?}");
         }
+    }
+
+    #[test]
+    fn json_is_refused_for_completions() {
+        let cli = Cli::try_parse_from(["lemonup", "completions", "zsh", "--json"]).expect("parses");
+        assert_eq!(
+            json_refusal(cli.command.as_ref()).as_deref(),
+            Some("`--json` is not available for `lemonup completions`.")
+        );
     }
 
     #[test]

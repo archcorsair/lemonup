@@ -4969,6 +4969,16 @@ mod addon_dir_binding_tests {
     }
 
     #[test]
+    fn completions_are_printed_before_a_profile_is_opened() {
+        // The start of a run can't be run in a test, so it is read: packages print completions
+        // where there is no home folder to find a profile in.
+        let source = include_str!("main.rs");
+        let run = &source[source.find("async fn run()").expect("the start")..];
+        let printed = run.find("completions::print(").expect("completions");
+        assert!(printed < run.find("ProfileRoots::discover()").expect("the profiles"));
+    }
+
+    #[test]
     fn every_command_with_a_title_ends_its_failure_through_or_failed() {
         // The dispatch can't be run in a test, so it is read: each of these arms hands its
         // result to `or_failed` with the title of its command.
