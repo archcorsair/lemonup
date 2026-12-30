@@ -2,8 +2,10 @@
 
 use std::io::Write;
 
-use clap::{CommandFactory, ValueEnum};
+use clap::builder::PossibleValuesParser;
+use clap::{Command, CommandFactory, ValueEnum};
 use clap_complete::{Generator, Shell, generate};
+use lemonup_core::find::FindSource;
 
 use crate::cli::Cli;
 
@@ -35,9 +37,30 @@ pub fn script(shell: CompletionShell) -> Vec<u8> {
 
 fn written(shell: impl Generator) -> Vec<u8> {
     let mut script = Vec::new();
-    generate(shell, &mut Cli::command(), "lemonup", &mut script);
+    generate(shell, &mut command(), "lemonup", &mut script);
     script
 }
+
+/// The command line a script is made from. The parsers of these two take any case, so clap can't
+/// list what they accept, and a script would offer nothing there.
+fn command() -> Command {
+    Cli::command()
+        .mut_subcommand("find", |find| {
+            find.mut_arg("source", |source| {
+                source.value_parser(PossibleValuesParser::new(
+                    FindSource::ALL.map(FindSource::config_name),
+                ))
+            })
+        })
+        .mut_subcommand("toc", |toc| {
+            toc.mut_arg("field", |field| {
+                field.value_parser(PossibleValuesParser::new(FIELDS))
+            })
+        })
+}
+
+/// The names of `TocField::ALL` as `lemonup toc` writes them.
+const FIELDS: [&str; 3] = ["title", "notes", "category"];
 
 /// Prints the script for `shell`. It is a file for a shell and not a report, so it doesn't go
 /// through `crate::output`: nothing in it is colored, wrapped or turned into JSON.
@@ -53,7 +76,9 @@ pub fn print(shell: CompletionShell, stdout: &mut impl Write) -> std::io::Result
 mod tests {
     use clap::{CommandFactory, ValueEnum};
 
-    use super::{CompletionShell, script};
+    use lemonup_core::TocField;
+
+    use super::{CompletionShell, FIELDS, script};
     use crate::cli::Cli;
 
     fn text(shell: CompletionShell) -> String {
@@ -82,6 +107,35 @@ mod tests {
             .find(|line| line.trim_start().starts_with("...addons: string"))
             .expect("the addons of `check`");
         assert!(addons.ends_with(&format!("# {hint}")), "{addons}");
+    }
+
+    #[test]
+    fn the_sources_of_find_and_the_fields_of_toc_are_offered() {
+        for (shell, sources, fields) in [
+            (
+                CompletionShell::Bash,
+                r#"compgen -W "wago wowinterface tukui""#,
+                "--help title notes category\"",
+            ),
+            (
+                CompletionShell::Zsh,
+                ":LIST:(wago wowinterface tukui)'",
+                ":(title notes category)'",
+            ),
+            (
+                CompletionShell::Nushell,
+                r#"[ "wago" "wowinterface" "tukui" ]"#,
+                r#"[ "title" "notes" "category" ]"#,
+            ),
+        ] {
+            let script = text(shell);
+            assert!(script.contains(sources), "{shell:?}: {script}");
+            assert!(script.contains(fields), "{shell:?}: {script}");
+        }
+        assert_eq!(
+            FIELDS.map(str::to_string),
+            TocField::ALL.map(|field| field.name().to_lowercase())
+        );
     }
 
     #[test]
