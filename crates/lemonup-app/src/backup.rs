@@ -36,7 +36,8 @@ pub struct BackupRunOutcome {
     pub pruned_files: Vec<String>,
     /// Why an older backup past the limit is still there. The new backup is good either way.
     pub prune_error: Option<String>,
-    pub backups: Vec<BackupEntry>,
+    /// Every backup there is now, or `None` when the folder couldn't be read afterwards.
+    pub backups: Option<Vec<BackupEntry>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -171,7 +172,9 @@ pub fn create_wtf_backup(
         &backup.file_name,
         |path| fs::remove_file(path),
     );
-    let backups = list_backups(backup_dir).unwrap_or_else(|_| vec![backup.clone()]);
+    let backups = list_backups(backup_dir)
+        .inspect_err(|error| tracing::warn!(%error, "could not list the WTF backups"))
+        .ok();
 
     Ok(BackupRunOutcome {
         backup,
@@ -196,16 +199,37 @@ pub struct PreUpdateBackupSettings {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PreUpdateBackup {
     Disabled,
-    Created { path: PathBuf },
-    Skipped { minutes_ago: i64 },
+    Created {
+        path: PathBuf,
+        /// Why an older backup past the limit is still there.
+        prune_error: Option<String>,
+    },
+    Skipped {
+        minutes_ago: i64,
+    },
     Warning(String),
 }
 
 impl PreUpdateBackup {
+    fn created(made: BackupRunOutcome) -> Self {
+        Self::Created {
+            path: made.backup.path,
+            prune_error: made.prune_error,
+        }
+    }
+
     /// Short note for the TUI status line; only worth showing when something happened.
     pub fn status_note(&self) -> Option<String> {
         match self {
-            Self::Created { .. } => Some("settings backed up".to_string()),
+            Self::Created {
+                prune_error: None, ..
+            } => Some("settings backed up".to_string()),
+            Self::Created {
+                prune_error: Some(error),
+                ..
+            } => Some(format!(
+                "settings backed up, but couldn't remove an older backup ({error})"
+            )),
             Self::Warning(error) => Some(format!(
                 "couldn't back up your game settings ({error}), the update went ahead"
             )),
@@ -233,14 +257,7 @@ pub fn run_pre_update_backup(
     }
 
     match create_wtf_backup(addon_dir, &settings.backup_dir, settings.retention) {
-        Ok(outcome) => {
-            if let Some(error) = outcome.prune_error {
-                tracing::warn!(%error, "could not remove an older WTF backup");
-            }
-            PreUpdateBackup::Created {
-                path: outcome.backup.path,
-            }
-        }
+        Ok(outcome) => PreUpdateBackup::created(outcome),
         Err(error) => PreUpdateBackup::Warning(error),
     }
 }
@@ -674,7 +691,7 @@ mod tests {
         assert_eq!(list_backups(&backup_dir).expect("list").len(), 8);
 
         let pruned = create_wtf_backup(&addon_dir, &backup_dir, 3).expect("pruning backup");
-        assert_eq!(pruned.backups.len(), 3);
+        assert_eq!(pruned.backups.expect("listed").len(), 3);
         assert_eq!(pruned.pruned_files.len(), 6);
     }
 
@@ -702,7 +719,7 @@ mod tests {
         let outcome = create_wtf_backup(&addon_dir, &backup_dir, 2).expect("backup");
         assert!(outcome.backup.path.exists());
         assert!(outcome.pruned_files.is_empty());
-        assert_eq!(outcome.backups.len(), 3);
+        assert_eq!(outcome.backups.expect("listed").len(), 3);
     }
 
     #[test]
@@ -786,7 +803,7 @@ mod tests {
         fs::write(wtf_dir.join("Config.wtf"), "SET test \"2\"\n").expect("update config");
         let second = create_wtf_backup(&addon_dir, &backup_dir, 1).expect("second backup");
 
-        assert_eq!(second.backups.len(), 1);
+        assert_eq!(second.backups.as_ref().expect("listed").len(), 1);
         assert_eq!(second.pruned_files.len(), 1);
         assert_ne!(first.backup.file_name, second.backup.file_name);
 
@@ -974,11 +991,28 @@ mod tests {
 
         let result = run_pre_update_backup(&settings(true, &backup_dir), &addons, NOW);
 
-        let PreUpdateBackup::Created { path } = &result else {
+        let PreUpdateBackup::Created { path, prune_error } = &result else {
             panic!("expected created, got {result:?}");
         };
         assert!(path.is_file());
+        assert_eq!(*prune_error, None);
         assert_eq!(result.status_note().as_deref(), Some("settings backed up"));
+    }
+
+    #[test]
+    fn pre_update_backup_says_when_an_older_one_could_not_be_removed() {
+        let temp = tempdir().expect("tempdir");
+        let addons = wtf_layout(temp.path());
+        let mut made = create_wtf_backup(&addons, &temp.path().join("backups"), 1).expect("backup");
+        made.prune_error = Some("WTF-1.zip: permission denied".to_string());
+
+        assert_eq!(
+            PreUpdateBackup::created(made).status_note().as_deref(),
+            Some(
+                "settings backed up, but couldn't remove an older backup \
+                 (WTF-1.zip: permission denied)"
+            )
+        );
     }
 
     #[test]

@@ -38,6 +38,10 @@ pub(crate) enum BackupLine {
     Created {
         #[serde(serialize_with = "super::lossy_path_buf")]
         path: PathBuf,
+        /// Why an older backup past the limit is still there. In the JSON it is one of the
+        /// `warnings`.
+        #[serde(skip)]
+        prune_error: Option<String>,
     },
     Skipped {
         minutes_ago: i64,
@@ -57,7 +61,10 @@ impl BackupLine {
         match backup {
             None => Self::NotRun,
             Some(PreUpdateBackup::Disabled) => Self::Disabled,
-            Some(PreUpdateBackup::Created { path }) => Self::Created { path: path.clone() },
+            Some(PreUpdateBackup::Created { path, prune_error }) => Self::Created {
+                path: path.clone(),
+                prune_error: prune_error.clone(),
+            },
             Some(PreUpdateBackup::Skipped { minutes_ago }) => Self::Skipped {
                 minutes_ago: *minutes_ago,
             },
@@ -67,12 +74,17 @@ impl BackupLine {
         }
     }
 
-    /// The warning a failed backup gives. The update goes ahead without one.
+    /// The warning a failed backup gives, or one that left an older backup in place. The
+    /// update goes ahead either way.
     pub(crate) fn warning(&self) -> Option<String> {
         match self {
             Self::Failed { error } => Some(format!(
                 "Couldn't make a backup of your game settings: {error}"
             )),
+            Self::Created {
+                prune_error: Some(error),
+                ..
+            } => Some(format!("Couldn't remove an older backup: {error}")),
             _ => None,
         }
     }
@@ -80,7 +92,7 @@ impl BackupLine {
     /// The line of the readable report, when there is one to show.
     pub(crate) fn text(&self, paint: Paint) -> Option<String> {
         match self {
-            Self::Created { path } => Some(format!(
+            Self::Created { path, .. } => Some(format!(
                 "{} {}",
                 paint.text("Made a backup of your game settings:"),
                 paint.path(path)
@@ -571,6 +583,7 @@ mod tests {
     fn the_backup_is_bold_and_a_link_where_the_terminal_has_links() {
         let backup = BackupLine::Created {
             path: PathBuf::from("/data/backups/retail/WTF-2026-11-22-2140.zip"),
+            prune_error: None,
         };
         assert_eq!(
             backup.text(Paint::terminal()).as_deref(),
@@ -596,6 +609,7 @@ mod tests {
     fn every_outcome_has_its_section_and_the_quiet_ones_only_count() {
         let backup = BackupLine::Created {
             path: PathBuf::from("/data/backups/retail/WTF-2026-11-22-2140.zip"),
+            prune_error: None,
         };
         assert_eq!(
             report(ALL, backup).human(Paint::PLAIN),
@@ -757,8 +771,22 @@ mod tests {
         let line = |backup: BackupLine| report(ALL, backup).human(Paint::PLAIN)[2].clone();
         assert_eq!(
             line(BackupLine::of(Some(&PreUpdateBackup::Created {
-                path: PathBuf::from("/data/WTF.zip")
+                path: PathBuf::from("/data/WTF.zip"),
+                prune_error: None,
             }))),
+            "Made a backup of your game settings: /data/WTF.zip"
+        );
+        // An older backup it couldn't remove is a warning beside that line.
+        let leftover = BackupLine::of(Some(&PreUpdateBackup::Created {
+            path: PathBuf::from("/data/WTF.zip"),
+            prune_error: Some("WTF-1.zip: permission denied".to_string()),
+        }));
+        assert_eq!(
+            leftover.warning().as_deref(),
+            Some("Couldn't remove an older backup: WTF-1.zip: permission denied")
+        );
+        assert_eq!(
+            line(leftover),
             "Made a backup of your game settings: /data/WTF.zip"
         );
         assert_eq!(
@@ -1031,6 +1059,7 @@ mod tests {
     fn the_json_document_lists_every_addon_with_what_held_ones_replace() {
         let backup = BackupLine::Created {
             path: PathBuf::from("/data/backups/retail/WTF-2026-11-22-2140.zip"),
+            prune_error: None,
         };
         assert_eq!(
             json(&report(ALL, backup)),
