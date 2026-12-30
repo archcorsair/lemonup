@@ -119,6 +119,10 @@ Back up your game settings without updating anything, for example from a schedul
 lemonup backup
 ```
 
+It backs up the default game; add `--profile` for another one, such as
+`lemonup --profile forever backup`. By default LemonUp keeps the newest 5 backups of each game and
+removes older ones. Change that number in Settings.
+
 Find where the addons LemonUp didn't install come from (Wago.io, WoWInterface and TukUI), then
 link the exact matches. Linking downloads nothing:
 

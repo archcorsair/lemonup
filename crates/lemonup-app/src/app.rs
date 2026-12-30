@@ -6972,10 +6972,19 @@ impl App {
                     AppAction::TerminalBarFailed,
                 ],
                 AppTaskEvent::BackupFinished(Ok(outcome)) => {
-                    let message = format!(
-                        "Settings backed up · keeping the newest {}",
-                        self.config_pane.draft.backup_retention
-                    );
+                    let (kind, message) = match &outcome.prune_error {
+                        None => (
+                            StatusKind::Done,
+                            format!(
+                                "Settings backed up · keeping the newest {}",
+                                self.config_pane.draft.backup_retention
+                            ),
+                        ),
+                        Some(error) => (
+                            StatusKind::Problem,
+                            format!("Settings backed up. Couldn't remove an older backup: {error}"),
+                        ),
+                    };
                     vec![
                         AppAction::SetBackupPaneState(
                             self.backup_pane
@@ -6984,7 +6993,7 @@ impl App {
                                 .set_in_progress(false),
                         ),
                         AppAction::SetStatus(self.dashboard_status_for(
-                            StatusKind::Done,
+                            kind,
                             DetailMode::Backup,
                             &message,
                         )),
@@ -14895,6 +14904,7 @@ mod tests {
                     made_at: OffsetDateTime::UNIX_EPOCH,
                 },
                 pruned_files: vec!["WTF-20260323T120000Z.zip".to_string()],
+                prune_error: None,
                 backups: vec![BackupEntry {
                     file_name: "WTF-20260324T120000Z.zip".to_string(),
                     path: PathBuf::from("C:\\Temp\\WTF-20260324T120000Z.zip"),
@@ -24869,6 +24879,24 @@ pick = "A Pick from TukUI."
                 AppMessage::BackgroundTask(AppTaskEvent::BackupFinished(Ok(BackupRunOutcome {
                     backup: made.clone(),
                     pruned_files: Vec::new(),
+                    prune_error: Some("/data/old.zip: permission denied".to_string()),
+                    backups: vec![made.clone()],
+                }))),
+            );
+            assert_eq!(
+                app.active_detail_status_message(DetailMode::Backup),
+                Some(
+                    "Settings backed up. Couldn't remove an older backup: /data/old.zip: \
+                     permission denied"
+                        .to_string()
+                )
+            );
+            apply_all(
+                &mut app,
+                AppMessage::BackgroundTask(AppTaskEvent::BackupFinished(Ok(BackupRunOutcome {
+                    backup: made.clone(),
+                    pruned_files: Vec::new(),
+                    prune_error: None,
                     backups: vec![made.clone()],
                 }))),
             );

@@ -34,6 +34,8 @@ pub struct BackupEntry {
 pub struct BackupRunOutcome {
     pub backup: BackupEntry,
     pub pruned_files: Vec<String>,
+    /// Why an older backup past the limit is still there. The new backup is good either way.
+    pub prune_error: Option<String>,
     pub backups: Vec<BackupEntry>,
 }
 
@@ -159,20 +161,22 @@ pub fn create_wtf_backup(
     let wtf_dir = derive_wtf_dir(addon_dir)?;
     fs::create_dir_all(backup_dir).map_err(|error| error.to_string())?;
 
-    let (file_name, archive_path) =
-        write_wtf_archive(&wtf_dir, backup_dir, &client_backup_key(addon_dir))?;
+    let archive_path = write_wtf_archive(&wtf_dir, backup_dir, &client_backup_key(addon_dir))?;
+    let backup = backup_entry_from_path(&archive_path)?;
 
-    let pruned_files = prune_backups(backup_dir, usize::from(retention))?;
+    // The backup is made: trouble with the older ones is told, and never fails it.
+    let (pruned_files, prune_error) = prune_backups(
+        backup_dir,
+        usize::from(retention),
+        &backup.file_name,
+        |path| fs::remove_file(path),
+    );
     let backups = list_backups(backup_dir)?;
-    let backup = backups
-        .iter()
-        .find(|entry| entry.file_name == file_name)
-        .cloned()
-        .ok_or_else(|| format!("backup created but not found at {}", archive_path.display()))?;
 
     Ok(BackupRunOutcome {
         backup,
         pruned_files,
+        prune_error,
         backups,
     })
 }
@@ -229,9 +233,14 @@ pub fn run_pre_update_backup(
     }
 
     match create_wtf_backup(addon_dir, &settings.backup_dir, settings.retention) {
-        Ok(outcome) => PreUpdateBackup::Created {
-            path: outcome.backup.path,
-        },
+        Ok(outcome) => {
+            if let Some(error) = outcome.prune_error {
+                tracing::warn!(%error, "could not remove an older WTF backup");
+            }
+            PreUpdateBackup::Created {
+                path: outcome.backup.path,
+            }
+        }
         Err(error) => PreUpdateBackup::Warning(error),
     }
 }
@@ -401,18 +410,36 @@ fn render_backup_label(file_name: &str) -> String {
         .unwrap_or_else(|_| file_name.to_string())
 }
 
-fn prune_backups(root: &Path, retention: usize) -> Result<Vec<String>, String> {
-    let backups = list_backups(root)?;
-    if backups.len() <= retention {
-        return Ok(Vec::new());
-    }
-
+/// Removes the oldest backups so `retention` are left, `made` among them whatever its time says:
+/// a clock that was ahead can leave older backups dated after it. Returns the files removed, and
+/// why the first one that couldn't be removed is still there.
+fn prune_backups(
+    root: &Path,
+    retention: usize,
+    made: &str,
+    remove: impl Fn(&Path) -> std::io::Result<()>,
+) -> (Vec<String>, Option<String>) {
+    let backups = match list_backups(root) {
+        Ok(backups) => backups,
+        Err(error) => return (Vec::new(), Some(error)),
+    };
     let mut deleted = Vec::new();
-    for entry in backups.iter().skip(retention) {
-        fs::remove_file(&entry.path).map_err(|error| error.to_string())?;
-        deleted.push(entry.file_name.clone());
+    let mut failure = None;
+    for entry in backups
+        .iter()
+        .filter(|entry| entry.file_name != made)
+        .skip(retention.saturating_sub(1))
+    {
+        match remove(&entry.path) {
+            Ok(()) => deleted.push(entry.file_name.clone()),
+            // Another run removed it first.
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => {
+                failure.get_or_insert_with(|| format!("{}: {error}", entry.path.display()));
+            }
+        }
     }
-    Ok(deleted)
+    (deleted, failure)
 }
 
 /// Reserves a unique `WTF-<timestamp>.zip` name by creating its `.part` file.
@@ -449,19 +476,15 @@ fn create_unique_archive_file(
     ))
 }
 
-fn write_wtf_archive(
-    wtf_dir: &Path,
-    backup_dir: &Path,
-    client: &str,
-) -> Result<(String, PathBuf), String> {
-    let (file_name, archive_path, part_path, file) = create_unique_archive_file(backup_dir)?;
+fn write_wtf_archive(wtf_dir: &Path, backup_dir: &Path, client: &str) -> Result<PathBuf, String> {
+    let (_, archive_path, part_path, file) = create_unique_archive_file(backup_dir)?;
     let written = write_wtf_zip(file, wtf_dir, client)
         .and_then(|()| fs::rename(&part_path, &archive_path).map_err(|error| error.to_string()));
     if let Err(error) = written {
         let _ = fs::remove_file(&part_path);
         return Err(error);
     }
-    Ok((file_name, archive_path))
+    Ok(archive_path)
 }
 
 fn write_wtf_zip(file: File, wtf_dir: &Path, client: &str) -> Result<(), String> {
@@ -576,7 +599,7 @@ fn copy_dir_recursively(source: &Path, destination: &Path) -> Result<(), String>
 mod tests {
     use std::fs;
     use std::fs::File;
-    use std::io::Read;
+    use std::io::{ErrorKind, Read};
     use std::path::{Path, PathBuf};
 
     use tempfile::tempdir;
@@ -587,8 +610,8 @@ mod tests {
     use super::{
         BACKUP_TIMESTAMP_FORMAT, PreUpdateBackup, PreUpdateBackupSettings, adopt_legacy_backups,
         backup_root, client_backup_dir, client_backup_key, create_unique_archive_file,
-        create_wtf_backup, delete_backup, derive_wtf_dir, list_backups, restore_wtf_backup,
-        run_pre_update_backup,
+        create_wtf_backup, delete_backup, derive_wtf_dir, list_backups, prune_backups,
+        restore_wtf_backup, run_pre_update_backup,
     };
 
     #[test]
@@ -652,6 +675,63 @@ mod tests {
         let pruned = create_wtf_backup(&addon_dir, &backup_dir, 3).expect("pruning backup");
         assert_eq!(pruned.backups.len(), 3);
         assert_eq!(pruned.pruned_files.len(), 6);
+    }
+
+    /// A client with game settings, and a backup folder beside it.
+    fn client_with_settings(temp: &Path) -> (PathBuf, PathBuf) {
+        let client = temp.join("WoW").join("_retail_");
+        let addon_dir = client.join("Interface").join("AddOns");
+        fs::create_dir_all(&addon_dir).expect("create addon dir");
+        fs::create_dir_all(client.join("WTF")).expect("create wtf dir");
+        fs::write(client.join("WTF").join("Config.wtf"), "SET test \"1\"\n").expect("config");
+        let backup_dir = temp.join("backups");
+        fs::create_dir_all(&backup_dir).expect("create backup dir");
+        (addon_dir, backup_dir)
+    }
+
+    #[test]
+    fn a_new_backup_stays_when_older_ones_are_dated_after_it() {
+        let temp = tempdir().expect("tempdir");
+        let (addon_dir, backup_dir) = client_with_settings(temp.path());
+        // Made while the computer's clock was years ahead.
+        for name in ["WTF-29990101T000000000Z.zip", "WTF-29990102T000000000Z.zip"] {
+            fs::write(backup_dir.join(name), "older").expect("older backup");
+        }
+
+        let outcome = create_wtf_backup(&addon_dir, &backup_dir, 2).expect("backup");
+        assert!(outcome.backup.path.exists());
+        assert_eq!(outcome.pruned_files, ["WTF-29990101T000000000Z.zip"]);
+        assert_eq!(outcome.backups.len(), 2);
+    }
+
+    #[test]
+    fn pruning_goes_on_past_a_backup_that_cannot_be_removed() {
+        let temp = tempdir().expect("tempdir");
+        let made = "WTF-20200104T000000000Z.zip";
+        let [gone, stuck, old] = [
+            "WTF-20200103T000000000Z.zip",
+            "WTF-20200102T000000000Z.zip",
+            "WTF-20200101T000000000Z.zip",
+        ];
+        for name in [made, gone, stuck, old] {
+            fs::write(temp.path().join(name), "backup").expect("backup");
+        }
+
+        // One was removed by another run just before, one is open in another program.
+        let (removed, error) = prune_backups(temp.path(), 1, made, |path| {
+            if path.ends_with(gone) {
+                Err(ErrorKind::NotFound.into())
+            } else if path.ends_with(stuck) {
+                Err(ErrorKind::PermissionDenied.into())
+            } else {
+                fs::remove_file(path)
+            }
+        });
+        // The rest still go, and the one that is left is named.
+        assert_eq!(removed, [old]);
+        let stuck = temp.path().join(stuck).display().to_string();
+        assert!(error.expect("says what is left").starts_with(&stuck));
+        assert!(temp.path().join(made).exists());
     }
 
     #[test]

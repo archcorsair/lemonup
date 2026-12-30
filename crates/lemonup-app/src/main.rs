@@ -1553,11 +1553,22 @@ fn game_settings_target(
         ))));
     }
 
-    validate_addons_path(&effective_addon_dir).map_err(|error| {
-        Box::new(LemonupError::InvalidArgument(error)) as Box<dyn std::error::Error>
-    })?;
+    // Like Backups in the TUI, this works on a game version LemonUp doesn't know yet, when that
+    // is all that is wrong and the profile already manages the folder.
+    let refusal = validate_addons_path(&effective_addon_dir)
+        .err()
+        .map(LemonupError::InvalidArgument);
+    let held = lemonup_core::held_game_version(&effective_addon_dir).is_some();
+    if !held && let Some(refusal) = refusal {
+        return Err(Box::new(refusal));
+    }
 
     let database = StateDatabase::open(&paths.state_db_file)?;
+    if let Some(refusal) = refusal
+        && database.bound_addon_dir()?.is_none()
+    {
+        return Err(Box::new(refusal));
+    }
     ensure_bound_addon_dir(
         &database,
         paths,
@@ -1580,6 +1591,9 @@ fn run_backup<O: std::io::Write, E: std::io::Write>(
     let settings = pre_update_backup_settings(&config_state, &paths.data_dir, &addon_dir);
     let made = create_wtf_backup(&addon_dir, &settings.backup_dir, settings.retention)
         .map_err(Box::<dyn std::error::Error>::from)?;
+    if let Some(error) = made.prune_error {
+        output.warn_with_report(&format!("Couldn't remove an older backup: {error}"))?;
+    }
     let archive = std::path::absolute(&made.backup.path).unwrap_or(made.backup.path);
     output.print(
         &output::BackupReport::new(archive, settings.retention),
@@ -3254,6 +3268,63 @@ mod addon_dir_binding_tests {
         assert!(error.to_string().contains("is bound to the AddOns folder"));
         assert!(!backup_root(&sandbox.paths.data_dir).exists());
         assert_eq!(streams(output), (String::new(), String::new()));
+    }
+
+    #[test]
+    fn backup_and_restore_work_on_a_bound_game_with_a_version_lemonup_does_not_know() {
+        let sandbox = sandbox();
+        let wow = sandbox.retail.join("../../..");
+        let classic = client(&wow, "_classic_");
+        fs::write(
+            wow.join("_classic_/.flavor.info"),
+            "Product Flavor!STRING:0\nwow_classic\n",
+        )
+        .expect("flavor info");
+        let runs = |version: &str| {
+            fs::write(
+                wow.join(".build.info"),
+                format!(
+                    "Branch!STRING:0|Active!DEC:1|Version!STRING:0|Product!STRING:0\n\
+                     us|1|{version}|wow_classic\n"
+                ),
+            )
+            .expect("build info");
+        };
+        ConfigStore::for_profile(&sandbox.paths)
+            .write_config(&AppConfig {
+                addon_dir: Some(classic.clone()),
+                ..AppConfig::default()
+            })
+            .expect("config");
+        let backup = || {
+            let mut output = capture(OutputMode::Human);
+            run_backup(sandbox.paths.clone(), runtime(None), &mut output)
+        };
+
+        // Nothing is set up for such a folder: a profile that isn't bound yet is refused.
+        runs("6.0.1.80000");
+        let error = backup().expect_err("not bound yet");
+        assert!(
+            error
+                .to_string()
+                .contains("doesn't support game version 6.0.1 yet"),
+            "{error}"
+        );
+        assert!(!backup_root(&sandbox.paths.data_dir).exists());
+
+        runs("5.5.4.70631");
+        run_sync(
+            sandbox.paths.clone(),
+            runtime(None),
+            &mut capture(OutputMode::Human),
+        )
+        .expect("bind");
+        runs("6.0.1.80000");
+        backup().expect("backup");
+        let settings = wow.join("_classic_/WTF/Config.wtf");
+        fs::write(&settings, "wiped").expect("settings");
+        restore(sandbox.paths.clone(), runtime(None), None).expect("restore");
+        assert_eq!(fs::read_to_string(&settings).expect("wtf"), "_classic_");
     }
 
     #[test]
