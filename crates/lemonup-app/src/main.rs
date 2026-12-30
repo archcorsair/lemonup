@@ -3331,6 +3331,45 @@ mod addon_dir_binding_tests {
     }
 
     #[test]
+    fn a_game_version_lemonup_does_not_know_opens_no_other_games_folder() {
+        let sandbox = sandbox();
+        run_sync(
+            sandbox.paths.clone(),
+            runtime(None),
+            &mut capture(OutputMode::Human),
+        )
+        .expect("bind to retail");
+        let wow = sandbox.retail.join("../../..");
+        let classic = client(&wow, "_classic_");
+        fs::write(
+            wow.join("_classic_/.flavor.info"),
+            "Product Flavor!STRING:0\nwow_classic\n",
+        )
+        .expect("flavor info");
+        fs::write(
+            wow.join(".build.info"),
+            "Branch!STRING:0|Active!DEC:1|Version!STRING:0|Product!STRING:0\n\
+             us|1|6.0.1.80000|wow_classic\n",
+        )
+        .expect("build info");
+
+        // The reason is the version, not a command for the folder that would be refused too.
+        let error = run_backup(
+            sandbox.paths.clone(),
+            runtime(Some(&classic)),
+            &mut capture(OutputMode::Human),
+        )
+        .expect_err("another game's folder");
+        assert!(
+            error
+                .to_string()
+                .contains("doesn't support game version 6.0.1 yet"),
+            "{error}"
+        );
+        assert!(!backup_root(&sandbox.paths.data_dir).exists());
+    }
+
+    #[test]
     fn backup_always_makes_one_and_keeps_the_number_in_settings() {
         let sandbox = sandbox();
         ConfigStore::for_profile(&sandbox.paths)
