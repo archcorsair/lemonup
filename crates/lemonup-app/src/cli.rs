@@ -129,6 +129,8 @@ pub enum Commands {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Back up your game settings now, without updating anything
+    Backup,
     /// Restore a backup of your game settings
     RestoreBackup {
         #[arg(value_name = "BACKUP_ZIP")]
@@ -201,6 +203,7 @@ pub(crate) fn json_refusal(command: Option<&Commands>) -> Option<String> {
             | Commands::Toc { .. }
             | Commands::ExportAddons { .. }
             | Commands::ImportAddons { .. }
+            | Commands::Backup
             | Commands::RestoreBackup { .. }
             | Commands::InstallWago { .. }
             | Commands::InstallTukui { .. }
@@ -324,8 +327,9 @@ mod tests {
     }
 
     #[test]
-    fn json_is_accepted_for_sync_toc_export_import_and_restore() {
+    fn json_is_accepted_for_sync_toc_export_import_backup_and_restore() {
         for args in [
+            &["lemonup", "backup", "--json"][..],
             &["lemonup", "--json", "sync"][..],
             &["lemonup", "toc", "AdiBags", "--json"][..],
             &["lemonup", "toc", "AdiBags", "category", "Bags", "--json"][..],

@@ -45,8 +45,8 @@ use tracing_subscriber::{EnvFilter, fmt};
 
 use crate::app::{App, AppRuntime};
 use crate::backup::{
-    PreUpdateBackupSettings, adopt_legacy_backups, backup_root, client_backup_dir, list_backups,
-    restore_wtf_backup, run_pre_update_backup,
+    PreUpdateBackupSettings, adopt_legacy_backups, backup_root, client_backup_dir,
+    create_wtf_backup, list_backups, restore_wtf_backup, run_pre_update_backup,
 };
 use crate::cli::{Cli, Commands};
 use crate::event::EventHandler;
@@ -280,6 +280,11 @@ async fn run() -> Result<CommandOutcome, Box<dyn std::error::Error>> {
             let mut output = command_output(&paths, &runtime, json);
             let imported = run_import_addons(paths, runtime, input, dry_run, &mut output).await;
             or_failed(what, imported, &mut output)?
+        }
+        Commands::Backup => {
+            let mut output = command_output(&paths, &runtime, json);
+            let made = run_backup(paths, runtime, &mut output).map(|()| CommandOutcome::Success);
+            or_failed(what, made, &mut output)?
         }
         Commands::RestoreBackup { archive } => {
             let mut output = command_output(&paths, &runtime, json);
@@ -1286,6 +1291,7 @@ fn failed_title(command: &Commands) -> Option<&'static str> {
         Commands::Update { .. } | Commands::UpdateAll { .. } => Some("Update failed"),
         Commands::ExportAddons { .. } => Some("Export failed"),
         Commands::ImportAddons { .. } => Some("Import failed"),
+        Commands::Backup => Some("Backup failed"),
         Commands::RestoreBackup { .. } => Some("Restore failed"),
         // Asked to change a field, the command saves; else it only looks the addon up.
         Commands::Toc { field: Some(_), .. } => Some("Save failed"),
@@ -1520,13 +1526,14 @@ async fn run_import_addons<O: std::io::Write, E: std::io::Write>(
     Ok(CommandOutcome::from_error_count(error_count))
 }
 
-fn run_restore_backup<O: std::io::Write, E: std::io::Write>(
-    paths: AppPaths,
-    runtime: AppRuntime,
-    archive: Option<PathBuf>,
-    output: &mut output::Output<O, E>,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let (_, config_state) = load_profile_config(&paths)?;
+/// The AddOns folder `backup` and `restore-backup` work on, and the profile's settings. Refused
+/// unless it is the folder the profile is bound to, and valid but for a game version LemonUp
+/// doesn't know yet.
+fn game_settings_target(
+    paths: &AppPaths,
+    runtime: &AppRuntime,
+) -> Result<(ConfigLoad, PathBuf), Box<dyn std::error::Error>> {
+    let (_, config_state) = load_profile_config(paths)?;
     let configured_addon_dir = match &config_state {
         ConfigLoad::Loaded(config) => config.addon_dir.clone(),
         ConfigLoad::Missing(_) => None,
@@ -1547,20 +1554,64 @@ fn run_restore_backup<O: std::io::Write, E: std::io::Write>(
         ))));
     }
 
-    validate_addons_path(&effective_addon_dir).map_err(|error| {
-        Box::new(LemonupError::InvalidArgument(error)) as Box<dyn std::error::Error>
-    })?;
+    // Like Backups in the TUI, this works on a game version LemonUp doesn't know yet, when that
+    // is all that is wrong and the profile already manages the folder.
+    let refusal = validate_addons_path(&effective_addon_dir)
+        .err()
+        .map(LemonupError::InvalidArgument);
+    let held = lemonup_core::held_game_version(&effective_addon_dir).is_some();
+    if !held && let Some(refusal) = refusal {
+        return Err(Box::new(refusal));
+    }
 
     let database = StateDatabase::open(&paths.state_db_file)?;
+    if let Some(refusal) = refusal
+        && !database.bound_addon_dir()?.is_some_and(|bound| {
+            lemonup_core::paths::same_addons_folder(&bound, &effective_addon_dir)
+        })
+    {
+        return Err(Box::new(refusal));
+    }
     ensure_bound_addon_dir(
         &database,
-        &paths,
-        &runtime,
+        paths,
+        runtime,
         configured_addon_dir.as_deref(),
         &effective_addon_dir,
         true,
     )?;
-    drop(database);
+    Ok((config_state, effective_addon_dir))
+}
+
+fn run_backup<O: std::io::Write, E: std::io::Write>(
+    paths: AppPaths,
+    runtime: AppRuntime,
+    output: &mut output::Output<O, E>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (config_state, addon_dir) = game_settings_target(&paths, &runtime)?;
+    // Asked for by name, so a backup is made even with backups before updates off, and however
+    // new the last one is.
+    let settings = pre_update_backup_settings(&config_state, &paths.data_dir, &addon_dir);
+    let made = create_wtf_backup(&addon_dir, &settings.backup_dir, settings.retention)
+        .map_err(Box::<dyn std::error::Error>::from)?;
+    if let Some(error) = made.prune_error {
+        output.warn_with_report(&format!("Couldn't remove an older backup: {error}"))?;
+    }
+    let archive = std::path::absolute(&made.backup.path).unwrap_or(made.backup.path);
+    output.print(
+        &output::BackupReport::new(archive, settings.retention),
+        Some(&addon_dir),
+    )?;
+    Ok(())
+}
+
+fn run_restore_backup<O: std::io::Write, E: std::io::Write>(
+    paths: AppPaths,
+    runtime: AppRuntime,
+    archive: Option<PathBuf>,
+    output: &mut output::Output<O, E>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (_, effective_addon_dir) = game_settings_target(&paths, &runtime)?;
 
     let backup_dir = client_backup_dir(&backup_root(&paths.data_dir), &effective_addon_dir);
     let backup_path = match archive {
@@ -2682,7 +2733,7 @@ mod addon_dir_binding_tests {
     use tempfile::tempdir;
 
     use super::{
-        CommandOutcome, check_update_hint, error_text, guarded_dirs_of, run_check,
+        CommandOutcome, check_update_hint, error_text, guarded_dirs_of, run_backup, run_check,
         run_export_addons, run_import_addons, run_restore_backup, run_sync, run_toc, run_update,
         toc_command,
     };
@@ -3208,6 +3259,172 @@ mod addon_dir_binding_tests {
     }
 
     #[test]
+    fn mismatched_addon_dir_refuses_backup_and_makes_none() {
+        let sandbox = sandbox();
+        let mut output = capture(OutputMode::Human);
+        let error = run_backup(
+            sandbox.paths.clone(),
+            runtime(Some(&sandbox.forever)),
+            &mut output,
+        )
+        .expect_err("backup of forever must be refused");
+        assert!(error.to_string().contains("is bound to the AddOns folder"));
+        assert!(!backup_root(&sandbox.paths.data_dir).exists());
+        assert_eq!(streams(output), (String::new(), String::new()));
+    }
+
+    #[test]
+    fn backup_and_restore_work_on_a_bound_game_with_a_version_lemonup_does_not_know() {
+        let sandbox = sandbox();
+        let wow = sandbox.retail.join("../../..");
+        let classic = client(&wow, "_classic_");
+        fs::write(
+            wow.join("_classic_/.flavor.info"),
+            "Product Flavor!STRING:0\nwow_classic\n",
+        )
+        .expect("flavor info");
+        let runs = |version: &str| {
+            fs::write(
+                wow.join(".build.info"),
+                format!(
+                    "Branch!STRING:0|Active!DEC:1|Version!STRING:0|Product!STRING:0\n\
+                     us|1|{version}|wow_classic\n"
+                ),
+            )
+            .expect("build info");
+        };
+        ConfigStore::for_profile(&sandbox.paths)
+            .write_config(&AppConfig {
+                addon_dir: Some(classic.clone()),
+                ..AppConfig::default()
+            })
+            .expect("config");
+        let backup = || {
+            let mut output = capture(OutputMode::Human);
+            run_backup(sandbox.paths.clone(), runtime(None), &mut output)
+        };
+
+        // Nothing is set up for such a folder: a profile that isn't bound yet is refused.
+        runs("6.0.1.80000");
+        let error = backup().expect_err("not bound yet");
+        assert!(
+            error
+                .to_string()
+                .contains("doesn't support game version 6.0.1 yet"),
+            "{error}"
+        );
+        assert!(!backup_root(&sandbox.paths.data_dir).exists());
+
+        runs("5.5.4.70631");
+        run_sync(
+            sandbox.paths.clone(),
+            runtime(None),
+            &mut capture(OutputMode::Human),
+        )
+        .expect("bind");
+        runs("6.0.1.80000");
+        backup().expect("backup");
+        let settings = wow.join("_classic_/WTF/Config.wtf");
+        fs::write(&settings, "wiped").expect("settings");
+        restore(sandbox.paths.clone(), runtime(None), None).expect("restore");
+        assert_eq!(fs::read_to_string(&settings).expect("wtf"), "_classic_");
+    }
+
+    #[test]
+    fn a_game_version_lemonup_does_not_know_opens_no_other_games_folder() {
+        let sandbox = sandbox();
+        run_sync(
+            sandbox.paths.clone(),
+            runtime(None),
+            &mut capture(OutputMode::Human),
+        )
+        .expect("bind to retail");
+        let wow = sandbox.retail.join("../../..");
+        let classic = client(&wow, "_classic_");
+        fs::write(
+            wow.join("_classic_/.flavor.info"),
+            "Product Flavor!STRING:0\nwow_classic\n",
+        )
+        .expect("flavor info");
+        fs::write(
+            wow.join(".build.info"),
+            "Branch!STRING:0|Active!DEC:1|Version!STRING:0|Product!STRING:0\n\
+             us|1|6.0.1.80000|wow_classic\n",
+        )
+        .expect("build info");
+
+        // The reason is the version, not a command for the folder that would be refused too.
+        let error = run_backup(
+            sandbox.paths.clone(),
+            runtime(Some(&classic)),
+            &mut capture(OutputMode::Human),
+        )
+        .expect_err("another game's folder");
+        assert!(
+            error
+                .to_string()
+                .contains("doesn't support game version 6.0.1 yet"),
+            "{error}"
+        );
+        assert!(!backup_root(&sandbox.paths.data_dir).exists());
+    }
+
+    #[test]
+    fn backup_always_makes_one_and_keeps_the_number_in_settings() {
+        let sandbox = sandbox();
+        ConfigStore::for_profile(&sandbox.paths)
+            .write_config(&AppConfig {
+                addon_dir: Some(sandbox.retail.clone()),
+                backup_wtf: false,
+                backup_retention: 2,
+                ..AppConfig::default()
+            })
+            .expect("config");
+        let backups = backup_root(&sandbox.paths.data_dir).join("retail");
+        let retail_wtf = sandbox.retail.join("../../WTF/Config.wtf");
+
+        // Backups before updates are off and the last one is seconds old: neither holds back a
+        // backup that was asked for.
+        for text in ["first", "second", "third"] {
+            fs::write(&retail_wtf, text).expect("settings");
+            let mut output = capture(OutputMode::Human);
+            run_backup(sandbox.paths.clone(), runtime(None), &mut output).expect("backup");
+            let newest = &list_backups(&backups).expect("list")[0];
+            let (stdout, stderr) = streams(output);
+            assert_eq!(stderr, "");
+            assert_eq!(
+                stdout,
+                format!(
+                    "✓ Made a backup of your game settings: {}\n  Keeping the newest 2\n",
+                    crate::app::friendly_path(&newest.path)
+                )
+            );
+        }
+        assert_eq!(list_backups(&backups).expect("list").len(), 2);
+
+        // The newest holds the settings as they were, and `restore-backup` puts them back.
+        fs::write(&retail_wtf, "wiped").expect("settings");
+        restore(sandbox.paths.clone(), runtime(None), None).expect("restore");
+        assert_eq!(fs::read_to_string(&retail_wtf).expect("wtf"), "third");
+    }
+
+    #[test]
+    fn backup_json_names_the_archive() {
+        let sandbox = sandbox();
+        let mut output = capture(OutputMode::Json);
+        run_backup(sandbox.paths.clone(), runtime(None), &mut output).expect("backup");
+        let (stdout, _) = streams(output);
+        let document: serde_json::Value = serde_json::from_str(&stdout).expect("json");
+        let made =
+            list_backups(&backup_root(&sandbox.paths.data_dir).join("retail")).expect("list");
+        assert_eq!(made.len(), 1);
+        assert_eq!(document["command"], "backup");
+        assert_eq!(document["archive"], made[0].path.display().to_string());
+        assert_eq!(document["retention"], 5);
+        assert_eq!(document["addon_dir"], sandbox.retail.display().to_string());
+    }
+
+    #[test]
     fn restore_without_archive_picks_the_bound_clients_newest_backup() {
         let sandbox = sandbox();
         let root = backup_root(&sandbox.paths.data_dir);
@@ -3583,6 +3800,10 @@ mod addon_dir_binding_tests {
                     )
                     .await
                     .expect_err("import"),
+                );
+                errors.push(
+                    run_backup(sandbox.paths.clone(), runtime(None), &mut output)
+                        .expect_err("backup"),
                 );
                 errors.push(
                     run_restore_backup(sandbox.paths.clone(), runtime(None), None, &mut output)
@@ -4280,6 +4501,7 @@ mod addon_dir_binding_tests {
                 &["lemonup", "import-addons", "--dry-run"][..],
                 Some("Import failed"),
             ),
+            (&["lemonup", "backup"][..], Some("Backup failed")),
             (&["lemonup", "restore-backup"][..], Some("Restore failed")),
             (&["lemonup", "toc", "Pawn"][..], Some("Lookup failed")),
             (
@@ -4754,6 +4976,7 @@ mod addon_dir_binding_tests {
             "        Commands::UpdateAll {",
             "        Commands::ExportAddons {",
             "        Commands::ImportAddons {",
+            "        Commands::Backup =>",
             "        Commands::RestoreBackup {",
             "        Commands::Toc {",
             "        Commands::Find {",
@@ -4867,6 +5090,18 @@ mod addon_dir_binding_tests {
         let (stdout, stderr) = streams(output);
         assert_eq!(stdout, "");
         assert!(stderr.starts_with("✗ Import failed\n  "), "{stderr}");
+
+        let wtf = sandbox.retail.join("../../WTF");
+        fs::rename(&wtf, wtf.with_extension("away")).expect("no game settings");
+        let mut output = capture(OutputMode::Human);
+        let made =
+            run_backup(paths(), runtime(None), &mut output).map(|()| CommandOutcome::Success);
+        let outcome = super::or_failed(Some("Backup failed"), made, &mut output).expect("said");
+        assert_eq!(outcome, CommandOutcome::Failed);
+        let (stdout, stderr) = streams(output);
+        assert_eq!(stdout, "");
+        assert!(stderr.starts_with("✗ Backup failed\n  "), "{stderr}");
+        fs::rename(wtf.with_extension("away"), &wtf).expect("game settings back");
 
         let mut output = capture(OutputMode::Human);
         let restored = run_restore_backup(paths(), runtime(None), Some(missing), &mut output)
@@ -5320,7 +5555,7 @@ mod profile_tests {
             "async fn run_update<",
             "fn sync_report(",
             "async fn run_import_addons<",
-            "fn run_restore_backup<",
+            "fn game_settings_target(",
             "async fn install_wago_report(",
             "async fn install_tukui_report(",
             "async fn install_wowinterface_report(",

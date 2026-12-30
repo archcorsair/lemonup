@@ -84,7 +84,8 @@ Coming from LemonUp 1? Your settings and linked addons carry over on the first r
   for an addon. Updates keep your values, and clearing one puts the original back
 - **Safe updates:** new folders are staged and rolled back if anything fails, folders that belong
   to another addon are never replaced, and deletes can be undone with `z`
-- **Backups of your game settings** (the WTF folder) before updates, with restore
+- **Backups of your game settings** (the WTF folder) before updates or whenever you ask, with
+  restore
 - **Keyboard first:** vim-style `j`/`k`, `h`/`l` and `gg`/`G` alongside the arrow keys, `?` for Help on
   every screen
 - **Works in any terminal:** a Terminal theme that uses your colors, `NO_COLOR` support, and an
@@ -111,6 +112,16 @@ lemonup check WeakAuras
 lemonup update WeakAuras
 lemonup update-all --dry-run
 ```
+
+Back up your game settings without updating anything, for example from a scheduled task:
+
+```sh
+lemonup backup
+```
+
+It backs up the default game; add `--profile` for another one, such as
+`lemonup --profile forever backup`. By default LemonUp keeps the newest 5 backups of each game and
+removes older ones. Change that number in Settings.
 
 Find where the addons LemonUp didn't install come from (Wago.io, WoWInterface and TukUI), then
 link the exact matches. Linking downloads nothing:
