@@ -3,6 +3,7 @@
 //! Colors are always the terminal's own 16 colors, whatever theme is saved: the CLI draws no
 //! background, so a theme's text color could be close to invisible on the terminal's own.
 
+mod backup;
 mod check;
 mod export;
 mod import;
@@ -16,6 +17,7 @@ mod tests;
 mod toc;
 mod update;
 
+pub(crate) use backup::BackupReport;
 pub(crate) use check::{CheckReport, UpdateHint};
 pub(crate) use export::ExportReport;
 pub(crate) use import::ImportReport;
