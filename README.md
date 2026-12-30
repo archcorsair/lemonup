@@ -144,6 +144,18 @@ lemonup find --source wowinterface,tukui
 Searching Wago.io by name needs a Wago.io API key (Wago gives them to Patreon supporters).
 GitHub, WoWInterface and TukUI links work without one.
 
+### Shell completions
+
+The Arch Linux and Nix packages install completions for bash, fish, Nushell and zsh. For any other
+install, `lemonup completions` prints the script for `bash`, `elvish`, `fish`, `nushell`,
+`powershell` or `zsh`, or a spec for [carapace](https://carapace.sh) 1.6 or newer:
+
+```sh
+lemonup completions fish > ~/.config/fish/completions/lemonup.fish
+```
+
+[lemonup.org](https://lemonup.org/cli#shell-completions) has the command for each shell.
+
 ### Your games
 
 LemonUp looks after each game you play (Retail, WoW Forever, MoP Classic, TBC Anniversary and

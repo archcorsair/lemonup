@@ -8,7 +8,8 @@ that the AUR needs.
 - `lemonup` builds the tagged source with cargo, runs the tests, and installs the result.
   It supports x86_64 and aarch64.
 
-Both install `/usr/bin/lemonup` and conflict with each other.
+Both install `/usr/bin/lemonup` with completions for bash, fish, Nushell and zsh, and conflict
+with each other.
 
 ## How they stay current
 

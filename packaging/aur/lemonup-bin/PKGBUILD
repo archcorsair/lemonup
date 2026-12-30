@@ -14,7 +14,27 @@ source=("lemonup-${pkgver}::https://github.com/archcorsair/lemonup/releases/down
 sha256sums=('00a4ffd14b8eab251c43043702664f8cd5c240107bd487c3347d697d0b6acfc0'
             '59fc3a839c3c670e017ee18c7adf72c1a8d8af55a5176e2614e4ce02b3de5afa')
 
+# Writes the completion scripts of the lemonup binary at $1 where each shell looks for them.
+_completions() {
+  local shell path
+  # 2.11.2 has no such command, and is what this builds until the next release.
+  if ! "$1" completions bash > /dev/null 2>&1; then
+    echo "LemonUp ${pkgver} prints no completions, so none are installed" >&2
+    return 0
+  fi
+  while read -r shell path; do
+    install -d "${pkgdir}/usr/share/${path%/*}"
+    "$1" completions "$shell" > "${pkgdir}/usr/share/${path}"
+  done <<'END'
+bash bash-completion/completions/lemonup
+fish fish/vendor_completions.d/lemonup.fish
+nushell nushell/vendor/autoload/lemonup.nu
+zsh zsh/site-functions/_lemonup
+END
+}
+
 package() {
   install -Dm755 "lemonup-${pkgver}" "${pkgdir}/usr/bin/lemonup"
   install -Dm644 "LICENSE-${pkgver}" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+  _completions "${pkgdir}/usr/bin/lemonup"
 }

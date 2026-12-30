@@ -345,7 +345,7 @@ fn pieces(text: &str) -> Vec<(bool, &str)> {
 
 /// A reader that went away (`| head`) is not an error of the command: there is nobody left
 /// to tell.
-fn ignore_closed(written: std::io::Result<()>) -> std::io::Result<()> {
+pub(crate) fn ignore_closed(written: std::io::Result<()>) -> std::io::Result<()> {
     match written {
         Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
         other => other,
