@@ -1,3 +1,4 @@
+use crate::completions::CompletionShell;
 use std::path::PathBuf;
 
 use crate::github::parse_github_target;
@@ -5,7 +6,7 @@ use crate::tukui::parse_tukui_target;
 use crate::wago::WagoStability;
 use crate::wowinterface::parse_wowinterface_target;
 use clap::builder::styling::{AnsiColor, Effects, Style, Styles};
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueHint};
 use lemonup_core::TocField;
 use lemonup_core::find::FindSource;
 
@@ -35,7 +36,8 @@ pub struct Cli {
     /// use the default profile
     #[arg(long, value_name = "PROFILE")]
     pub profile: Option<String>,
-    #[arg(long)]
+    /// AddOns folder for this run; must be the folder the profile is bound to
+    #[arg(long, value_hint = ValueHint::DirPath)]
     pub addon_dir: Option<PathBuf>,
     /// Print one JSON object instead of the readable report
     #[arg(long, global = true)]
@@ -54,15 +56,27 @@ pub enum Commands {
     Profiles,
     /// Check linked addons for updates without changing anything
     Check {
-        #[arg(value_name = "ADDON", value_parser = parse_addon_selector)]
+        /// Addon name or folder name; leave out for every linked addon
+        #[arg(
+            value_name = "ADDON",
+            value_parser = parse_addon_selector,
+            value_hint = ValueHint::Other
+        )]
         addons: Vec<String>,
     },
     /// Update linked addons by exact addon or folder name; omit names to update all
     Update {
-        #[arg(value_name = "ADDON", value_parser = parse_addon_selector)]
+        /// Addon name or folder name; leave out for every linked addon
+        #[arg(
+            value_name = "ADDON",
+            value_parser = parse_addon_selector,
+            value_hint = ValueHint::Other
+        )]
         addons: Vec<String>,
+        /// Reinstall even when up to date, or install an older version from the source
         #[arg(long)]
         force: bool,
+        /// Say what would happen without changing anything
         #[arg(long)]
         dry_run: bool,
         /// Replace Not linked folders the new version brings, instead of skipping the addon
@@ -71,8 +85,10 @@ pub enum Commands {
     },
     /// Update all linked addons
     UpdateAll {
+        /// Reinstall even when up to date, or install an older version from the source
         #[arg(long)]
         force: bool,
+        /// Say what would happen without changing anything
         #[arg(long)]
         dry_run: bool,
         /// Replace Not linked folders the new version brings, instead of skipping the addon
@@ -81,7 +97,12 @@ pub enum Commands {
     },
     /// Install a Wago addon by slug or URL
     InstallWago {
-        #[arg(value_name = "WAGO_ADDON", value_parser = parse_wago_install_target)]
+        /// Wago.io addon slug or URL
+        #[arg(
+            value_name = "WAGO_ADDON",
+            value_parser = parse_wago_install_target,
+            value_hint = ValueHint::Other
+        )]
         addon: String,
         /// The release channel to install from
         // `--stability` was the flag's name up to 2.8 and still works.
@@ -93,39 +114,61 @@ pub enum Commands {
             default_value_t = WagoStability::Stable
         )]
         stability: WagoStability,
+        /// Say what would happen without changing anything
         #[arg(long)]
         dry_run: bool,
     },
     /// Install the canonical TukUI-hosted ElvUI or Tukui package
     InstallTukui {
-        #[arg(value_name = "TUKUI_ADDON", value_parser = parse_tukui_install_target)]
+        /// elvui or tukui
+        #[arg(
+            value_name = "TUKUI_ADDON",
+            value_parser = parse_tukui_install_target,
+            value_hint = ValueHint::Other
+        )]
         addon: String,
+        /// Say what would happen without changing anything
         #[arg(long)]
         dry_run: bool,
     },
     /// Install a WoWInterface addon by addon page URL
     InstallWowinterface {
-        #[arg(value_name = "WOWI_ADDON", value_parser = parse_wowinterface_install_target)]
+        /// WoWInterface addon page URL
+        #[arg(
+            value_name = "WOWI_ADDON",
+            value_parser = parse_wowinterface_install_target,
+            value_hint = ValueHint::Other
+        )]
         addon: String,
+        /// Say what would happen without changing anything
         #[arg(long)]
         dry_run: bool,
     },
     /// Install a GitHub-hosted addon by repo URL
     InstallGithub {
-        #[arg(value_name = "GITHUB_REPO", value_parser = parse_github_install_target)]
+        /// GitHub repository URL
+        #[arg(
+            value_name = "GITHUB_REPO",
+            value_parser = parse_github_install_target,
+            value_hint = ValueHint::Other
+        )]
         addon: String,
+        /// Say what would happen without changing anything
         #[arg(long)]
         dry_run: bool,
     },
     /// Export your addon list to a JSON file
     ExportAddons {
+        /// File to write (default ~/lemonup-addons.json)
         #[arg(long)]
         output: Option<PathBuf>,
     },
     /// Import an addon list from a JSON file and install what's missing
     ImportAddons {
+        /// File to read (default ~/lemonup-addons.json)
         #[arg(long)]
         input: Option<PathBuf>,
+        /// Say what would happen without changing anything
         #[arg(long)]
         dry_run: bool,
     },
@@ -133,6 +176,7 @@ pub enum Commands {
     Backup,
     /// Restore a backup of your game settings
     RestoreBackup {
+        /// Backup to restore; leave out for the newest one
         #[arg(value_name = "BACKUP_ZIP")]
         archive: Option<PathBuf>,
     },
@@ -159,7 +203,11 @@ pub enum Commands {
     /// Show an addon's Title, Notes and Category, or change one in its .toc files
     Toc {
         /// The addon's exact name or folder name
-        #[arg(value_name = "ADDON", value_parser = parse_addon_selector)]
+        #[arg(
+            value_name = "ADDON",
+            value_parser = parse_addon_selector,
+            value_hint = ValueHint::Other
+        )]
         addon: String,
         /// The field to change: title, notes or category
         #[arg(value_name = "FIELD", value_parser = parse_toc_field)]
@@ -179,6 +227,12 @@ pub enum Commands {
         #[arg(long)]
         yes: bool,
     },
+    /// Print the script that lets your shell complete LemonUp's commands and flags
+    Completions {
+        /// The shell to complete in
+        #[arg(value_name = "SHELL", value_enum)]
+        shell: CompletionShell,
+    },
 }
 
 /// Why `--json` can't be used for `command`, or `None` when it can. A command leaves this list
@@ -190,6 +244,10 @@ pub(crate) fn json_refusal(command: Option<&Commands>) -> Option<String> {
         }
         // The TUI prints no result, so this one stays.
         Some(Commands::Tui) => Some("`--json` is not available for `lemonup tui`.".to_string()),
+        // The script is for a shell to read, not a result.
+        Some(Commands::Completions { .. }) => {
+            Some("`--json` is not available for `lemonup completions`.".to_string())
+        }
         // Two formats for one result: `--plain` is the older one.
         Some(Commands::Find { plain: true, .. }) => {
             Some("`--json` and `--plain` are two formats. Leave `--plain` out.".to_string())

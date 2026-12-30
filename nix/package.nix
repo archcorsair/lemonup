@@ -1,6 +1,8 @@
 {
   lib,
+  stdenv,
   rustPlatform,
+  installShellFiles,
   pkg-config,
   sqlite,
 }:
@@ -26,7 +28,10 @@ rustPlatform.buildRustPackage {
 
   # The nixpkgs Rust hooks turn off the bundled SQLite of rusqlite and link
   # the system one through pkg-config.
-  nativeBuildInputs = [ pkg-config ];
+  nativeBuildInputs = [
+    installShellFiles
+    pkg-config
+  ];
   buildInputs = [ sqlite ];
 
   cargoBuildFlags = [
@@ -47,6 +52,15 @@ rustPlatform.buildRustPackage {
 
   # The HTTP client tests start a server on 127.0.0.1.
   __darwinAllowLocalNetworking = true;
+
+  postInstall = lib.optionalString (stdenv.buildPlatform.canExecute stdenv.hostPlatform) ''
+    installShellCompletion --cmd lemonup \
+      --bash <($out/bin/lemonup completions bash) \
+      --fish <($out/bin/lemonup completions fish) \
+      --zsh <($out/bin/lemonup completions zsh)
+    mkdir -p $out/share/nushell/vendor/autoload
+    $out/bin/lemonup completions nushell > $out/share/nushell/vendor/autoload/lemonup.nu
+  '';
 
   meta = {
     description = "Terminal addon manager for World of Warcraft";

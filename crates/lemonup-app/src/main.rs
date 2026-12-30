@@ -3,6 +3,7 @@ mod app;
 mod archive;
 mod backup;
 mod cli;
+mod completions;
 mod drift;
 mod event;
 mod find;
@@ -145,6 +146,11 @@ async fn run() -> Result<CommandOutcome, Box<dyn std::error::Error>> {
     {
         return Err(Box::new(LemonupError::Refused(refusal)));
     }
+    // Packages run this while they are built, where there is no home folder: it opens no profile.
+    if let Some(Commands::Completions { shell }) = cli.command {
+        completions::print(shell, &mut std::io::stdout().lock())?;
+        return Ok(CommandOutcome::Success);
+    }
     let command = cli.command.unwrap_or(Commands::Tui);
     let roots = ProfileRoots::discover()?;
     source_pause::use_file(roots.source_pauses_file());
@@ -281,6 +287,7 @@ async fn run() -> Result<CommandOutcome, Box<dyn std::error::Error>> {
             let imported = run_import_addons(paths, runtime, input, dry_run, &mut output).await;
             or_failed(what, imported, &mut output)?
         }
+        Commands::Completions { .. } => unreachable!("printed before a profile is opened"),
         Commands::Backup => {
             let mut output = command_output(&paths, &runtime, json);
             let made = run_backup(paths, runtime, &mut output).map(|()| CommandOutcome::Success);
@@ -1303,6 +1310,7 @@ fn failed_title(command: &Commands) -> Option<&'static str> {
         | Commands::InstallWowinterface { .. }
         | Commands::InstallGithub { .. }
         | Commands::Tui
+        | Commands::Completions { .. }
         | Commands::Profiles
         | Commands::Find { plain: true, .. } => None,
     }
