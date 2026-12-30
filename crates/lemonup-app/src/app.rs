@@ -1325,6 +1325,17 @@ impl BackupPaneState {
         next
     }
 
+    /// The backups after `made` was added and `pruned` were removed, for when the folder
+    /// couldn't be read again: the ones already listed are still there.
+    fn backups_after(&self, made: &BackupEntry, pruned: &[String]) -> Vec<BackupEntry> {
+        std::iter::once(made)
+            .chain(self.backups.iter().filter(|entry| {
+                entry.file_name != made.file_name && !pruned.contains(&entry.file_name)
+            }))
+            .cloned()
+            .collect()
+    }
+
     /// The list as it is on disk now. The cursor stays on the same backup,
     /// and an open question stays only while its backup is still there.
     fn reloaded(&self, backups: Vec<BackupEntry>) -> Self {
@@ -6985,10 +6996,14 @@ impl App {
                             format!("Settings backed up. Couldn't remove an older backup: {error}"),
                         ),
                     };
+                    let backups = outcome.backups.unwrap_or_else(|| {
+                        self.backup_pane
+                            .backups_after(&outcome.backup, &outcome.pruned_files)
+                    });
                     vec![
                         AppAction::SetBackupPaneState(
                             self.backup_pane
-                                .with_backups(outcome.backups)
+                                .with_backups(backups)
                                 .with_last_completed_backup_at(Some(OffsetDateTime::now_utc()))
                                 .set_in_progress(false),
                         ),
@@ -14905,13 +14920,13 @@ mod tests {
                 },
                 pruned_files: vec!["WTF-20260323T120000Z.zip".to_string()],
                 prune_error: None,
-                backups: vec![BackupEntry {
+                backups: Some(vec![BackupEntry {
                     file_name: "WTF-20260324T120000Z.zip".to_string(),
                     path: PathBuf::from("C:\\Temp\\WTF-20260324T120000Z.zip"),
                     label: "2026-03-24 12:00:00Z".to_string(),
                     size_bytes: 1024,
                     made_at: OffsetDateTime::UNIX_EPOCH,
-                }],
+                }]),
             }),
         )));
 
@@ -24869,6 +24884,35 @@ pick = "A Pick from TukUI."
         }
 
         #[test]
+        fn a_backup_folder_that_cannot_be_read_again_keeps_the_listed_backups() {
+            let named = |name: &str| BackupEntry {
+                file_name: name.to_string(),
+                path: PathBuf::from(name),
+                ..backup(name)
+            };
+            let names = |app: &App| {
+                app.backup_pane
+                    .backups
+                    .iter()
+                    .map(|entry| entry.file_name.clone())
+                    .collect::<Vec<_>>()
+            };
+            let mut app = app_for_tests(ShellMode::Dashboard);
+            app.backup_pane.backups =
+                vec![named("WTF-3.zip"), named("WTF-2.zip"), named("WTF-1.zip")];
+            apply_all(
+                &mut app,
+                AppMessage::BackgroundTask(AppTaskEvent::BackupFinished(Ok(BackupRunOutcome {
+                    backup: named("WTF-4.zip"),
+                    pruned_files: vec!["WTF-1.zip".to_string()],
+                    prune_error: None,
+                    backups: None,
+                }))),
+            );
+            assert_eq!(names(&app), ["WTF-4.zip", "WTF-3.zip", "WTF-2.zip"]);
+        }
+
+        #[test]
         fn backup_messages_use_the_glossary_wording() {
             let mut app = app_for_tests(ShellMode::Dashboard);
             app.apply(AppAction::SetDetailMode(DetailMode::Backup));
@@ -24880,7 +24924,7 @@ pick = "A Pick from TukUI."
                     backup: made.clone(),
                     pruned_files: Vec::new(),
                     prune_error: Some("WTF-1.zip: permission denied".to_string()),
-                    backups: vec![made.clone()],
+                    backups: Some(vec![made.clone()]),
                 }))),
             );
             assert_eq!(
@@ -24897,7 +24941,7 @@ pick = "A Pick from TukUI."
                     backup: made.clone(),
                     pruned_files: Vec::new(),
                     prune_error: None,
-                    backups: vec![made.clone()],
+                    backups: Some(vec![made.clone()]),
                 }))),
             );
             assert_eq!(
