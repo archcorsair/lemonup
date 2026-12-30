@@ -44,17 +44,20 @@ fn written(shell: impl Generator) -> Vec<u8> {
 /// The command line a script is made from. The parsers of these two take any case, so clap can't
 /// list what they accept, and a script would offer nothing there.
 fn command() -> Command {
+    // `mut_arg` would move the argument behind the others, and with it its place on the line.
     Cli::command()
         .mut_subcommand("find", |find| {
-            find.mut_arg("source", |source| {
-                source.value_parser(PossibleValuesParser::new(
+            find.mut_args(|argument| match argument.get_id().as_str() {
+                "source" => argument.value_parser(PossibleValuesParser::new(
                     FindSource::ALL.map(FindSource::config_name),
-                ))
+                )),
+                _ => argument,
             })
         })
         .mut_subcommand("toc", |toc| {
-            toc.mut_arg("field", |field| {
-                field.value_parser(PossibleValuesParser::new(FIELDS))
+            toc.mut_args(|argument| match argument.get_id().as_str() {
+                "field" => argument.value_parser(PossibleValuesParser::new(FIELDS)),
+                _ => argument,
             })
         })
 }
@@ -136,6 +139,18 @@ mod tests {
             FIELDS.map(str::to_string),
             TocField::ALL.map(|field| field.name().to_lowercase())
         );
+    }
+
+    #[test]
+    fn a_script_keeps_the_arguments_in_their_order() {
+        let nushell = text(CompletionShell::Nushell);
+        let toc = nushell
+            .split_once(r#"export extern "lemonup toc" ["#)
+            .expect("the arguments of `toc`")
+            .1;
+        let place = |argument: &str| toc.find(argument).expect(argument);
+        assert!(place(" addon: ") < place(" field?: "), "{toc}");
+        assert!(place(" field?: ") < place(" value?: "), "{toc}");
     }
 
     #[test]
